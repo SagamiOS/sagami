@@ -1,5 +1,6 @@
 #include "sagami/kernel/Vfs.hpp"
 
+#include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DisplayDevice.hpp"
 #include "sagami/kernel/InputDevice.hpp"
 #include "sagami/kernel/Serial.hpp"
@@ -9,6 +10,9 @@ namespace sagami::kernel {
 namespace {
 
 int32_t consoleWrite(File&, const char* buffer, uint32_t length) {
+    if (g_desktop) {
+        g_desktop->writeTerminal(buffer, length);
+    }
     for (uint32_t i = 0; i < length; ++i) {
         char chunk[2] {buffer[i], '\0'};
         serialWrite(chunk);

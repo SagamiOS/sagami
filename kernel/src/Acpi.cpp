@@ -1,0 +1,260 @@
+#include "sagami/kernel/Acpi.hpp"
+
+#include "sagami/kernel/Io.hpp"
+#include "sagami/kernel/Serial.hpp"
+
+namespace sagami::kernel {
+namespace {
+
+constexpr uint32_t kMultiboot2TagTypeAcpiOld = 14;
+constexpr uint32_t kMultiboot2TagTypeAcpiNew = 15;
+constexpr uint16_t kAcpiSleepEnable = 1u << 13;
+
+struct Rsdp {
+    char signature[8];
+    uint8_t checksum;
+    char oem_id[6];
+    uint8_t revision;
+    uint32_t rsdt_address;
+    uint32_t length;
+    uint64_t xsdt_address;
+    uint8_t extended_checksum;
+    uint8_t reserved[3];
+} __attribute__((packed));
+
+struct SdtHeader {
+    char signature[4];
+    uint32_t length;
+    uint8_t revision;
+    uint8_t checksum;
+    char oem_id[6];
+    char oem_table_id[8];
+    uint32_t oem_revision;
+    uint32_t creator_id;
+    uint32_t creator_revision;
+} __attribute__((packed));
+
+struct Fadt {
+    SdtHeader header;
+    uint32_t firmware_ctrl;
+    uint32_t dsdt;
+    uint8_t reserved0;
+    uint8_t preferred_pm_profile;
+    uint16_t sci_int;
+    uint32_t smi_cmd;
+    uint8_t acpi_enable;
+    uint8_t acpi_disable;
+    uint8_t s4bios_req;
+    uint8_t pstate_cnt;
+    uint32_t pm1a_evt_blk;
+    uint32_t pm1b_evt_blk;
+    uint32_t pm1a_cnt_blk;
+    uint32_t pm1b_cnt_blk;
+} __attribute__((packed));
+
+uint16_t g_pm1a_control_block = 0;
+uint16_t g_pm1b_control_block = 0;
+uint16_t g_sleep_type_a = 0;
+uint16_t g_sleep_type_b = 0;
+bool g_power_ready = false;
+
+bool signatureEquals(const char* signature, const char* expected, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        if (signature[i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool checksumOk(const uint8_t* bytes, uint32_t length) {
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < length; ++i) {
+        sum = static_cast<uint8_t>(sum + bytes[i]);
+    }
+    return sum == 0;
+}
+
+bool validSdt(const SdtHeader* header, const char* signature) {
+    return header != nullptr &&
+        header->length >= sizeof(SdtHeader) &&
+        signatureEquals(header->signature, signature, 4) &&
+        checksumOk(reinterpret_cast<const uint8_t*>(header), header->length);
+}
+
+uint8_t amlByte(const uint8_t*& cursor, const uint8_t* end) {
+    if (cursor >= end) {
+        return 0;
+    }
+    return *cursor++;
+}
+
+uint32_t amlPkgLength(const uint8_t*& cursor, const uint8_t* end) {
+    if (cursor >= end) {
+        return 0;
+    }
+
+    const uint8_t lead = amlByte(cursor, end);
+    const uint8_t byte_count = lead >> 6;
+    uint32_t length = lead & 0x3F;
+    if (byte_count == 0) {
+        return length;
+    }
+
+    length = lead & 0x0F;
+    for (uint8_t i = 0; i < byte_count && cursor < end; ++i) {
+        length |= static_cast<uint32_t>(amlByte(cursor, end)) << (4 + i * 8);
+    }
+    return length;
+}
+
+bool amlValue(const uint8_t*& cursor, const uint8_t* end, uint8_t& value) {
+    if (cursor >= end) {
+        return false;
+    }
+
+    const uint8_t opcode = amlByte(cursor, end);
+    if (opcode == 0x00) {
+        value = 0;
+        return true;
+    }
+    if (opcode == 0x01) {
+        value = 1;
+        return true;
+    }
+    if (opcode == 0x0A && cursor < end) {
+        value = amlByte(cursor, end);
+        return true;
+    }
+
+    return false;
+}
+
+bool parseS5Package(const SdtHeader* dsdt, uint16_t& sleep_type_a, uint16_t& sleep_type_b) {
+    if (!validSdt(dsdt, "DSDT")) {
+        return false;
+    }
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(dsdt);
+    const uint8_t* cursor = bytes + sizeof(SdtHeader);
+    const uint8_t* end = bytes + dsdt->length;
+
+    while (cursor + 5 < end) {
+        if (cursor[0] != '_' || cursor[1] != 'S' || cursor[2] != '5' || cursor[3] != '_') {
+            ++cursor;
+            continue;
+        }
+
+        cursor += 4;
+        if (cursor >= end || *cursor != 0x12) {
+            continue;
+        }
+        ++cursor;
+        const uint32_t package_length = amlPkgLength(cursor, end);
+        const uint8_t* package_end = cursor + package_length;
+        if (package_end > end || cursor >= package_end) {
+            return false;
+        }
+
+        amlByte(cursor, package_end); // element count
+        uint8_t value_a = 0;
+        uint8_t value_b = 0;
+        if (!amlValue(cursor, package_end, value_a) || !amlValue(cursor, package_end, value_b)) {
+            return false;
+        }
+
+        sleep_type_a = static_cast<uint16_t>(value_a) << 10;
+        sleep_type_b = static_cast<uint16_t>(value_b) << 10;
+        return true;
+    }
+
+    return false;
+}
+
+bool setupFromFadt(const Fadt* fadt) {
+    if (!validSdt(&fadt->header, "FACP") || fadt->pm1a_cnt_blk == 0 || fadt->dsdt == 0) {
+        return false;
+    }
+
+    uint16_t sleep_type_a = 0;
+    uint16_t sleep_type_b = 0;
+    parseS5Package(reinterpret_cast<const SdtHeader*>(fadt->dsdt), sleep_type_a, sleep_type_b);
+
+    g_pm1a_control_block = static_cast<uint16_t>(fadt->pm1a_cnt_blk);
+    g_pm1b_control_block = static_cast<uint16_t>(fadt->pm1b_cnt_blk);
+    g_sleep_type_a = sleep_type_a;
+    g_sleep_type_b = sleep_type_b;
+    g_power_ready = true;
+    serialWrite("acpi: power control ready\n");
+    return true;
+}
+
+bool setupFromRsdt(const SdtHeader* rsdt) {
+    if (!validSdt(rsdt, "RSDT")) {
+        return false;
+    }
+
+    const uint32_t entries = (rsdt->length - sizeof(SdtHeader)) / sizeof(uint32_t);
+    const auto* entry = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(rsdt) + sizeof(SdtHeader));
+    for (uint32_t i = 0; i < entries; ++i) {
+        const auto* header = reinterpret_cast<const SdtHeader*>(entry[i]);
+        if (validSdt(header, "FACP")) {
+            return setupFromFadt(reinterpret_cast<const Fadt*>(header));
+        }
+    }
+
+    return false;
+}
+
+bool setupFromRsdp(const Rsdp* rsdp) {
+    if (rsdp == nullptr || !signatureEquals(rsdp->signature, "RSD PTR ", 8) || !checksumOk(reinterpret_cast<const uint8_t*>(rsdp), 20)) {
+        return false;
+    }
+
+    if (rsdp->rsdt_address == 0) {
+        return false;
+    }
+
+    return setupFromRsdt(reinterpret_cast<const SdtHeader*>(rsdp->rsdt_address));
+}
+
+} // namespace
+
+void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
+    g_power_ready = false;
+    if (multiboot_info == nullptr) {
+        return;
+    }
+
+    const uint32_t start = reinterpret_cast<uint32_t>(multiboot_info) + sizeof(Multiboot2Info);
+    const uint32_t end = reinterpret_cast<uint32_t>(multiboot_info) + multiboot_info->total_size;
+    for (uint32_t scan = start; scan < end;) {
+        const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan);
+        if (tag->type == kMultiboot2TagTypeEnd) {
+            break;
+        }
+        if ((tag->type == kMultiboot2TagTypeAcpiOld || tag->type == kMultiboot2TagTypeAcpiNew) && tag->size > sizeof(Multiboot2Tag)) {
+            const auto* rsdp = reinterpret_cast<const Rsdp*>(scan + sizeof(Multiboot2Tag));
+            if (setupFromRsdp(rsdp)) {
+                return;
+            }
+        }
+        scan += (tag->size + 7u) & ~7u;
+    }
+
+    serialWrite("acpi: power control unavailable\n");
+}
+
+bool acpiPowerOff() {
+    if (!g_power_ready || g_pm1a_control_block == 0) {
+        return false;
+    }
+
+    out16(g_pm1a_control_block, g_sleep_type_a | kAcpiSleepEnable);
+    if (g_pm1b_control_block != 0) {
+        out16(g_pm1b_control_block, g_sleep_type_b | kAcpiSleepEnable);
+    }
+    return true;
+}
+
+} // namespace sagami::kernel

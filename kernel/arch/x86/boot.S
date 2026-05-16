@@ -1,5 +1,11 @@
 .set MULTIBOOT2_MAGIC, 0xE85250D6
 .set MULTIBOOT2_ARCH_I386, 0
+#ifndef SAGAMI_BOOT_WIDTH
+#define SAGAMI_BOOT_WIDTH 1024
+#endif
+#ifndef SAGAMI_BOOT_HEIGHT
+#define SAGAMI_BOOT_HEIGHT 768
+#endif
 .set HEADER_LENGTH, multiboot2_header_end - multiboot2_header
 .set CHECKSUM, -(MULTIBOOT2_MAGIC + MULTIBOOT2_ARCH_I386 + HEADER_LENGTH)
 
@@ -21,8 +27,8 @@ multiboot2_header:
 .short 5
 .short 0
 .long 20
-.long 1024
-.long 768
+.long SAGAMI_BOOT_WIDTH
+.long SAGAMI_BOOT_HEIGHT
 .long 32
 
 .align 8

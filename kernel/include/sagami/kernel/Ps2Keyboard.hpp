@@ -8,13 +8,16 @@ class Ps2Controller;
 
 enum class Key {
     None,
+    CtrlQ, CtrlS,
     Up, Down, Left, Right,
     Return, Space, Backspace, Escape,
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     UpperA, UpperB, UpperC, UpperD, UpperE, UpperF, UpperG, UpperH, UpperI, UpperJ, UpperK, UpperL, UpperM,
     UpperN, UpperO, UpperP, UpperQ, UpperR, UpperS, UpperT, UpperU, UpperV, UpperW, UpperX, UpperY, UpperZ,
     Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
-    Slash, Dot, Comma,
+    Slash, Dot, Comma, Minus, Equals, LeftBracket, RightBracket, Semicolon, Quote, Backslash, Grave,
+    Exclamation, At, Hash, Dollar, Percent, Caret, Ampersand, Star, LeftParen, RightParen,
+    Underscore, Plus, LeftBrace, RightBrace, Colon, DoubleQuote, Pipe, LessThan, GreaterThan, Question, Tilde,
 };
 
 class Ps2Keyboard {
@@ -26,8 +29,10 @@ private:
     [[nodiscard]] Key applyLetterCase(Key key) const;
 
     bool extended_ = false;
+    bool release_prefix_ = false;
     bool left_shift_down_ = false;
     bool right_shift_down_ = false;
+    bool control_down_ = false;
     bool caps_lock_down_ = false;
     bool uppercase_enabled_ = false;
 };

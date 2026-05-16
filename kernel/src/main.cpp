@@ -1,3 +1,5 @@
+#include "sagami/kernel/Acpi.hpp"
+#include "sagami/kernel/Bga.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DisplayDevice.hpp"
 #include "sagami/kernel/File.hpp"
@@ -14,6 +16,8 @@
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Syscall.hpp"
 #include "sagami/kernel/UserModeTest.hpp"
+#include "sagami/kernel/VboxGuest.hpp"
+#include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Vfs.hpp"
 
 namespace sagami::kernel {
@@ -24,8 +28,8 @@ Desktop* g_desktop = nullptr;
 #include <stdint.h>
 
 namespace {
-constexpr uint32_t kBackBufferWidth = 1024;
-constexpr uint32_t kBackBufferHeight = 768;
+constexpr uint32_t kBackBufferWidth = 3840;
+constexpr uint32_t kBackBufferHeight = 2160;
 constexpr uint32_t kTimerHz = 120;
 alignas(16) uint8_t g_back_buffer[kBackBufferWidth * kBackBufferHeight * 4];
 alignas(16) uint8_t g_drag_buffer[kBackBufferWidth * kBackBufferHeight * 4];
@@ -79,6 +83,9 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
             scan_addr += (tag->size + 7) & ~static_cast<uint32_t>(7);
         }
         setTotalMemoryKib(total_memory_kib);
+        initializeAcpiPower(info);
+        initializeVideoDriver(info);
+        initializeVboxGuest();
 
         auto tag_addr = multiboot_info + sizeof(Multiboot2Info);
         while (tag_addr < end_addr) {
@@ -100,6 +107,9 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                     .green_pos = fb_tag->color_info[2],
                     .blue_pos = fb_tag->color_info[4],
                 };
+                if (videoDriverReady()) {
+                    fb_info = currentFramebufferInfo();
+                }
 
                 Framebuffer framebuffer {fb_info};
                 if (framebuffer.valid()) {
@@ -126,10 +136,8 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                     initializeScheduler();
                     kernelFdTable().initializeStandardFiles();
 
-#ifdef SAGAMI_RUN_INIT_ELF
                     serialWrite("starting init ELF\n");
                     runEmbeddedInitProcess();
-#endif
 
                     initializePit(kTimerHz);
                     initializePs2Input();
@@ -149,6 +157,7 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                     uint32_t last_render_tick = static_cast<uint32_t>(timerTicks());
                     uint32_t last_clock_tick = last_render_tick;
                     uint32_t last_caret_tick = last_render_tick;
+                    uint32_t last_bga_watch_tick = last_render_tick;
                     bool dirty = false;
                     asm volatile("sti");
 
@@ -170,6 +179,24 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                         }
 
                         const uint32_t tick = static_cast<uint32_t>(timerTicks());
+                        uint32_t requested_width = 0;
+                        uint32_t requested_height = 0;
+                        uint32_t requested_bpp = 32;
+                        if (desktop.consumeVideoModeRequest(requested_width, requested_height, requested_bpp) &&
+                            requested_width <= kBackBufferWidth && requested_height <= kBackBufferHeight &&
+                            setVideoMode(requested_width, requested_height, requested_bpp)) {
+                            const FramebufferInfo next_info = currentFramebufferInfo();
+                            if (next_info.address != 0) {
+                                initializeDisplayDevice(next_info);
+                                framebuffer = Framebuffer {next_info};
+                                back_buffer = Framebuffer {next_info};
+                                back_buffer.setDrawBuffer(g_back_buffer);
+                                drag_buffer = Framebuffer {next_info};
+                                drag_buffer.setDrawBuffer(g_drag_buffer);
+                                desktop.resize(next_info.width, next_info.height);
+                                dirty = true;
+                            }
+                        }
                         const Rect old_cursor_rect = desktop.cursorDamageRect();
                         const bool cursor_moved = desktop.animateCursor();
                         if (cursor_moved) {
@@ -190,6 +217,24 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                         if (tick - last_clock_tick >= kTimerHz) {
                             last_clock_tick = tick;
                             if (!moving_window && !selecting_region) {
+                                dirty = true;
+                            }
+                        }
+                        if (tick - last_bga_watch_tick >= kTimerHz) {
+                            last_bga_watch_tick = tick;
+                            bool video_changed = bgaResolutionWatchdog();
+                            video_changed = vboxGuestPollDisplayChange(framebuffer.width(), framebuffer.height()) || video_changed;
+                            if (video_changed) {
+                                const FramebufferInfo next_info = currentFramebufferInfo();
+                                if (next_info.width <= kBackBufferWidth && next_info.height <= kBackBufferHeight && next_info.address != 0) {
+                                    initializeDisplayDevice(next_info);
+                                    framebuffer = Framebuffer {next_info};
+                                    back_buffer = Framebuffer {next_info};
+                                    back_buffer.setDrawBuffer(g_back_buffer);
+                                    drag_buffer = Framebuffer {next_info};
+                                    drag_buffer.setDrawBuffer(g_drag_buffer);
+                                    desktop.resize(next_info.width, next_info.height);
+                                }
                                 dirty = true;
                             }
                         }

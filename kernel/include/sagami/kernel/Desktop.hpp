@@ -48,6 +48,7 @@ class Desktop {
 public:
     Desktop(uint32_t screen_width, uint32_t screen_height);
 
+    void resize(uint32_t screen_width, uint32_t screen_height);
     void moveCursor(int32_t dx, int32_t dy);
     bool handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_button, bool right_button);
     void handleKey(Key key);
@@ -70,6 +71,7 @@ public:
     bool consumeSelectionDamage(Rect& previous, Rect& current);
     [[nodiscard]] bool movingWindow() const;
     [[nodiscard]] bool selectingRegion() const;
+    bool consumeVideoModeRequest(uint32_t& width, uint32_t& height, uint32_t& bpp);
 
 private:
     enum class AppTheme : uint8_t {
@@ -89,6 +91,9 @@ private:
 
     TerminalState terminal_ {};
     void putTerminalChar(char c);
+    bool handleTerminalEscape(char c);
+    void clearTerminal();
+    void clearTerminalLine(uint32_t row);
     void scrollTerminal();
     void scrollTerminalToCaret();
     void drawWindowContent(Framebuffer& framebuffer, const WindowModel& window);
@@ -130,6 +135,12 @@ private:
     WindowModel windows_[window_count];
     uint32_t terminal_col_offset_ = 0;
     uint32_t terminal_row_offset_ = 0;
+    uint8_t terminal_escape_state_ = 0;
+    uint32_t terminal_csi_values_[2] {};
+    uint8_t terminal_csi_index_ = 0;
+    bool terminal_ansi_output_ = false;
+    bool terminal_csi_private_ = false;
+    bool terminal_application_mode_ = false;
     bool terminal_block_active_ = false;
     bool terminal_block_dragging_ = false;
     uint32_t terminal_block_start_row_ = 0;
@@ -137,6 +148,10 @@ private:
     uint32_t terminal_block_start_col_ = 0;
     uint32_t terminal_block_end_col_ = 0;
     bool render_requested_ = false;
+    bool video_mode_request_pending_ = false;
+    uint32_t requested_video_width_ = 0;
+    uint32_t requested_video_height_ = 0;
+    uint32_t requested_video_bpp_ = 32;
     AppTheme theme_ = AppTheme::Graphite;
     bool cursor_smoothing_enabled_ = true;
     bool terminal_history_enabled_ = true;

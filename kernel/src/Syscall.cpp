@@ -1,5 +1,6 @@
 #include "sagami/kernel/Syscall.hpp"
 
+#include "sagami/kernel/Acpi.hpp"
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/MemoryObject.hpp"
 #include "sagami/kernel/Paging.hpp"
@@ -188,6 +189,7 @@ uint32_t sysSystemInfo(SyscallRegisters& registers) {
 
     info->uptime_seconds = static_cast<uint32_t>(timerTicks()) / 120u;
     info->total_memory_kib = g_total_memory_kib;
+    info->used_memory_kib = allocatedMemoryKib();
     const DateTime date_time = readRtcDateTime();
     info->year = date_time.year;
     info->month = date_time.month;
@@ -216,9 +218,25 @@ uint32_t sysReboot(SyscallRegisters&) {
     }
 }
 
+uint32_t sysShutdown(SyscallRegisters&) {
+    serialWrite("sys_shutdown\n");
+    asm volatile("cli");
+
+    acpiPowerOff();
+
+    // ACPI power-off ports used by QEMU/Bochs and VirtualBox.
+    out16(0x604, 0x2000);
+    out16(0xB004, 0x2000);
+    out16(0x4004, 0x3400);
+
+    for (;;) {
+        asm volatile("hlt");
+    }
+}
+
 using Handler = uint32_t (*)(SyscallRegisters&);
 
-Handler g_handlers[16] {};
+Handler g_handlers[17] {};
 
 } // namespace
 
@@ -238,11 +256,12 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Ftruncate)] = sysFtruncate;
     g_handlers[static_cast<uint32_t>(SyscallNumber::SystemInfo)] = sysSystemInfo;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Reboot)] = sysReboot;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Shutdown)] = sysShutdown;
 }
 
 uint32_t dispatchSyscall(SyscallRegisters& registers) {
     const uint32_t number = registers.eax;
-    if (number >= 16 || g_handlers[number] == nullptr) {
+    if (number >= 17 || g_handlers[number] == nullptr) {
         return static_cast<uint32_t>(-38);
     }
 

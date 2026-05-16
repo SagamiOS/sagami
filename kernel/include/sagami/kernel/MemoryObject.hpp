@@ -7,7 +7,7 @@
 namespace sagami::kernel {
 
 struct MemoryObject {
-    static constexpr uint32_t max_pages = 1024;
+    static constexpr uint32_t max_pages = 8192;
 
     uint32_t size = 0;
     uint32_t page_count = 0;

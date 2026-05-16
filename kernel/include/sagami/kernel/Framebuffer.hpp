@@ -21,6 +21,13 @@ struct Rect {
     int32_t height = 0;
 };
 
+struct BitmapSprite {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    const uint32_t* pixels = nullptr; // 0xAARRGGBB
+    bool premultiplied_alpha = false;
+};
+
 struct FramebufferInfo {
     uint64_t address = 0;
     uint32_t pitch = 0;
@@ -52,6 +59,12 @@ public:
     void fillRect(Rect rect, Rgba color);
     void blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha);
     void drawRect(Rect rect, Rgba color);
+    void drawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, Rgba color);
+    void drawLineThick(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t thickness, Rgba color);
+    void drawRoundedRect(Rect rect, int32_t radius, Rgba color);
+    void drawSprite(const BitmapSprite& sprite, int32_t x, int32_t y);
+    void drawSpriteAlpha(const BitmapSprite& sprite, int32_t x, int32_t y, uint8_t alpha);
+    void drawSpriteScaled(const BitmapSprite& sprite, Rect destination, uint8_t alpha = 255);
     void drawSelectionRect(Rect rect);
     void drawDesktop(Rgba topbar = Rgba {0, 0, 0, 255}, Rgba topbar_text = Rgba {255, 255, 255, 255}, Rgba menu_text = Rgba {220, 220, 220, 255});
     void drawWindow(Rect frame, const char* title, bool focused, Rgba border = Rgba {95, 105, 115, 255}, Rgba title_bar = Rgba {58, 60, 62, 255}, Rgba client_bg = Rgba {0, 0, 0, 255}, Rgba title_color = Rgba {220, 220, 220, 255});

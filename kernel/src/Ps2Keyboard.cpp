@@ -3,6 +3,23 @@
 #include "sagami/kernel/Ps2Controller.hpp"
 
 namespace sagami::kernel {
+namespace {
+
+bool isJapaneseImeKey(uint8_t code) {
+    switch (code) {
+    case 0x29: // Zenkaku/Hankaku on JP keyboards; grave on US keyboards.
+    case 0x70: // Hiragana/Katakana candidates on some PS/2 sets.
+    case 0x73: // Ro on JP keyboards.
+    case 0x79: // Henkan on JP keyboards.
+    case 0x7B: // Muhenkan on JP keyboards.
+    case 0x7D: // Yen on JP keyboards.
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
 
 void Ps2Keyboard::initialize(Ps2Controller& controller) {
     controller.writeCommand(0xAE);
@@ -19,6 +36,11 @@ void Ps2Keyboard::initialize(Ps2Controller& controller) {
 }
 
 Key Ps2Keyboard::handleByte(uint8_t scancode) {
+    if (scancode == 0xF0) {
+        release_prefix_ = true;
+        return Key::None;
+    }
+
     if (scancode == 0xE0) {
         extended_ = true;
         return Key::None;
@@ -28,6 +50,15 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
     const uint8_t code = scancode & 0x7F;
     const bool was_extended = extended_;
     extended_ = false;
+
+    if (release_prefix_) {
+        release_prefix_ = false;
+        return Key::None;
+    }
+
+    if (isJapaneseImeKey(code)) {
+        return Key::None;
+    }
 
     if (!was_extended && code == 0x2A) {
         left_shift_down_ = !released;
@@ -41,6 +72,10 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
         if (!released && caps_lock_down_) {
             uppercase_enabled_ = !uppercase_enabled_;
         }
+        return Key::None;
+    }
+    if (code == 0x1D) {
+        control_down_ = !released;
         return Key::None;
     }
     if (!was_extended && code == 0x3A) {
@@ -65,6 +100,7 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
         }
     }
 
+    const bool shift_down = left_shift_down_ || right_shift_down_;
     switch (code) {
     case 0x01: return Key::Escape;
     case 0x1C: return Key::Return;
@@ -74,13 +110,19 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
     case 0x12: return applyLetterCase(Key::E); case 0x21: return applyLetterCase(Key::F); case 0x22: return applyLetterCase(Key::G); case 0x23: return applyLetterCase(Key::H);
     case 0x17: return applyLetterCase(Key::I); case 0x24: return applyLetterCase(Key::J); case 0x25: return applyLetterCase(Key::K); case 0x26: return applyLetterCase(Key::L);
     case 0x32: return applyLetterCase(Key::M); case 0x31: return applyLetterCase(Key::N); case 0x18: return applyLetterCase(Key::O); case 0x19: return applyLetterCase(Key::P);
-    case 0x10: return applyLetterCase(Key::Q); case 0x13: return applyLetterCase(Key::R); case 0x1F: return applyLetterCase(Key::S); case 0x14: return applyLetterCase(Key::T);
+    case 0x10: return control_down_ ? Key::CtrlQ : applyLetterCase(Key::Q); case 0x13: return applyLetterCase(Key::R); case 0x1F: return control_down_ ? Key::CtrlS : applyLetterCase(Key::S); case 0x14: return applyLetterCase(Key::T);
     case 0x16: return applyLetterCase(Key::U); case 0x2F: return applyLetterCase(Key::V); case 0x11: return applyLetterCase(Key::W); case 0x2D: return applyLetterCase(Key::X);
     case 0x15: return applyLetterCase(Key::Y); case 0x2C: return applyLetterCase(Key::Z);
-    case 0x02: return Key::Num1; case 0x03: return Key::Num2; case 0x04: return Key::Num3; case 0x05: return Key::Num4;
-    case 0x06: return Key::Num5; case 0x07: return Key::Num6; case 0x08: return Key::Num7; case 0x09: return Key::Num8;
-    case 0x0A: return Key::Num9; case 0x0B: return Key::Num0;
-    case 0x35: return Key::Slash; case 0x34: return Key::Dot; case 0x33: return Key::Comma;
+    case 0x02: return shift_down ? Key::Exclamation : Key::Num1; case 0x03: return shift_down ? Key::At : Key::Num2;
+    case 0x04: return shift_down ? Key::Hash : Key::Num3; case 0x05: return shift_down ? Key::Dollar : Key::Num4;
+    case 0x06: return shift_down ? Key::Percent : Key::Num5; case 0x07: return shift_down ? Key::Caret : Key::Num6;
+    case 0x08: return shift_down ? Key::Ampersand : Key::Num7; case 0x09: return shift_down ? Key::Star : Key::Num8;
+    case 0x0A: return shift_down ? Key::LeftParen : Key::Num9; case 0x0B: return shift_down ? Key::RightParen : Key::Num0;
+    case 0x0C: return shift_down ? Key::Underscore : Key::Minus; case 0x0D: return shift_down ? Key::Plus : Key::Equals;
+    case 0x1A: return shift_down ? Key::LeftBrace : Key::LeftBracket; case 0x1B: return shift_down ? Key::RightBrace : Key::RightBracket;
+    case 0x27: return shift_down ? Key::Colon : Key::Semicolon; case 0x28: return shift_down ? Key::DoubleQuote : Key::Quote;
+    case 0x2B: return shift_down ? Key::Pipe : Key::Backslash;
+    case 0x35: return shift_down ? Key::Question : Key::Slash; case 0x34: return shift_down ? Key::GreaterThan : Key::Dot; case 0x33: return shift_down ? Key::LessThan : Key::Comma;
     default: return Key::None;
     }
 }

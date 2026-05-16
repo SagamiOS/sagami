@@ -1,0 +1,23 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace sagami::kernel {
+
+struct PciDevice {
+    uint8_t bus = 0;
+    uint8_t slot = 0;
+    uint8_t function = 0;
+    uint16_t vendor_id = 0xFFFF;
+    uint16_t device_id = 0xFFFF;
+};
+
+using PciScanCallback = void (*)(const PciDevice& device, void* context);
+
+uint32_t pciReadConfig32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset);
+void pciWriteConfig32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset, uint32_t value);
+uint16_t pciReadConfig16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset);
+void pciScan(PciScanCallback callback, void* context);
+uint32_t pciReadBar(const PciDevice& device, uint8_t bar_index);
+
+} // namespace sagami::kernel

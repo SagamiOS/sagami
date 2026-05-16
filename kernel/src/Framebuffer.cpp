@@ -16,6 +16,10 @@ int32_t minInt(int32_t a, int32_t b) {
     return a < b ? a : b;
 }
 
+int32_t absInt(int32_t value) {
+    return value < 0 ? -value : value;
+}
+
 Rgba mix(Rgba a, Rgba b, uint32_t amount, uint32_t max_amount) {
     return {
         static_cast<uint8_t>((a.r * (max_amount - amount) + b.r * amount) / max_amount),
@@ -43,6 +47,20 @@ bool inRoundedRect(Rect rect, int32_t radius, int32_t x, int32_t y) {
     const int32_t dx = x - cx;
     const int32_t dy = y - cy;
     return dx * dx + dy * dy <= radius * radius;
+}
+
+int32_t textWidth(const char* text) {
+    int32_t length = 0;
+    while (text[length] != '\0') {
+        ++length;
+    }
+    return length * BitmapFont::advance;
+}
+
+void drawRightAlignedText(Framebuffer& framebuffer, BitmapFont& font, int32_t right, int32_t y, const char* text, Rgba color) {
+    const int32_t x = right - textWidth(text);
+    font.drawText(framebuffer, x + 1, y + 1, text, {0, 0, 0, 210});
+    font.drawText(framebuffer, x, y, text, color);
 }
 
 } // namespace
@@ -132,6 +150,131 @@ void Framebuffer::drawRect(Rect rect, Rgba color) {
     fillRect({rect.x, rect.y + rect.height - 1, rect.width, 1}, color);
     fillRect({rect.x, rect.y, 1, rect.height}, color);
     fillRect({rect.x + rect.width - 1, rect.y, 1, rect.height}, color);
+}
+
+void Framebuffer::drawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, Rgba color) {
+    const int32_t dx = absInt(x1 - x0);
+    const int32_t sx = x0 < x1 ? 1 : -1;
+    const int32_t dy = -absInt(y1 - y0);
+    const int32_t sy = y0 < y1 ? 1 : -1;
+    int32_t error = dx + dy;
+
+    for (;;) {
+        if (color.a == 255) {
+            putPixel(x0, y0, color);
+        } else {
+            blendPixel(x0, y0, color, color.a);
+        }
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        const int32_t e2 = error * 2;
+        if (e2 >= dy) {
+            error += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            error += dx;
+            y0 += sy;
+        }
+    }
+}
+
+void Framebuffer::drawLineThick(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t thickness, Rgba color) {
+    if (thickness <= 1) {
+        drawLine(x0, y0, x1, y1, color);
+        return;
+    }
+
+    const int32_t radius = thickness / 2;
+    const int32_t dx = absInt(x1 - x0);
+    const int32_t dy = absInt(y1 - y0);
+    if (dx >= dy) {
+        for (int32_t offset = -radius; offset <= radius; ++offset) {
+            drawLine(x0, y0 + offset, x1, y1 + offset, color);
+        }
+    } else {
+        for (int32_t offset = -radius; offset <= radius; ++offset) {
+            drawLine(x0 + offset, y0, x1 + offset, y1, color);
+        }
+    }
+}
+
+void Framebuffer::drawRoundedRect(Rect rect, int32_t radius, Rgba color) {
+    fillRoundedRect(rect, radius, color, color.a);
+}
+
+void Framebuffer::drawSprite(const BitmapSprite& sprite, int32_t x, int32_t y) {
+    drawSpriteAlpha(sprite, x, y, 255);
+}
+
+void Framebuffer::drawSpriteAlpha(const BitmapSprite& sprite, int32_t x, int32_t y, uint8_t alpha) {
+    if (sprite.pixels == nullptr || sprite.width == 0 || sprite.height == 0 || alpha == 0) {
+        return;
+    }
+
+    const int32_t left = maxInt(x, 0);
+    const int32_t top = maxInt(y, 0);
+    const int32_t right = minInt(x + static_cast<int32_t>(sprite.width), static_cast<int32_t>(width_));
+    const int32_t bottom = minInt(y + static_cast<int32_t>(sprite.height), static_cast<int32_t>(height_));
+    if (left >= right || top >= bottom) {
+        return;
+    }
+
+    for (int32_t py = top; py < bottom; ++py) {
+        const uint32_t source_y = static_cast<uint32_t>(py - y);
+        for (int32_t px = left; px < right; ++px) {
+            const uint32_t source_x = static_cast<uint32_t>(px - x);
+            const uint32_t pixel = sprite.pixels[source_y * sprite.width + source_x];
+            uint8_t source_alpha = static_cast<uint8_t>(pixel >> 24);
+            if (source_alpha == 0) {
+                continue;
+            }
+            source_alpha = static_cast<uint8_t>((static_cast<uint32_t>(source_alpha) * alpha) / 255u);
+            const Rgba color {
+                static_cast<uint8_t>((pixel >> 16) & 0xFF),
+                static_cast<uint8_t>((pixel >> 8) & 0xFF),
+                static_cast<uint8_t>(pixel & 0xFF),
+                source_alpha,
+            };
+            blendPixel(px, py, color, source_alpha);
+        }
+    }
+}
+
+void Framebuffer::drawSpriteScaled(const BitmapSprite& sprite, Rect destination, uint8_t alpha) {
+    if (sprite.pixels == nullptr || sprite.width == 0 || sprite.height == 0 ||
+        destination.width <= 0 || destination.height <= 0 || alpha == 0) {
+        return;
+    }
+
+    const int32_t left = maxInt(destination.x, 0);
+    const int32_t top = maxInt(destination.y, 0);
+    const int32_t right = minInt(destination.x + destination.width, static_cast<int32_t>(width_));
+    const int32_t bottom = minInt(destination.y + destination.height, static_cast<int32_t>(height_));
+    if (left >= right || top >= bottom) {
+        return;
+    }
+
+    for (int32_t py = top; py < bottom; ++py) {
+        const uint32_t source_y = static_cast<uint32_t>((py - destination.y) * static_cast<int32_t>(sprite.height) / destination.height);
+        for (int32_t px = left; px < right; ++px) {
+            const uint32_t source_x = static_cast<uint32_t>((px - destination.x) * static_cast<int32_t>(sprite.width) / destination.width);
+            const uint32_t pixel = sprite.pixels[source_y * sprite.width + source_x];
+            uint8_t source_alpha = static_cast<uint8_t>(pixel >> 24);
+            if (source_alpha == 0) {
+                continue;
+            }
+            source_alpha = static_cast<uint8_t>((static_cast<uint32_t>(source_alpha) * alpha) / 255u);
+            const Rgba color {
+                static_cast<uint8_t>((pixel >> 16) & 0xFF),
+                static_cast<uint8_t>((pixel >> 8) & 0xFF),
+                static_cast<uint8_t>(pixel & 0xFF),
+                source_alpha,
+            };
+            blendPixel(px, py, color, source_alpha);
+        }
+    }
 }
 
 void Framebuffer::drawSelectionRect(Rect rect) {
@@ -277,6 +420,11 @@ void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {
     fillRect({10, 40, 40, 40}, icon_bg); // Terminal icon placeholder
     fillRect({10, 90, 40, 40}, icon_bg); // Gears icon placeholder
     fillRect({10, 140, 40, 40}, icon_bg); // Doom icon placeholder
+
+    const int32_t build_right = static_cast<int32_t>(width_) - 18;
+    const int32_t build_y = static_cast<int32_t>(height_) - BitmapFont::line_height * 2 - 18;
+    drawRightAlignedText(*this, font, build_right, build_y, "Sagami OS", {245, 247, 250, 255});
+    drawRightAlignedText(*this, font, build_right, build_y + BitmapFont::line_height, "Build prerelease.20260516", {225, 230, 238, 255});
 }
 
 void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color) {

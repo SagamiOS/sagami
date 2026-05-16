@@ -20,11 +20,13 @@ enum class SyscallNumber : uint32_t {
     Ftruncate = 13,
     SystemInfo = 14,
     Reboot = 15,
+    Shutdown = 16,
 };
 
 struct KernelSystemInfo {
     uint32_t uptime_seconds = 0;
     uint32_t total_memory_kib = 0;
+    uint32_t used_memory_kib = 0;
     uint16_t year = 2000;
     uint8_t month = 1;
     uint8_t day = 1;

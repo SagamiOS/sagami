@@ -1,6 +1,7 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/Font.hpp"
+#include "sagami/kernel/VideoDriver.hpp"
 
 namespace sagami::kernel {
 
@@ -20,6 +21,23 @@ constexpr int32_t kContextMenuItemHeight = 26;
 constexpr int32_t kSettingsSidebarWidth = 116;
 constexpr int32_t kSnapThreshold = 18;
 constexpr int32_t kCursorRightLimitPadding = 20;
+constexpr int32_t kTopbarMenuY = 0;
+constexpr int32_t kTopbarMenuHeight = 28;
+constexpr int32_t kTopbarMenuPaddingX = 8;
+
+struct DisplayPreset {
+    uint32_t width;
+    uint32_t height;
+    const char* label;
+    const char* compact_label;
+};
+
+constexpr DisplayPreset kDisplayPresets[] {
+    {1024, 768, "1024x768", "1024"},
+    {1280, 720, "1280x720", "720p"},
+    {1920, 1080, "1920x1080", "1080p"},
+    {3840, 2160, "3840x2160", "4K"},
+};
 
 int32_t clampInt(int32_t value, int32_t min_value, int32_t max_value) {
     if (value < min_value) {
@@ -86,6 +104,83 @@ bool containsPoint(Rect rect, int32_t x, int32_t y) {
            y < rect.y + rect.height;
 }
 
+bool menuHit(int32_t cursor_x, int32_t cursor_y, int32_t label_x, int32_t label_chars) {
+    const Rect rect {
+        label_x - kTopbarMenuPaddingX,
+        kTopbarMenuY,
+        label_chars * BitmapFont::advance + kTopbarMenuPaddingX * 2,
+        kTopbarMenuHeight,
+    };
+    return containsPoint(rect, cursor_x, cursor_y);
+}
+
+void appendUint(char* text, int32_t& index, uint32_t value) {
+    char digits[10];
+    int32_t count = 0;
+    if (value == 0) {
+        text[index++] = '0';
+        return;
+    }
+    while (value > 0 && count < static_cast<int32_t>(sizeof(digits))) {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    }
+    while (count > 0) {
+        text[index++] = digits[--count];
+    }
+}
+
+void formatResolution(char* text, uint32_t width, uint32_t height) {
+    int32_t index = 0;
+    appendUint(text, index, width);
+    text[index++] = 'x';
+    appendUint(text, index, height);
+    text[index] = '\0';
+}
+
+int32_t stringWidth(const char* text) {
+    int32_t length = 0;
+    while (text[length] != '\0') {
+        ++length;
+    }
+    return length * BitmapFont::advance;
+}
+
+const char* compactVideoBackendName() {
+    switch (videoBackend()) {
+    case VideoBackend::VirtualBoxBga:
+        return "VBox BGA";
+    case VideoBackend::QemuBgaMmio:
+        return "QEMU BGA";
+    case VideoBackend::VmwareSvga:
+        return "VMware";
+    case VideoBackend::MultibootFramebuffer:
+        return "Boot FB";
+    default:
+        return videoBackendName();
+    }
+}
+
+const char* compactModeStatus() {
+    switch (videoBackend()) {
+    case VideoBackend::VirtualBoxBga:
+    case VideoBackend::Bga:
+        return "available";
+    case VideoBackend::QemuBgaMmio:
+        return "MMIO available";
+    case VideoBackend::VmwareSvga:
+        return "SVGA available";
+    case VideoBackend::Vbe:
+        return "boot VBE";
+    case VideoBackend::Gop:
+        return "boot GOP";
+    case VideoBackend::MultibootFramebuffer:
+        return "boot FB";
+    default:
+        return "unavailable";
+    }
+}
+
 } // namespace
 
 Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
@@ -96,11 +191,38 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
       cursor_target_x_(cursor_x_),
       cursor_target_y_(cursor_y_),
       windows_ {
-          WindowModel {{360, 198, 560, 360}, {360, 198, 560, 360}, "Files", WindowKind::Files, false, true, false, false},
-          WindowModel {{390, 130, 500, 360}, {390, 130, 500, 360}, "Settings", WindowKind::Settings, false, false, false, true},
+          WindowModel {{360, 198, 560, 360}, {360, 198, 560, 360}, "Files", WindowKind::Files, false, false, false, false},
+          WindowModel {{340, 130, 600, 430}, {340, 130, 600, 430}, "Settings", WindowKind::Settings, false, false, false, true},
           WindowModel {{320, 170, 420, 270}, {320, 170, 420, 270}, "About SagamiOS", WindowKind::About, false, false, false, true},
-          WindowModel {{2, 12, 700, 420}, {2, 12, 700, 420}, "Terminal", WindowKind::Terminal, true, true, false, false},
+          WindowModel {{2, 12, 700, 420}, {2, 12, 700, 420}, "Terminal", WindowKind::Terminal, false, false, false, false},
       } {}
+
+void Desktop::resize(uint32_t screen_width, uint32_t screen_height) {
+    screen_width_ = screen_width;
+    screen_height_ = screen_height;
+    cursor_x_ = clampInt(cursor_x_, 0, static_cast<int32_t>(screen_width_) - 20);
+    cursor_y_ = clampInt(cursor_y_, 0, static_cast<int32_t>(screen_height_) - 22);
+    cursor_target_x_ = clampInt(cursor_target_x_, 0, static_cast<int32_t>(screen_width_) - 20);
+    cursor_target_y_ = clampInt(cursor_target_y_, 0, static_cast<int32_t>(screen_height_) - 22);
+
+    for (uint32_t i = 0; i < window_count; ++i) {
+        if (windows_[i].maximized) {
+            windows_[i].frame = {0, 28, static_cast<int32_t>(screen_width_), static_cast<int32_t>(screen_height_) - 28};
+            continue;
+        }
+        if (windows_[i].frame.x + windows_[i].frame.width > static_cast<int32_t>(screen_width_)) {
+            windows_[i].frame.x = maxInt(0, static_cast<int32_t>(screen_width_) - windows_[i].frame.width);
+        }
+        if (windows_[i].frame.y + windows_[i].frame.height > static_cast<int32_t>(screen_height_)) {
+            windows_[i].frame.y = maxInt(28, static_cast<int32_t>(screen_height_) - windows_[i].frame.height);
+        }
+    }
+
+    context_menu_open_ = false;
+    dragging_ = false;
+    selecting_ = false;
+    render_requested_ = true;
+}
 
 void Desktop::moveCursor(int32_t dx, int32_t dy) {
     cursor_target_x_ = clampInt(cursor_target_x_ + dx, 0, static_cast<int32_t>(screen_width_) - 20);
@@ -176,23 +298,6 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
             return activated || true;
         }
 
-        if (cursor_y_ < 36) {
-            if (cursor_x_ >= 128 && cursor_x_ < 222) {
-                focusWindowByKind(WindowKind::Terminal);
-                return true;
-            } else if (cursor_x_ >= 234 && cursor_x_ < 304) {
-                focusWindowByKind(WindowKind::Files);
-                return true;
-            } else if (cursor_x_ >= 316 && cursor_x_ < 420) {
-                focusWindowByKind(WindowKind::Settings);
-                return true;
-            } else if (cursor_x_ >= 444 && cursor_x_ < 590) {
-                focusWindowByKind(WindowKind::About);
-                return true;
-            }
-            return false;
-        }
-
         bool hit_window = false;
         for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
             if (!windows_[i].visible) {
@@ -234,8 +339,25 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
         }
 
         if (!hit_window) {
-            beginSelection();
-            scene_dirty = true;
+            if (cursor_y_ < kTopbarMenuHeight) {
+                if (menuHit(cursor_x_, cursor_y_, 128, 8)) {
+                    focusWindowByKind(WindowKind::Terminal);
+                    return true;
+                } else if (menuHit(cursor_x_, cursor_y_, 234, 5)) {
+                    focusWindowByKind(WindowKind::Files);
+                    return true;
+                } else if (menuHit(cursor_x_, cursor_y_, 316, 8)) {
+                    focusWindowByKind(WindowKind::Settings);
+                    return true;
+                } else if (menuHit(cursor_x_, cursor_y_, 444, 5)) {
+                    focusWindowByKind(WindowKind::About);
+                    return true;
+                }
+                return false;
+            } else {
+                beginSelection();
+                scene_dirty = true;
+            }
         }
     }
 
@@ -268,15 +390,22 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
 }
 
 void Desktop::writeTerminal(const char* text, uint32_t length) {
+    terminal_ansi_output_ = false;
     for (uint32_t i = 0; i < length; ++i) {
         putTerminalChar(text[i]);
     }
-    scrollTerminalToCaret();
+    if (!terminal_ansi_output_ && !terminal_application_mode_) {
+        scrollTerminalToCaret();
+    }
     caret_visible_ = true;
     render_requested_ = true;
 }
 
 void Desktop::putTerminalChar(char c) {
+    if (handleTerminalEscape(c)) {
+        return;
+    }
+
     if (c == '\n') {
         terminal_.cursor_row++;
         terminal_.cursor_col = 0;
@@ -286,13 +415,7 @@ void Desktop::putTerminalChar(char c) {
             terminal_.lines[terminal_.cursor_row % terminal_rows][terminal_.cursor_col % terminal_columns] = ' ';
         }
     } else if (c == '\f') {
-        for (uint32_t i = 0; i < terminal_rows; ++i) {
-            for (uint32_t j = 0; j < terminal_columns; ++j) {
-                terminal_.lines[i][j] = ' ';
-            }
-        }
-        terminal_.cursor_row = 0;
-        terminal_.cursor_col = 0;
+        clearTerminal();
     } else {
         terminal_.lines[terminal_.cursor_row % terminal_rows][terminal_.cursor_col % terminal_columns] = c;
         terminal_.cursor_col++;
@@ -304,6 +427,110 @@ void Desktop::putTerminalChar(char c) {
 
     if (terminal_.cursor_row >= terminal_rows) {
         scrollTerminal();
+    }
+}
+
+bool Desktop::handleTerminalEscape(char c) {
+    if (terminal_escape_state_ == 0) {
+        if (c == '\x1B') {
+            terminal_ansi_output_ = true;
+            terminal_escape_state_ = 1;
+            terminal_csi_values_[0] = 0;
+            terminal_csi_values_[1] = 0;
+            terminal_csi_index_ = 0;
+            terminal_csi_private_ = false;
+            return true;
+        }
+        return false;
+    }
+
+    if (terminal_escape_state_ == 1) {
+        if (c == '[') {
+            terminal_escape_state_ = 2;
+            return true;
+        }
+        terminal_escape_state_ = 0;
+        return true;
+    }
+
+    if (c == '?') {
+        terminal_csi_private_ = true;
+        return true;
+    }
+    if (c >= '0' && c <= '9') {
+        terminal_csi_values_[terminal_csi_index_] =
+            terminal_csi_values_[terminal_csi_index_] * 10u + static_cast<uint32_t>(c - '0');
+        return true;
+    }
+    if (c == ';') {
+        if (terminal_csi_index_ < 1) {
+            terminal_csi_index_++;
+        }
+        return true;
+    }
+
+    const uint32_t first = terminal_csi_values_[0];
+    const uint32_t second = terminal_csi_values_[1];
+    if (terminal_csi_private_ && first == 1049 && c == 'h') {
+        terminal_application_mode_ = true;
+    } else if (terminal_csi_private_ && first == 1049 && c == 'l') {
+        terminal_application_mode_ = false;
+        scrollTerminalToCaret();
+    } else if (c == 'H' || c == 'f') {
+        uint32_t row = first == 0 ? 0 : first - 1;
+        uint32_t col = second == 0 ? 0 : second - 1;
+        if (row >= terminal_rows) {
+            row = terminal_rows - 1;
+        }
+        if (col >= terminal_columns) {
+            col = terminal_columns - 1;
+        }
+        terminal_.cursor_row = row;
+        terminal_.cursor_col = col;
+    } else if (c == 'J') {
+        if (first == 2 || first == 0) {
+            clearTerminal();
+        }
+    } else if (c == 'K') {
+        clearTerminalLine(terminal_.cursor_row);
+    } else if (c == 'A') {
+        const uint32_t amount = first == 0 ? 1 : first;
+        terminal_.cursor_row = terminal_.cursor_row > amount ? terminal_.cursor_row - amount : 0;
+    } else if (c == 'B') {
+        const uint32_t amount = first == 0 ? 1 : first;
+        terminal_.cursor_row = clampUint(terminal_.cursor_row + amount, terminal_rows - 1);
+    } else if (c == 'C') {
+        const uint32_t amount = first == 0 ? 1 : first;
+        terminal_.cursor_col = clampUint(terminal_.cursor_col + amount, terminal_columns - 1);
+    } else if (c == 'D') {
+        const uint32_t amount = first == 0 ? 1 : first;
+        terminal_.cursor_col = terminal_.cursor_col > amount ? terminal_.cursor_col - amount : 0;
+    }
+
+    terminal_escape_state_ = 0;
+    terminal_csi_values_[0] = 0;
+    terminal_csi_values_[1] = 0;
+    terminal_csi_index_ = 0;
+    terminal_csi_private_ = false;
+    return true;
+}
+
+void Desktop::clearTerminal() {
+    for (uint32_t i = 0; i < terminal_rows; ++i) {
+        clearTerminalLine(i);
+    }
+    terminal_.cursor_row = 0;
+    terminal_.cursor_col = 0;
+    terminal_row_offset_ = 0;
+    terminal_col_offset_ = 0;
+}
+
+void Desktop::clearTerminalLine(uint32_t row) {
+    if (row >= terminal_rows) {
+        return;
+    }
+    for (uint32_t j = 0; j < terminal_columns; ++j) {
+        terminal_.lines[row][j] = ' ';
     }
 }
 
@@ -388,6 +615,68 @@ void Desktop::handleKey(Key key) {
         c = '/';
     } else if (key == Key::Comma) {
         c = ',';
+    } else if (key == Key::Minus) {
+        c = '-';
+    } else if (key == Key::Equals) {
+        c = '=';
+    } else if (key == Key::LeftBracket) {
+        c = '[';
+    } else if (key == Key::RightBracket) {
+        c = ']';
+    } else if (key == Key::Semicolon) {
+        c = ';';
+    } else if (key == Key::Quote) {
+        c = '\'';
+    } else if (key == Key::Backslash) {
+        c = '\\';
+    } else if (key == Key::Grave) {
+        c = '`';
+    } else if (key == Key::Exclamation) {
+        c = '!';
+    } else if (key == Key::At) {
+        c = '@';
+    } else if (key == Key::Hash) {
+        c = '#';
+    } else if (key == Key::Dollar) {
+        c = '$';
+    } else if (key == Key::Percent) {
+        c = '%';
+    } else if (key == Key::Caret) {
+        c = '^';
+    } else if (key == Key::Ampersand) {
+        c = '&';
+    } else if (key == Key::Star) {
+        c = '*';
+    } else if (key == Key::LeftParen) {
+        c = '(';
+    } else if (key == Key::RightParen) {
+        c = ')';
+    } else if (key == Key::Underscore) {
+        c = '_';
+    } else if (key == Key::Plus) {
+        c = '+';
+    } else if (key == Key::LeftBrace) {
+        c = '{';
+    } else if (key == Key::RightBrace) {
+        c = '}';
+    } else if (key == Key::Colon) {
+        c = ':';
+    } else if (key == Key::DoubleQuote) {
+        c = '"';
+    } else if (key == Key::Pipe) {
+        c = '|';
+    } else if (key == Key::LessThan) {
+        c = '<';
+    } else if (key == Key::GreaterThan) {
+        c = '>';
+    } else if (key == Key::Question) {
+        c = '?';
+    } else if (key == Key::Tilde) {
+        c = '~';
+    } else if (key == Key::CtrlQ) {
+        c = '\x11';
+    } else if (key == Key::CtrlS) {
+        c = '\x13';
     }
 
     bool terminal_focused = false;
@@ -412,6 +701,14 @@ void Desktop::handleKey(Key key) {
         pushStdin('\x1B');
         pushStdin('[');
         pushStdin('B');
+    } else if (key == Key::Right) {
+        pushStdin('\x1B');
+        pushStdin('[');
+        pushStdin('C');
+    } else if (key == Key::Left) {
+        pushStdin('\x1B');
+        pushStdin('[');
+        pushStdin('D');
     }
 }
 
@@ -754,7 +1051,7 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     }
     y += 26;
 
-    const Rect appearance_group {main_x, y, main_w, 94};
+    const Rect appearance_group {main_x, y, main_w, 86};
     framebuffer.fillRect(appearance_group, card);
     framebuffer.drawRect(appearance_group, border);
     font.drawText(framebuffer, appearance_group.x + 14, appearance_group.y + 12, "Appearance", text);
@@ -767,15 +1064,15 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     const int32_t option_gap = 8;
     const int32_t option_width = (appearance_group.width - 120 - option_gap * 2) / 3;
     for (uint32_t i = 0; i < 3; ++i) {
-        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), appearance_group.y + 46, option_width, 28};
+        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), appearance_group.y + 44, option_width, 26};
         const bool selected = static_cast<uint8_t>(theme_) == i;
         framebuffer.fillRect(option, selected ? accent : control_bg);
         framebuffer.drawRect(option, selected ? accent : border);
         font.drawText(framebuffer, option.x + 6, option.y + 8, option_width > 60 ? theme_labels[i] : compact_theme_labels[i], selected ? Rgba {255, 255, 255, 255} : text);
     }
 
-    y += 112;
-    const Rect system_group {main_x, y, main_w, 108};
+    y += 102;
+    const Rect system_group {main_x, y, main_w, 178};
     framebuffer.fillRect(system_group, card);
     framebuffer.drawRect(system_group, border);
     font.drawText(framebuffer, system_group.x + 14, system_group.y + 12, "System", text);
@@ -791,8 +1088,32 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     framebuffer.fillRect({toggle.x + (terminal_history_enabled_ ? 27 : 3), toggle.y + 3, 18, 18}, {255, 255, 255, 255});
 
     framebuffer.fillRect({system_group.x + 14, system_group.y + 78, system_group.width - 28, 1}, border);
-    font.drawText(framebuffer, system_group.x + 14, system_group.y + 88, "Font", text);
-    font.drawText(framebuffer, system_group.x + system_group.width - 148, system_group.y + 88, "DejaVu Sans Mono", muted);
+    char resolution_text[24];
+    formatResolution(resolution_text, screen_width_, screen_height_);
+    font.drawText(framebuffer, system_group.x + 14, system_group.y + 88, "Resolution", text);
+    font.drawText(framebuffer, system_group.x + system_group.width - 150, system_group.y + 88, resolution_text, muted);
+    const int32_t preset_y = system_group.y + 106;
+    const int32_t preset_gap = 6;
+    const int32_t preset_width = (system_group.width - 28 - preset_gap * 3) / 4;
+    for (uint32_t i = 0; i < sizeof(kDisplayPresets) / sizeof(kDisplayPresets[0]); ++i) {
+        const Rect preset {
+            system_group.x + 14 + static_cast<int32_t>(i) * (preset_width + preset_gap),
+            preset_y,
+            preset_width,
+            24,
+        };
+        const bool selected = screen_width_ == kDisplayPresets[i].width && screen_height_ == kDisplayPresets[i].height;
+        framebuffer.fillRect(preset, selected ? accent : control_bg);
+        framebuffer.drawRect(preset, selected ? accent : border);
+        const char* preset_label = stringWidth(kDisplayPresets[i].label) + 10 <= preset_width ? kDisplayPresets[i].label : kDisplayPresets[i].compact_label;
+        font.drawText(framebuffer, preset.x + 5, preset.y + 6, preset_label, selected ? Rgba {255, 255, 255, 255} : text);
+    }
+    framebuffer.fillRect({system_group.x + 14, system_group.y + 136, system_group.width - 28, 1}, border);
+    font.drawText(framebuffer, system_group.x + 14, system_group.y + 144, "Video", text);
+    const int32_t value_x = system_group.x + system_group.width - 150;
+    font.drawText(framebuffer, value_x, system_group.y + 144, compactVideoBackendName(), muted);
+    font.drawText(framebuffer, system_group.x + 14, system_group.y + 160, "Mode set", text);
+    font.drawText(framebuffer, value_x, system_group.y + 160, compactModeStatus(), muted);
 }
 
 void Desktop::drawAbout(Framebuffer& framebuffer, const WindowModel& window) {
@@ -1125,7 +1446,7 @@ bool Desktop::activateSettingsControl(const WindowModel& window) {
     const int32_t option_gap = 8;
     const int32_t option_width = (main_w - 120 - option_gap * 2) / 3;
     for (uint32_t i = 0; i < 3; ++i) {
-        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), y + 46, option_width, 28};
+        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), y + 44, option_width, 26};
         if (containsPoint(option, cursor_x_, cursor_y_)) {
             theme_ = static_cast<AppTheme>(i);
             render_requested_ = true;
@@ -1133,7 +1454,7 @@ bool Desktop::activateSettingsControl(const WindowModel& window) {
         }
     }
 
-    y += 112;
+    y += 102;
     const Rect terminal_toggle {main_x + main_w - 66, y + 45, 48, 24};
     if (containsPoint(terminal_toggle, cursor_x_, cursor_y_)) {
         terminal_history_enabled_ = !terminal_history_enabled_;
@@ -1142,7 +1463,39 @@ bool Desktop::activateSettingsControl(const WindowModel& window) {
         return true;
     }
 
+    const Rect system_group {main_x, y, main_w, 178};
+    const int32_t preset_y = system_group.y + 106;
+    const int32_t preset_gap = 6;
+    const int32_t preset_width = (system_group.width - 28 - preset_gap * 3) / 4;
+    for (uint32_t i = 0; i < sizeof(kDisplayPresets) / sizeof(kDisplayPresets[0]); ++i) {
+        const Rect preset {
+            system_group.x + 14 + static_cast<int32_t>(i) * (preset_width + preset_gap),
+            preset_y,
+            preset_width,
+            24,
+        };
+        if (containsPoint(preset, cursor_x_, cursor_y_)) {
+            requested_video_width_ = kDisplayPresets[i].width;
+            requested_video_height_ = kDisplayPresets[i].height;
+            requested_video_bpp_ = 32;
+            video_mode_request_pending_ = true;
+            render_requested_ = true;
+            return true;
+        }
+    }
+
     return false;
+}
+
+bool Desktop::consumeVideoModeRequest(uint32_t& width, uint32_t& height, uint32_t& bpp) {
+    if (!video_mode_request_pending_) {
+        return false;
+    }
+    width = requested_video_width_;
+    height = requested_video_height_;
+    bpp = requested_video_bpp_;
+    video_mode_request_pending_ = false;
+    return true;
 }
 
 CursorKind Desktop::cursorKind() const {
