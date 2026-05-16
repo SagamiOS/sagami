@@ -1,0 +1,78 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace sagami::kernel {
+
+enum class CursorKind : uint32_t;
+
+struct Rgba {
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+    uint8_t a = 255;
+};
+
+struct Rect {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+};
+
+struct FramebufferInfo {
+    uint64_t address = 0;
+    uint32_t pitch = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint8_t bpp = 0;
+    uint8_t type = 0;
+    uint8_t red_pos = 16;
+    uint8_t green_pos = 8;
+    uint8_t blue_pos = 0;
+};
+
+class Framebuffer {
+public:
+    explicit Framebuffer(const FramebufferInfo& info);
+
+    [[nodiscard]] bool valid() const { return buffer_ != nullptr && bpp_ == 32 && type_ == 1; }
+    [[nodiscard]] uint32_t width() const { return width_; }
+    [[nodiscard]] uint32_t height() const { return height_; }
+    [[nodiscard]] size_t byteSize() const { return static_cast<size_t>(pitch_) * height_; }
+    [[nodiscard]] uint32_t pitch() const { return pitch_; }
+
+    void setDrawBuffer(volatile uint8_t* buffer);
+    void copyRectFrom(const Framebuffer& source_buffer, Rect rect);
+    void presentFrom(const Framebuffer& back_buffer);
+    void presentRectFrom(const Framebuffer& back_buffer, Rect rect);
+
+    void clear(Rgba color);
+    void fillRect(Rect rect, Rgba color);
+    void blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha);
+    void drawRect(Rect rect, Rgba color);
+    void drawSelectionRect(Rect rect);
+    void drawDesktop();
+    void drawWindow(Rect frame, const char* title, bool focused);
+    void drawCursor(int32_t x, int32_t y, CursorKind kind);
+
+private:
+    void putPixel(int32_t x, int32_t y, Rgba color);
+    void blendRect(Rect rect, Rgba color, uint8_t alpha);
+    void fillRoundedRect(Rect rect, int32_t radius, Rgba color, uint8_t alpha);
+    [[nodiscard]] uint32_t pack(Rgba color) const;
+
+    volatile uint8_t* buffer_ = nullptr;
+    volatile uint8_t* front_buffer_ = nullptr;
+    uint32_t pitch_ = 0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint8_t bpp_ = 0;
+    uint8_t type_ = 0;
+    uint8_t red_pos_ = 16;
+    uint8_t green_pos_ = 8;
+    uint8_t blue_pos_ = 0;
+};
+
+} // namespace sagami::kernel

@@ -1,0 +1,49 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace sagami::kernel {
+
+struct File;
+
+using FileWriteFn = int32_t (*)(File& file, const char* buffer, uint32_t length);
+using FileReadFn = int32_t (*)(File& file, char* buffer, uint32_t length);
+using FilePollFn = uint32_t (*)(File& file);
+using FileTruncateFn = int32_t (*)(File& file, uint32_t size);
+using FileCloseFn = int32_t (*)(File& file);
+
+struct FileOps {
+    FileReadFn read = nullptr;
+    FileWriteFn write = nullptr;
+    FilePollFn poll = nullptr;
+    FileTruncateFn truncate = nullptr;
+    FileCloseFn close = nullptr;
+};
+
+struct File {
+    const FileOps* ops = nullptr;
+    void* private_data = nullptr;
+    uint32_t flags = 0;
+    bool close_on_close = false;
+};
+
+class FileDescriptorTable {
+public:
+    static constexpr uint32_t max_files = 32;
+
+    void initializeStandardFiles();
+    int32_t install(File* file);
+    File* get(uint32_t fd);
+    int32_t close(uint32_t fd);
+    File* duplicate(uint32_t fd);
+
+private:
+    File* files_[max_files] {};
+};
+
+FileDescriptorTable& kernelFdTable();
+
+void pushStdin(char c);
+
+} // namespace sagami::kernel

@@ -1,0 +1,31 @@
+# Default text handling
+* text=auto
+
+# Source files
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.S text eol=lf
+*.ld text eol=lf
+Makefile text eol=lf
+
+# Scripts and docs
+*.sh text eol=lf
+*.md text eol=lf
+
+# Windows cursor assets
+*.cur binary
+
+# Fonts and images
+*.ttf binary
+*.bmp binary
+*.jpg binary
+*.JPG binary
+*.png binary
+
+# Disk / boot images
+*.iso binary
+*.img binary
+*.elf binary
+*.bin binary

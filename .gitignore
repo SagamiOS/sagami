@@ -1,0 +1,33 @@
+# Build output
+/build/
+*.o
+*.a
+*.elf
+*.iso
+*.bin
+*.img
+*.map
+
+userland/compositor/build/
+
+/docs/md/
+
+# Generated kernel assets
+/kernel/generated/
+/kernel/include/sagami/kernel/generated/
+
+# Tool binaries
+/tools/*.exe
+/tools/*.out
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+*~
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
