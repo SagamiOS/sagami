@@ -7,8 +7,10 @@ namespace {
 alignas(4096) uint32_t g_page_directory[1024];
 constexpr uint32_t kIdentityPageTables = 256;
 constexpr uint32_t kFramebufferPageTables = 16;
+constexpr uint32_t kDevicePageTables = 8;
 alignas(4096) uint32_t g_identity_page_tables[kIdentityPageTables][1024];
 alignas(4096) uint32_t g_framebuffer_identity_page_tables[kFramebufferPageTables][1024];
+alignas(4096) uint32_t g_device_identity_page_tables[kDevicePageTables][1024];
 alignas(4096) uint32_t g_user_page_table[1024];
 constexpr uint32_t kUserExtraPageTables = 32;
 alignas(4096) uint32_t g_user_extra_page_tables[kUserExtraPageTables][1024];
@@ -40,6 +42,14 @@ uint32_t bitCount(uint32_t value) {
 uint32_t g_framebuffer_physical_address = 0;
 uint32_t g_framebuffer_size = 0;
 bool g_paging_enabled = false;
+
+struct DeviceMapping {
+    uint32_t physical_address = 0;
+    uint32_t size = 0;
+};
+
+DeviceMapping g_device_mappings[kDevicePageTables] {};
+uint32_t g_device_mapping_count = 0;
 
 void loadPageDirectory(uint32_t address) {
     asm volatile("mov %0, %%cr3" : : "r"(address));
@@ -89,6 +99,31 @@ void installFramebufferIdentityMapping() {
     }
 }
 
+void installDeviceIdentityMappings() {
+    for (uint32_t mapping_index = 0; mapping_index < g_device_mapping_count && mapping_index < kDevicePageTables; ++mapping_index) {
+        const DeviceMapping& mapping = g_device_mappings[mapping_index];
+        if (mapping.physical_address == 0 || mapping.size == 0) {
+            continue;
+        }
+
+        const uint32_t first_directory = pageDirectoryIndex(mapping.physical_address);
+        const uint32_t base = first_directory << 22;
+        for (uint32_t entry = 0; entry < 1024; ++entry) {
+            const uint32_t address = base + entry * kPageSize;
+            g_device_identity_page_tables[mapping_index][entry] = address | PagePresent | PageWritable;
+        }
+        g_page_directory[first_directory] =
+            reinterpret_cast<uint32_t>(g_device_identity_page_tables[mapping_index]) | PagePresent | PageWritable;
+
+        if (g_paging_enabled) {
+            const uint32_t end = mapping.physical_address + mapping.size;
+            for (uint32_t address = mapping.physical_address & ~(kPageSize - 1); address < end; address += kPageSize) {
+                asm volatile("invlpg (%0)" : : "r"(address) : "memory");
+            }
+        }
+    }
+}
+
 } // namespace
 
 void setFramebufferIdentityMapping(uint32_t physical_address, uint32_t size) {
@@ -99,6 +134,17 @@ void setFramebufferIdentityMapping(uint32_t physical_address, uint32_t size) {
     }
 }
 
+void addDeviceIdentityMapping(uint32_t physical_address, uint32_t size) {
+    if (physical_address == 0 || size == 0 || g_device_mapping_count >= kDevicePageTables) {
+        return;
+    }
+
+    g_device_mappings[g_device_mapping_count++] = {physical_address, size};
+    if (g_paging_enabled) {
+        installDeviceIdentityMappings();
+    }
+}
+
 void initializePaging() {
     for (uint32_t i = 0; i < 1024; ++i) {
         g_page_directory[i] = 0;
@@ -106,6 +152,9 @@ void initializePaging() {
         g_user_stack_page_table[i] = 0;
         for (uint32_t table = 0; table < kFramebufferPageTables; ++table) {
             g_framebuffer_identity_page_tables[table][i] = 0;
+        }
+        for (uint32_t table = 0; table < kDevicePageTables; ++table) {
+            g_device_identity_page_tables[table][i] = 0;
         }
         for (uint32_t table = 0; table < kUserExtraPageTables; ++table) {
             g_user_extra_page_tables[table][i] = 0;
@@ -131,6 +180,7 @@ void initializePaging() {
         reinterpret_cast<uint32_t>(g_user_stack_page_table) | PagePresent | PageWritable | PageUser;
 
     installFramebufferIdentityMapping();
+    installDeviceIdentityMappings();
 
     loadPageDirectory(reinterpret_cast<uint32_t>(g_page_directory));
     enablePaging();

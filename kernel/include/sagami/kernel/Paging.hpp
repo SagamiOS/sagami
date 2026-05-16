@@ -17,6 +17,7 @@ enum PageFlags : uint32_t {
 
 void initializePaging();
 void setFramebufferIdentityMapping(uint32_t physical_address, uint32_t size);
+void addDeviceIdentityMapping(uint32_t physical_address, uint32_t size);
 uint32_t allocatePage();
 void freePage(uint32_t physical_address);
 uint32_t allocatedMemoryKib();

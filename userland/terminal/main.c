@@ -545,17 +545,12 @@ static void print_uptime(unsigned int seconds) {
 }
 
 static void print_memory_size(unsigned int kib) {
-    const unsigned int gib = 1024u * 1024u;
-    const unsigned int rounded_gib = (kib + gib / 2u) / gib;
-    if (rounded_gib > 0 && kib >= rounded_gib * gib - 64u * 1024u && kib <= rounded_gib * gib + 64u * 1024u) {
-        print_uint(rounded_gib);
-        print(" GB");
-    } else if (kib >= 1024u) {
-        print_uint(kib / 1024u);
-        print(" MB");
+    if (kib >= 1024u) {
+        print_uint((kib + 512u) / 1024u);
+        print("MiB");
     } else {
         print_uint(kib);
-        print(" KB");
+        print("KiB");
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include "sagami/kernel/Bga.hpp"
 #include "sagami/kernel/Io.hpp"
+#include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Pci.hpp"
 #include "sagami/kernel/Serial.hpp"
 
@@ -64,6 +65,7 @@ void detectVideoPciDevice(const PciDevice& device, void*) {
         if (isMemoryBar(bar0) && isMemoryBar(bar2)) {
             g_qemu_framebuffer = memoryBarAddress(bar0);
             g_qemu_mmio = memoryBarAddress(bar2);
+            addDeviceIdentityMapping(static_cast<uint32_t>(g_qemu_mmio), 0x1000);
             g_qemu_mmio_available = true;
         }
     } else if (device.vendor_id == 0x80EE && device.device_id == 0xBEEF) {
