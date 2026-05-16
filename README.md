@@ -86,6 +86,21 @@ You can also run the Makefile target directly:
 make run-qemu
 ```
 
+## Display Resolution
+
+SagamiOS asks GRUB for a 1024x768x32 graphics mode by default and keeps that
+framebuffer for the kernel. The Settings app shows the active resolution.
+
+You can request a specific boot framebuffer mode when building:
+
+```sh
+BOOT_WIDTH=1280 BOOT_HEIGHT=720 make iso
+```
+
+Changing physical resolution after boot is not implemented yet. That will need
+a native VBE/GOP or device-specific mode-setting driver instead of only using
+the framebuffer handed over by GRUB.
+
 ## Userland Program Selection
 
 `USER_PROGRAM` selects the userland ELF that is embedded as the init program.
