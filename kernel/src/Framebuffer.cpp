@@ -4,6 +4,10 @@
 #include "sagami/kernel/Rtc.hpp"
 #include "sagami/kernel/generated/WallpaperData.hpp"
 
+#ifndef SAGAMI_BUILD_ID
+#define SAGAMI_BUILD_ID "prerelease.unknown"
+#endif
+
 namespace sagami::kernel {
 
 namespace {
@@ -424,7 +428,7 @@ void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {
     const int32_t build_right = static_cast<int32_t>(width_) - 18;
     const int32_t build_y = static_cast<int32_t>(height_) - BitmapFont::line_height * 2 - 18;
     drawRightAlignedText(*this, font, build_right, build_y, "Sagami OS", {245, 247, 250, 255});
-    drawRightAlignedText(*this, font, build_right, build_y + BitmapFont::line_height, "Build prerelease.20260516", {225, 230, 238, 255});
+    drawRightAlignedText(*this, font, build_right, build_y + BitmapFont::line_height, "Build " SAGAMI_BUILD_ID, {225, 230, 238, 255});
 }
 
 void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color) {

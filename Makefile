@@ -3,6 +3,7 @@ USER_PROGRAM ?= terminal
 SAGAMI_RUN_INIT_ELF ?= 1
 BOOT_WIDTH ?= 1024
 BOOT_HEIGHT ?= 768
+BUILD_STAMP ?= $(shell date +%Y%m%d.%H%M%S)
 USERLAND_BUILD_DIR := build/userland/$(USER_PROGRAM)
 ISO_DIR := $(BUILD_DIR)/iso
 KERNEL := $(BUILD_DIR)/sagami-os.elf
@@ -53,6 +54,7 @@ CXXFLAGS := -m32 -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-st
 CFLAGS := -m32 -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra
 ASFLAGS := -m32 -ffreestanding -fno-pic -fno-pie
 ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
+CXXFLAGS += -DSAGAMI_BUILD_ID='"prerelease.$(BUILD_STAMP)"'
 LDFLAGS := -m elf_i386 -T kernel/linker.ld -nostdlib
 USER_LDFLAGS := -m elf_i386 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib
 
@@ -110,7 +112,7 @@ OBJS := \
 	$(INIT_ELF_OBJ) \
 	$(BUILD_DIR)/VgaText.o
 
-.PHONY: all iso run-qemu clean
+.PHONY: all iso run-qemu clean FORCE
 
 all: $(KERNEL)
 
@@ -189,7 +191,7 @@ $(BUILD_DIR)/File.o: kernel/src/File.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/VgaText.o: kernel/src/VgaText.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Framebuffer.o: kernel/src/Framebuffer.cpp $(GENERATED_WALLPAPER_HPP) | $(BUILD_DIR)
+$(BUILD_DIR)/Framebuffer.o: kernel/src/Framebuffer.cpp $(GENERATED_WALLPAPER_HPP) FORCE | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Font.o: kernel/src/Font.cpp $(GENERATED_FONT_HPP) | $(BUILD_DIR)
