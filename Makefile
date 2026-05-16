@@ -1,5 +1,8 @@
 BUILD_DIR := build/kernel
-USER_PROGRAM ?= init
+USER_PROGRAM ?= terminal
+SAGAMI_RUN_INIT_ELF ?= 1
+BOOT_WIDTH ?= 1024
+BOOT_HEIGHT ?= 768
 USERLAND_BUILD_DIR := build/userland/$(USER_PROGRAM)
 ISO_DIR := $(BUILD_DIR)/iso
 KERNEL := $(BUILD_DIR)/sagami-os.elf
@@ -28,6 +31,14 @@ else
 USER_MAIN_SOURCE := $(USERLAND_SOURCE)
 endif
 
+ifneq ($(wildcard apps/$(USER_PROGRAM)/linker.ld),)
+USER_LINKER_SCRIPT := apps/$(USER_PROGRAM)/linker.ld
+else ifneq ($(wildcard userland/$(USER_PROGRAM)/linker.ld),)
+USER_LINKER_SCRIPT := userland/$(USER_PROGRAM)/linker.ld
+else
+USER_LINKER_SCRIPT := userland/init/linker.ld
+endif
+
 USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h
 ifeq ($(USER_PROGRAM),terminal)
 USER_MAIN_DEPS += userland/terminal/main.c
@@ -41,6 +52,7 @@ OBJCOPY ?= objcopy
 CXXFLAGS := -m32 -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include
 CFLAGS := -m32 -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra
 ASFLAGS := -m32 -ffreestanding -fno-pic -fno-pie
+ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
 LDFLAGS := -m elf_i386 -T kernel/linker.ld -nostdlib
 USER_LDFLAGS := -m elf_i386 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib
 
@@ -57,6 +69,8 @@ OBJS := \
 	$(BUILD_DIR)/interrupts.o \
 	$(BUILD_DIR)/user_mode.o \
 	$(BUILD_DIR)/user_test.o \
+	$(BUILD_DIR)/Acpi.o \
+	$(BUILD_DIR)/Bga.o \
 	$(BUILD_DIR)/main.o \
 	$(GENERATED_CURSOR_OBJ) \
 	$(GENERATED_WALLPAPER_OBJ) \
@@ -74,6 +88,7 @@ OBJS := \
 	$(BUILD_DIR)/MemoryObject.o \
 	$(BUILD_DIR)/Pic.o \
 	$(BUILD_DIR)/Paging.o \
+	$(BUILD_DIR)/Pci.o \
 	$(BUILD_DIR)/Pit.o \
 	$(BUILD_DIR)/Rtc.o \
 	$(BUILD_DIR)/Ps2Controller.o \
@@ -89,6 +104,8 @@ OBJS := \
 	$(BUILD_DIR)/UserModeTest.o \
 	$(BUILD_DIR)/Scheduler.o \
 	$(BUILD_DIR)/Memory.o \
+	$(BUILD_DIR)/VideoDriver.o \
+	$(BUILD_DIR)/VboxGuest.o \
 	$(BUILD_DIR)/Vfs.o \
 	$(INIT_ELF_OBJ) \
 	$(BUILD_DIR)/VgaText.o
@@ -100,7 +117,7 @@ all: $(KERNEL)
 iso: $(ISO)
 
 run-qemu: $(ISO)
-	qemu-system-x86_64 -cdrom $(ISO) -m 256M -serial stdio -no-shutdown
+	qemu-system-x86_64 -cdrom $(ISO) -m 1G -serial stdio
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -150,6 +167,12 @@ $(BUILD_DIR)/user_mode.o: kernel/arch/x86/user_mode.S | $(BUILD_DIR)
 
 $(BUILD_DIR)/user_test.o: kernel/arch/x86/user_test.S | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/Acpi.o: kernel/src/Acpi.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/Bga.o: kernel/src/Bga.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main.o: kernel/src/main.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -202,6 +225,9 @@ $(BUILD_DIR)/MemoryObject.o: kernel/src/MemoryObject.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/Pic.o: kernel/src/Pic.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/Pci.o: kernel/src/Pci.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/Paging.o: kernel/src/Paging.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -250,6 +276,12 @@ $(BUILD_DIR)/Vfs.o: kernel/src/Vfs.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/Memory.o: kernel/src/Memory.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/VideoDriver.o: kernel/src/VideoDriver.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/VboxGuest.o: kernel/src/VboxGuest.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/Scheduler.o: kernel/src/Scheduler.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -259,14 +291,8 @@ $(USERLAND_BUILD_DIR)/start.o: userland/lib/start.S | $(USERLAND_BUILD_DIR)
 $(USERLAND_BUILD_DIR)/main.o: $(USER_MAIN_DEPS) | $(USERLAND_BUILD_DIR)
 	$(CC) $(CFLAGS) -Iuserland/lib -c $(USER_MAIN_SOURCE) -o $@
 
-$(INIT_ELF): $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o
-	@if [ -f apps/$(USER_PROGRAM)/linker.ld ]; then \
-		ld -m elf_i386 -T apps/$(USER_PROGRAM)/linker.ld -nostdlib $^ -o $@; \
-	elif [ -f userland/$(USER_PROGRAM)/linker.ld ]; then \
-		ld -m elf_i386 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib $^ -o $@; \
-	else \
-		ld -m elf_i386 -T userland/init/linker.ld -nostdlib $^ -o $@; \
-	fi
+$(INIT_ELF): $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o $(USER_LINKER_SCRIPT) Makefile
+	ld -m elf_i386 -T $(USER_LINKER_SCRIPT) -nostdlib $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o -o $@
 
 $(INIT_ELF_OBJ): $(INIT_ELF) | $(BUILD_DIR)
 	$(OBJCOPY) -I binary -O elf32-i386 -B i386 $(INIT_ELF) $@
