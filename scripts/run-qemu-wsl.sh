@@ -12,9 +12,8 @@ fi
 SAGAMI_RUN_INIT_ELF=1 USER_PROGRAM="${USER_PROGRAM:-terminal}" make iso
 qemu-system-x86_64 \
     -cdrom build/sagami-os.iso \
-    -m 256M \
+    -m 1G \
     -machine pc \
     -rtc base=localtime \
     -device VGA \
-    -serial stdio \
-    -no-shutdown
+    -serial stdio

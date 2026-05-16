@@ -8,7 +8,7 @@ make iso SAGAMI_RUN_INIT_ELF=1 USER_PROGRAM=probe
 
 qemu-system-x86_64 \
     -cdrom build/sagami-os.iso \
-    -m 256M \
+    -m 1G \
     -rtc base=localtime \
     -serial stdio \
     -no-shutdown \
