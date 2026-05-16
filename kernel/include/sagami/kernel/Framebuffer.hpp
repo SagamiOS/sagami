@@ -53,8 +53,8 @@ public:
     void blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha);
     void drawRect(Rect rect, Rgba color);
     void drawSelectionRect(Rect rect);
-    void drawDesktop();
-    void drawWindow(Rect frame, const char* title, bool focused);
+    void drawDesktop(Rgba topbar = Rgba {0, 0, 0, 255}, Rgba topbar_text = Rgba {255, 255, 255, 255}, Rgba menu_text = Rgba {220, 220, 220, 255});
+    void drawWindow(Rect frame, const char* title, bool focused, Rgba border = Rgba {95, 105, 115, 255}, Rgba title_bar = Rgba {58, 60, 62, 255}, Rgba client_bg = Rgba {0, 0, 0, 255}, Rgba title_color = Rgba {220, 220, 220, 255});
     void drawCursor(int32_t x, int32_t y, CursorKind kind);
 
 private:

@@ -16,6 +16,12 @@ static void printn(const char* s, int length) {
     sagami_write(1, s, length);
 }
 
+static void print_spaces(int count) {
+    while (count-- > 0) {
+        print(" ");
+    }
+}
+
 static void print_uint(unsigned int value) {
     char digits[11];
     int count = 0;
@@ -217,6 +223,13 @@ static void print_datetime(const struct sagami_system_info* info) {
     print_2digits(info->second);
 }
 
+static void print_sysinfo_prefix(const char* logo) {
+    const int logo_column_width = 38;
+    const int length = strlen_s(logo);
+    print(logo);
+    print_spaces(length < logo_column_width ? logo_column_width - length : 2);
+}
+
 static void command_date(void) {
     struct sagami_system_info info;
     info.uptime_seconds = 0;
@@ -236,24 +249,44 @@ static void command_sysinfo(void) {
     get_cpu_name(cpu_name, sizeof(cpu_name));
     cpu_name[41] = '\0';
 
-    print("   ______       OS : Sagami OS 0.1\n");
-    print("  / _____|      Kernel : Sagami-Kernel 0.1\n");
-    print(" | (____        Uptime: ");
+    print_sysinfo_prefix("        .://++++++++++++//:.");
+    print("OS : Sagami OS 0.1\n");
+    print_sysinfo_prefix("     .:/++++++++++++++++++++/:.");
+    print("Kernel : Sagami-Kernel 0.1\n");
+    print_sysinfo_prefix("   .:++++/:............:/++++:.");
+    print("Uptime: ");
     print_uptime(info.uptime_seconds);
     print("\n");
-    print("  \\____ \\       Packages: 0\n");
-    print("  _____) |      Shell: Sagami Shell 0.1\n");
-    print(" |______/       WM: Sagami Desktop\n");
-    print("                CPU : ");
+    print_sysinfo_prefix("  :+++/`   .://////:.   `\\+++:");
+    print("Packages: 0\n");
+    print_sysinfo_prefix(" /+++/   .++++++++++++.   \\+++/");
+    print("Shell: Sagami Shell 0.1\n");
+    print_sysinfo_prefix(":+++:    ++++:.```````    :+++:");
+    print("WM: Sagami Desktop\n");
+    print_sysinfo_prefix("++++`    `:++++++++//:.    `++++");
+    print("CPU : ");
     print(cpu_name);
     print("\n");
-    print("                RAM : ");
+    print_sysinfo_prefix("++++`        `.-:/++++++:    `++++");
+    print("RAM : ");
     if (info.total_memory_kib > 0) {
         print_uint(info.total_memory_kib / 1024);
         print(" MiB\n");
     } else {
         print("unknown\n");
     }
+    print_sysinfo_prefix(":+++:    ``````.:++++++    :+++:");
+    print("\n");
+    print_sysinfo_prefix(" \\+++/   .++++++++++++`   /+++/");
+    print("\n");
+    print_sysinfo_prefix("  :+++/`   `://////:.   `/+++:");
+    print("\n");
+    print_sysinfo_prefix("   `:++++/:............:/++++:`");
+    print("\n");
+    print_sysinfo_prefix("     `:/++++++++++++++++++++/:`");
+    print("\n");
+    print_sysinfo_prefix("        `-://++++++++++//:-`");
+    print("\n");
 }
 
 static void run_command(const char* line) {

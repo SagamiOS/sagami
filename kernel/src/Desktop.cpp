@@ -17,6 +17,9 @@ constexpr int32_t kTerminalTextTop = 40;
 constexpr int32_t kScrollbarSize = 12;
 constexpr int32_t kContextMenuWidth = 180;
 constexpr int32_t kContextMenuItemHeight = 26;
+constexpr int32_t kSettingsSidebarWidth = 116;
+constexpr int32_t kSnapThreshold = 18;
+constexpr int32_t kCursorRightLimitPadding = 20;
 
 int32_t clampInt(int32_t value, int32_t min_value, int32_t max_value) {
     if (value < min_value) {
@@ -57,6 +60,32 @@ Rect selectionDamageRect(Rect frame) {
     return {frame.x - 2, frame.y - 2, frame.width + 4, frame.height + 4};
 }
 
+Rect unionRects(Rect a, Rect b) {
+    if (a.width <= 0 || a.height <= 0) {
+        return b;
+    }
+    if (b.width <= 0 || b.height <= 0) {
+        return a;
+    }
+
+    const int32_t x0 = a.x < b.x ? a.x : b.x;
+    const int32_t y0 = a.y < b.y ? a.y : b.y;
+    const int32_t ax1 = a.x + a.width;
+    const int32_t ay1 = a.y + a.height;
+    const int32_t bx1 = b.x + b.width;
+    const int32_t by1 = b.y + b.height;
+    const int32_t x1 = ax1 > bx1 ? ax1 : bx1;
+    const int32_t y1 = ay1 > by1 ? ay1 : by1;
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+bool containsPoint(Rect rect, int32_t x, int32_t y) {
+    return x >= rect.x &&
+           x < rect.x + rect.width &&
+           y >= rect.y &&
+           y < rect.y + rect.height;
+}
+
 } // namespace
 
 Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
@@ -68,14 +97,18 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
       cursor_target_y_(cursor_y_),
       windows_ {
           WindowModel {{360, 198, 560, 360}, {360, 198, 560, 360}, "Files", WindowKind::Files, false, true, false, false},
-          WindowModel {{430, 150, 360, 250}, {430, 150, 360, 250}, "Settings", WindowKind::Settings, false, false, false, true},
+          WindowModel {{390, 130, 500, 360}, {390, 130, 500, 360}, "Settings", WindowKind::Settings, false, false, false, true},
           WindowModel {{320, 170, 420, 270}, {320, 170, 420, 270}, "About SagamiOS", WindowKind::About, false, false, false, true},
-          WindowModel {{92, 92, 520, 330}, {92, 92, 520, 330}, "Terminal", WindowKind::Terminal, true, true, false, false},
+          WindowModel {{2, 12, 700, 420}, {2, 12, 700, 420}, "Terminal", WindowKind::Terminal, true, true, false, false},
       } {}
 
 void Desktop::moveCursor(int32_t dx, int32_t dy) {
     cursor_target_x_ = clampInt(cursor_target_x_ + dx, 0, static_cast<int32_t>(screen_width_) - 20);
     cursor_target_y_ = clampInt(cursor_target_y_ + dy, 0, static_cast<int32_t>(screen_height_) - 22);
+    if (!cursor_smoothing_enabled_) {
+        cursor_x_ = cursor_target_x_;
+        cursor_y_ = cursor_target_y_;
+    }
 }
 
 bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_button, bool right_button) {
@@ -100,7 +133,7 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
         return true;
     }
 
-    if (wheel != 0) {
+    if (wheel != 0 && terminal_history_enabled_) {
         for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
             if (!windows_[i].visible || windows_[i].kind != WindowKind::Terminal || !rectContains(windows_[i].frame)) {
                 continue;
@@ -119,8 +152,15 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
     }
 
     if (released) {
+        const bool was_title_drag = dragging_ && drag_target_ == HitTarget::Titlebar && drag_index_ < window_count;
+        if (was_title_drag) {
+            scene_dirty = applyWindowSnap(windows_[drag_index_]) || scene_dirty;
+        }
+        snap_preview_visible_ = false;
+        previous_snap_preview_visible_ = false;
         dragging_ = false;
         drag_target_ = HitTarget::None;
+        terminal_block_dragging_ = false;
         if (selecting_) {
             selecting_ = false;
             selection_damage_pending_ = true;
@@ -178,8 +218,16 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                            target == HitTarget::CornerTopRight || target == HitTarget::CornerBottomLeft ||
                            target == HitTarget::CornerBottomRight) {
                     beginDrag(window_count - 1, target);
+                } else if (windows_[window_count - 1].kind == WindowKind::Settings && target == HitTarget::Client) {
+                    scene_dirty = activateSettingsControl(windows_[window_count - 1]) || scene_dirty;
                 } else if (windows_[window_count - 1].kind == WindowKind::Terminal && target == HitTarget::Client) {
-                    dirtyTerminalScroll = updateTerminalScrollFromCursor(windows_[window_count - 1]);
+                    if (updateTerminalScrollFromCursor(windows_[window_count - 1])) {
+                        dirtyTerminalScroll = true;
+                    } else {
+                        terminal_block_active_ = false;
+                        terminal_block_dragging_ = false;
+                        scene_dirty = updateTerminalBlockFromCursor(windows_[window_count - 1]) || scene_dirty;
+                    }
                 }
                 break;
             }
@@ -203,7 +251,11 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
     if (left_button && !dragging_ && !selecting_) {
         for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
             if (windows_[i].visible && windows_[i].kind == WindowKind::Terminal && rectContains(windows_[i].frame)) {
-                dirtyTerminalScroll = updateTerminalScrollFromCursor(windows_[i]) || dirtyTerminalScroll;
+                if (terminal_block_dragging_) {
+                    scene_dirty = updateTerminalBlockFromCursor(windows_[i]) || scene_dirty;
+                } else if (terminal_history_enabled_) {
+                    dirtyTerminalScroll = updateTerminalScrollFromCursor(windows_[i]) || dirtyTerminalScroll;
+                }
                 break;
             }
         }
@@ -320,6 +372,8 @@ void Desktop::handleKey(Key key) {
     char c = 0;
     if (key >= Key::A && key <= Key::Z) {
         c = 'a' + (static_cast<int>(key) - static_cast<int>(Key::A));
+    } else if (key >= Key::UpperA && key <= Key::UpperZ) {
+        c = 'A' + (static_cast<int>(key) - static_cast<int>(Key::UpperA));
     } else if (key >= Key::Num0 && key <= Key::Num9) {
         c = '0' + (static_cast<int>(key) - static_cast<int>(Key::Num0));
     } else if (key == Key::Space) {
@@ -372,6 +426,10 @@ void Desktop::toggleCaret() {
 }
 
 bool Desktop::animateCursor() {
+    if (!cursor_smoothing_enabled_) {
+        return false;
+    }
+
     const int32_t old_x = cursor_x_;
     const int32_t old_y = cursor_y_;
     const int32_t dx = cursor_target_x_ - cursor_x_;
@@ -396,7 +454,7 @@ bool Desktop::animateCursor() {
 }
 
 bool Desktop::cursorAnimating() const {
-    return cursor_x_ != cursor_target_x_ || cursor_y_ != cursor_target_y_;
+    return cursor_smoothing_enabled_ && (cursor_x_ != cursor_target_x_ || cursor_y_ != cursor_target_y_);
 }
 
 bool Desktop::updateMovingWindowFromCursor() {
@@ -427,7 +485,13 @@ bool Desktop::updateSelectionFromCursor() {
 }
 
 void Desktop::render(Framebuffer& framebuffer) {
-    framebuffer.drawDesktop();
+    if (theme_ == AppTheme::Light) {
+        framebuffer.drawDesktop({255, 255, 255, 255}, {23, 30, 42, 255}, {58, 68, 84, 255});
+    } else if (theme_ == AppTheme::Blue) {
+        framebuffer.drawDesktop({20, 82, 154, 255}, {255, 255, 255, 255}, {222, 235, 255, 255});
+    } else {
+        framebuffer.drawDesktop({32, 35, 42, 255}, {246, 248, 252, 255}, {206, 213, 224, 255});
+    }
     for (uint32_t window_index = 0; window_index < window_count; ++window_index) {
         const WindowModel& window = windows_[window_index];
         if (!window.visible) {
@@ -442,7 +506,13 @@ void Desktop::render(Framebuffer& framebuffer) {
 }
 
 void Desktop::renderWithoutDraggedWindow(Framebuffer& framebuffer) {
-    framebuffer.drawDesktop();
+    if (theme_ == AppTheme::Light) {
+        framebuffer.drawDesktop({255, 255, 255, 255}, {23, 30, 42, 255}, {58, 68, 84, 255});
+    } else if (theme_ == AppTheme::Blue) {
+        framebuffer.drawDesktop({20, 82, 154, 255}, {255, 255, 255, 255}, {222, 235, 255, 255});
+    } else {
+        framebuffer.drawDesktop({32, 35, 42, 255}, {246, 248, 252, 255}, {206, 213, 224, 255});
+    }
     for (uint32_t window_index = 0; window_index < window_count; ++window_index) {
         const WindowModel& window = windows_[window_index];
         if (!window.visible) {
@@ -467,6 +537,9 @@ void Desktop::renderDraggedWindow(Framebuffer& framebuffer) {
 }
 
 void Desktop::renderSelection(Framebuffer& framebuffer) {
+    if (snap_preview_visible_) {
+        framebuffer.drawSelectionRect(snap_preview_frame_);
+    }
     if (!selecting_) {
         return;
     }
@@ -499,6 +572,12 @@ bool Desktop::consumeDragDamage(Rect& previous, Rect& current) {
     }
     previous = windowDamageRect(previous_drag_frame_);
     current = windowDamageRect(windows_[drag_index_].frame);
+    if (previous_snap_preview_visible_) {
+        previous = unionRects(previous, selectionDamageRect(previous_snap_preview_frame_));
+    }
+    if (snap_preview_visible_) {
+        current = unionRects(current, selectionDamageRect(snap_preview_frame_));
+    }
     drag_damage_pending_ = false;
     return true;
 }
@@ -522,7 +601,13 @@ bool Desktop::selectingRegion() const {
 }
 
 void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& window) {
-    framebuffer.drawWindow(window.frame, window.title, window.focused);
+    if (theme_ == AppTheme::Light) {
+        framebuffer.drawWindow(window.frame, window.title, window.focused, {200, 208, 220, 255}, {250, 251, 253, 255}, {255, 255, 255, 255}, {32, 41, 56, 255});
+    } else if (theme_ == AppTheme::Blue) {
+        framebuffer.drawWindow(window.frame, window.title, window.focused, {84, 139, 214, 255}, {34, 92, 170, 255}, {5, 12, 24, 255}, {238, 246, 255, 255});
+    } else {
+        framebuffer.drawWindow(window.frame, window.title, window.focused, {82, 88, 104, 255}, {44, 48, 58, 255}, {10, 12, 16, 255}, {236, 239, 244, 255});
+    }
 
     if (window.kind == WindowKind::Terminal) {
         drawTerminal(framebuffer, window);
@@ -537,23 +622,39 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
 
 void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
     BitmapFont font;
+    const bool light = theme_ == AppTheme::Light;
+    const Rgba content_bg = light ? Rgba {248, 249, 252, 255} : Rgba {18, 22, 30, 255};
+    const Rgba sidebar_bg = light ? Rgba {237, 240, 245, 255} : Rgba {24, 29, 39, 255};
+    const Rgba sidebar_border = light ? Rgba {218, 224, 232, 255} : Rgba {47, 55, 70, 255};
+    const Rgba selected_bg = light ? Rgba {222, 234, 255, 255} : Rgba {38, 48, 66, 255};
+    const Rgba text = light ? Rgba {30, 38, 52, 255} : Rgba {232, 238, 248, 255};
+    const Rgba muted = light ? Rgba {70, 82, 100, 255} : Rgba {155, 166, 186, 255};
+    const Rgba item_text = light ? Rgba {55, 65, 80, 255} : Rgba {184, 194, 210, 255};
+    const Rgba field_bg = light ? Rgba {255, 255, 255, 255} : Rgba {28, 34, 45, 255};
+    const Rgba field_border = light ? Rgba {218, 224, 232, 255} : Rgba {58, 68, 86, 255};
+    const Rgba search_bg = light ? Rgba {242, 244, 248, 255} : Rgba {20, 25, 34, 255};
+    const Rgba header_bg = light ? Rgba {232, 240, 255, 255} : Rgba {36, 47, 66, 255};
+    const Rgba row_even = light ? Rgba {255, 255, 255, 255} : Rgba {24, 29, 39, 255};
+    const Rgba row_odd = light ? Rgba {247, 249, 252, 255} : Rgba {28, 34, 45, 255};
+    const Rgba row_border = light ? Rgba {232, 236, 243, 255} : Rgba {43, 51, 66, 255};
     const Rect content {
         window.frame.x + 1,
         window.frame.y + 32,
         window.frame.width - 2,
         window.frame.height - 33,
     };
-    framebuffer.fillRect(content, {248, 249, 252, 255});
+    framebuffer.fillRect(content, content_bg);
 
     const int32_t sidebar_width = content.width < 360 ? 96 : 132;
     const Rect sidebar {content.x, content.y, sidebar_width, content.height};
-    framebuffer.fillRect(sidebar, {237, 240, 245, 255});
-    framebuffer.fillRect({sidebar.x + sidebar.width - 1, sidebar.y, 1, sidebar.height}, {218, 224, 232, 255});
-    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 18, "Places", {82, 92, 110, 255});
-    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 48, "Home", {40, 65, 110, 255});
-    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 72, "System", {55, 65, 80, 255});
+    framebuffer.fillRect(sidebar, sidebar_bg);
+    framebuffer.fillRect({sidebar.x + sidebar.width - 1, sidebar.y, 1, sidebar.height}, sidebar_border);
+    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 18, "Places", muted);
+    framebuffer.fillRect({sidebar.x + 8, sidebar.y + 42, sidebar.width - 16, 24}, selected_bg);
+    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 48, "Home", text);
+    font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 72, "System", item_text);
     if (content.height > 118) {
-        font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 96, "Devices", {55, 65, 80, 255});
+        font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 96, "Devices", item_text);
     }
 
     const int32_t main_x = content.x + sidebar.width + 12;
@@ -562,22 +663,22 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
         return;
     }
 
-    framebuffer.fillRect({main_x, content.y + 12, main_w, 26}, {255, 255, 255, 255});
-    framebuffer.drawRect({main_x, content.y + 12, main_w, 26}, {218, 224, 232, 255});
-    font.drawText(framebuffer, main_x + 10, content.y + 18, "/ virtual files", {45, 55, 70, 255});
+    framebuffer.fillRect({main_x, content.y + 12, main_w, 26}, field_bg);
+    framebuffer.drawRect({main_x, content.y + 12, main_w, 26}, field_border);
+    font.drawText(framebuffer, main_x + 10, content.y + 18, "/ virtual files", text);
 
     if (main_w > 260) {
         const Rect search {main_x + main_w - 116, content.y + 16, 104, 18};
-        framebuffer.fillRect(search, {242, 244, 248, 255});
-        framebuffer.drawRect(search, {220, 226, 235, 255});
-        font.drawText(framebuffer, search.x + 8, search.y + 3, "Search", {120, 130, 145, 255});
+        framebuffer.fillRect(search, search_bg);
+        framebuffer.drawRect(search, field_border);
+        font.drawText(framebuffer, search.x + 8, search.y + 3, "Search", muted);
     }
 
     int32_t y = content.y + 56;
-    framebuffer.fillRect({main_x, y, main_w, 22}, {232, 240, 255, 255});
-    font.drawText(framebuffer, main_x + 10, y + 4, "Name", {70, 82, 100, 255});
+    framebuffer.fillRect({main_x, y, main_w, 22}, header_bg);
+    font.drawText(framebuffer, main_x + 10, y + 4, "Name", muted);
     if (main_w > 230) {
-        font.drawText(framebuffer, main_x + main_w - 78, y + 4, "Type", {70, 82, 100, 255});
+        font.drawText(framebuffer, main_x + main_w - 78, y + 4, "Type", muted);
     }
     y += 24;
 
@@ -587,18 +688,18 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
         if (y + 24 > content.y + content.height - 8) {
             break;
         }
-        const Rgba row_bg = (i % 2 == 0) ? Rgba {255, 255, 255, 255} : Rgba {247, 249, 252, 255};
+        const Rgba row_bg = (i % 2 == 0) ? row_even : row_odd;
         framebuffer.fillRect({main_x, y, main_w, 24}, row_bg);
-        framebuffer.fillRect({main_x, y + 23, main_w, 1}, {232, 236, 243, 255});
+        framebuffer.fillRect({main_x, y + 23, main_w, 1}, row_border);
 
         const Rgba icon = i < 3 ? Rgba {246, 190, 70, 255} : Rgba {105, 140, 210, 255};
         framebuffer.fillRect({main_x + 10, y + 6, 14, 12}, icon);
         if (i < 3) {
             framebuffer.fillRect({main_x + 12, y + 4, 8, 4}, {255, 210, 95, 255});
         }
-        font.drawText(framebuffer, main_x + 34, y + 5, names[i], {30, 38, 52, 255});
+        font.drawText(framebuffer, main_x + 34, y + 5, names[i], text);
         if (main_w > 230) {
-            font.drawText(framebuffer, main_x + main_w - 78, y + 5, types[i], {85, 95, 110, 255});
+            font.drawText(framebuffer, main_x + main_w - 78, y + 5, types[i], muted);
         }
         y += 24;
     }
@@ -606,21 +707,103 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
 
 void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) {
     BitmapFont font;
-    const int32_t x = window.frame.x + 18;
-    int32_t y = window.frame.y + 48;
-    font.drawText(framebuffer, x, y, "Sagami Settings", {245, 245, 245, 255});
-    y += BitmapFont::line_height * 2;
-    font.drawText(framebuffer, x, y, "Theme       Classic Blue", {225, 225, 225, 255});
-    y += BitmapFont::line_height;
-    font.drawText(framebuffer, x, y, "Font        DejaVu Sans Mono", {225, 225, 225, 255});
-    y += BitmapFont::line_height;
-    font.drawText(framebuffer, x, y, "Cursor      Smooth", {225, 225, 225, 255});
-    y += BitmapFont::line_height;
-    font.drawText(framebuffer, x, y, "Terminal    History enabled", {225, 225, 225, 255});
+    const bool light = theme_ == AppTheme::Light;
+    const Rect content {
+        window.frame.x + 1,
+        window.frame.y + 32,
+        window.frame.width - 2,
+        window.frame.height - 33,
+    };
+    const Rgba content_bg = light ? Rgba {246, 248, 252, 255} : Rgba {17, 21, 29, 255};
+    const Rgba sidebar_bg = light ? Rgba {255, 255, 255, 255} : Rgba {23, 28, 38, 255};
+    const Rgba sidebar_border = light ? Rgba {226, 231, 239, 255} : Rgba {48, 57, 73, 255};
+    const Rgba nav_bg = light ? Rgba {232, 240, 255, 255} : Rgba {37, 49, 68, 255};
+    const Rgba nav_border = light ? Rgba {196, 214, 245, 255} : Rgba {72, 93, 126, 255};
+    const Rgba text = light ? Rgba {26, 34, 48, 255} : Rgba {232, 238, 248, 255};
+    const Rgba muted = light ? Rgba {95, 106, 124, 255} : Rgba {154, 166, 188, 255};
+    const Rgba nav_text = light ? Rgba {24, 88, 170, 255} : Rgba {174, 207, 255, 255};
+    const Rgba card = light ? Rgba {255, 255, 255, 255} : Rgba {25, 31, 42, 255};
+    const Rgba control_bg = light ? Rgba {246, 248, 252, 255} : Rgba {33, 40, 54, 255};
+    const Rgba off_bg = light ? Rgba {215, 222, 232, 255} : Rgba {47, 55, 70, 255};
+    const Rgba border = light ? Rgba {219, 225, 235, 255} : Rgba {58, 69, 88, 255};
+    const Rgba accent = theme_ == AppTheme::Blue ? Rgba {24, 106, 202, 255} :
+                        theme_ == AppTheme::Graphite ? Rgba {103, 116, 140, 255} :
+                        Rgba {34, 126, 230, 255};
+    framebuffer.fillRect(content, content_bg);
+
+    const Rect sidebar {content.x, content.y, kSettingsSidebarWidth, content.height};
+    framebuffer.fillRect(sidebar, sidebar_bg);
+    framebuffer.fillRect({sidebar.x + sidebar.width - 1, sidebar.y, 1, sidebar.height}, sidebar_border);
+    font.drawText(framebuffer, sidebar.x + 16, sidebar.y + 18, "Sagami", text);
+    framebuffer.fillRect({sidebar.x + 10, sidebar.y + 54, sidebar.width - 20, 28}, nav_bg);
+    framebuffer.drawRect({sidebar.x + 10, sidebar.y + 54, sidebar.width - 20, 28}, nav_border);
+    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 62, "General", nav_text);
+    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 98, "Display", muted);
+    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 124, "Input", muted);
+
+    const int32_t main_x = content.x + kSettingsSidebarWidth + 22;
+    const int32_t main_w = content.width - kSettingsSidebarWidth - 44;
+    if (main_w < 260 || content.height < 220) {
+        return;
+    }
+
+    int32_t y = content.y + 18;
+    font.drawText(framebuffer, main_x, y, "General", text);
+    if (main_w > 340) {
+        font.drawText(framebuffer, main_x + main_w - 128, y, "Saved instantly", muted);
+    }
+    y += 26;
+
+    const Rect appearance_group {main_x, y, main_w, 94};
+    framebuffer.fillRect(appearance_group, card);
+    framebuffer.drawRect(appearance_group, border);
+    font.drawText(framebuffer, appearance_group.x + 14, appearance_group.y + 12, "Appearance", text);
+    framebuffer.fillRect({appearance_group.x + 14, appearance_group.y + 34, appearance_group.width - 28, 1}, border);
+    font.drawText(framebuffer, appearance_group.x + 14, appearance_group.y + 52, "Theme", text);
+
+    const char* theme_labels[3] = {"Light", "Blue", "Dark"};
+    const char* compact_theme_labels[3] = {"L", "B", "D"};
+    const int32_t option_start_x = appearance_group.x + 104;
+    const int32_t option_gap = 8;
+    const int32_t option_width = (appearance_group.width - 120 - option_gap * 2) / 3;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), appearance_group.y + 46, option_width, 28};
+        const bool selected = static_cast<uint8_t>(theme_) == i;
+        framebuffer.fillRect(option, selected ? accent : control_bg);
+        framebuffer.drawRect(option, selected ? accent : border);
+        font.drawText(framebuffer, option.x + 6, option.y + 8, option_width > 60 ? theme_labels[i] : compact_theme_labels[i], selected ? Rgba {255, 255, 255, 255} : text);
+    }
+
+    y += 112;
+    const Rect system_group {main_x, y, main_w, 108};
+    framebuffer.fillRect(system_group, card);
+    framebuffer.drawRect(system_group, border);
+    font.drawText(framebuffer, system_group.x + 14, system_group.y + 12, "System", text);
+    framebuffer.fillRect({system_group.x + 14, system_group.y + 34, system_group.width - 28, 1}, border);
+
+    const Rect terminal_row {system_group.x + 14, system_group.y + 42, system_group.width - 28, 30};
+    font.drawText(framebuffer, terminal_row.x, terminal_row.y + 1, "Terminal history", text);
+    font.drawText(framebuffer, terminal_row.x, terminal_row.y + 17, terminal_history_enabled_ ? "Scrollback enabled" : "Follows caret", muted);
+
+    Rect toggle {terminal_row.x + terminal_row.width - 52, terminal_row.y + 3, 48, 24};
+    framebuffer.fillRect(toggle, terminal_history_enabled_ ? accent : off_bg);
+    framebuffer.drawRect(toggle, terminal_history_enabled_ ? accent : border);
+    framebuffer.fillRect({toggle.x + (terminal_history_enabled_ ? 27 : 3), toggle.y + 3, 18, 18}, {255, 255, 255, 255});
+
+    framebuffer.fillRect({system_group.x + 14, system_group.y + 78, system_group.width - 28, 1}, border);
+    font.drawText(framebuffer, system_group.x + 14, system_group.y + 88, "Font", text);
+    font.drawText(framebuffer, system_group.x + system_group.width - 148, system_group.y + 88, "DejaVu Sans Mono", muted);
 }
 
 void Desktop::drawAbout(Framebuffer& framebuffer, const WindowModel& window) {
     BitmapFont font;
+    framebuffer.fillRect({
+        window.frame.x + 1,
+        window.frame.y + 32,
+        window.frame.width - 2,
+        window.frame.height - 33,
+    }, {12, 16, 24, 255});
+
     const int32_t logo_x = window.frame.x + 28;
     const int32_t logo_y = window.frame.y + 58;
     const Rgba blue {40, 150, 255, 255};
@@ -665,6 +848,12 @@ void Desktop::drawContextMenu(Framebuffer& framebuffer) {
 
 void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) {
     BitmapFont font;
+    framebuffer.fillRect({
+        window.frame.x + 1,
+        window.frame.y + 32,
+        window.frame.width - 2,
+        window.frame.height - 33,
+    }, {0, 0, 0, 255});
 
     const int32_t text_x = window.frame.x + kTerminalPadding;
     const int32_t text_y = window.frame.y + kTerminalTextTop;
@@ -685,8 +874,13 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
         visible_rows = terminal_rows;
     }
 
-    terminal_col_offset_ = clampUint(terminal_col_offset_, terminal_columns - visible_columns);
-    terminal_row_offset_ = clampUint(terminal_row_offset_, terminal_rows - visible_rows);
+    if (terminal_history_enabled_) {
+        terminal_col_offset_ = clampUint(terminal_col_offset_, terminal_columns - visible_columns);
+        terminal_row_offset_ = clampUint(terminal_row_offset_, terminal_rows - visible_rows);
+    } else {
+        terminal_row_offset_ = terminal_.cursor_row >= visible_rows ? terminal_.cursor_row - visible_rows + 1 : 0;
+        terminal_col_offset_ = terminal_.cursor_col >= visible_columns ? terminal_.cursor_col - visible_columns + 1 : 0;
+    }
 
     for (uint32_t row = 0; row < visible_rows; ++row) {
         char row_str[terminal_columns + 1];
@@ -699,6 +893,60 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
         }
         row_str[visible_columns] = '\0';
         font.drawText(framebuffer, text_x, text_y + static_cast<int32_t>(row) * BitmapFont::line_height, row_str, {245, 245, 245, 255});
+    }
+
+    if (terminal_block_active_) {
+        uint32_t first_row = terminal_block_start_row_;
+        uint32_t first_col = terminal_block_start_col_;
+        uint32_t last_row = terminal_block_end_row_;
+        uint32_t last_col = terminal_block_end_col_;
+        if (last_row < first_row || (last_row == first_row && last_col < first_col)) {
+            first_row = terminal_block_end_row_;
+            first_col = terminal_block_end_col_;
+            last_row = terminal_block_start_row_;
+            last_col = terminal_block_start_col_;
+        }
+
+        const uint32_t visible_first_row = terminal_row_offset_;
+        const uint32_t visible_last_row = terminal_row_offset_ + visible_rows - 1;
+        if (last_row >= visible_first_row && first_row <= visible_last_row) {
+            if (first_row < visible_first_row) {
+                first_row = visible_first_row;
+                first_col = 0;
+            }
+            if (last_row > visible_last_row) {
+                last_row = visible_last_row;
+                last_col = terminal_columns - 1;
+            }
+
+            for (uint32_t row = first_row; row <= last_row && row < terminal_rows; ++row) {
+                uint32_t row_first_col = row == first_row ? first_col : 0;
+                uint32_t row_last_col = row == last_row ? last_col : terminal_columns - 1;
+                if (row_first_col < terminal_col_offset_) {
+                    row_first_col = terminal_col_offset_;
+                }
+                if (row_last_col >= terminal_col_offset_ + visible_columns) {
+                    row_last_col = terminal_col_offset_ + visible_columns - 1;
+                }
+                if (row_first_col > row_last_col) {
+                    continue;
+                }
+
+                const uint32_t visible_first = row_first_col - terminal_col_offset_;
+                const uint32_t selected_columns = row_last_col - row_first_col + 1;
+                const int32_t block_x = text_x + static_cast<int32_t>(visible_first) * BitmapFont::advance;
+                const int32_t block_y = text_y + static_cast<int32_t>(row - terminal_row_offset_) * BitmapFont::line_height;
+                framebuffer.fillRect({block_x, block_y, static_cast<int32_t>(selected_columns) * BitmapFont::advance, BitmapFont::line_height}, {255, 255, 255, 255});
+
+                char selected_text[terminal_columns + 1];
+                for (uint32_t column = 0; column < selected_columns; ++column) {
+                    char c = terminal_.lines[row][row_first_col + column];
+                    selected_text[column] = c == 0 ? ' ' : c;
+                }
+                selected_text[selected_columns] = '\0';
+                font.drawText(framebuffer, block_x, block_y, selected_text, {0, 0, 0, 255});
+            }
+        }
     }
 
     if (window.focused && caret_visible_ &&
@@ -728,10 +976,10 @@ void Desktop::drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel
         kScrollbarSize,
     };
 
-    framebuffer.fillRect(vertical_track, {22, 22, 22, 255});
-    framebuffer.fillRect(horizontal_track, {22, 22, 22, 255});
-    framebuffer.drawRect(vertical_track, {80, 80, 80, 255});
-    framebuffer.drawRect(horizontal_track, {80, 80, 80, 255});
+    framebuffer.fillRect(vertical_track, terminal_history_enabled_ ? Rgba {22, 22, 22, 255} : Rgba {42, 42, 42, 255});
+    framebuffer.fillRect(horizontal_track, terminal_history_enabled_ ? Rgba {22, 22, 22, 255} : Rgba {42, 42, 42, 255});
+    framebuffer.drawRect(vertical_track, terminal_history_enabled_ ? Rgba {80, 80, 80, 255} : Rgba {58, 58, 58, 255});
+    framebuffer.drawRect(horizontal_track, terminal_history_enabled_ ? Rgba {80, 80, 80, 255} : Rgba {58, 58, 58, 255});
 
     const int32_t vertical_thumb_height = vertical_track.height <= 0 ? 0 : maxInt(18, (vertical_track.height * static_cast<int32_t>(visible_rows)) / static_cast<int32_t>(terminal_rows));
     const int32_t horizontal_thumb_width = horizontal_track.width <= 0 ? 0 : maxInt(24, (horizontal_track.width * static_cast<int32_t>(visible_columns)) / static_cast<int32_t>(terminal_columns));
@@ -742,11 +990,16 @@ void Desktop::drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel
     const int32_t vertical_thumb_y = vertical_track.y + (max_row_offset == 0 ? 0 : (vertical_range * static_cast<int32_t>(terminal_row_offset_)) / static_cast<int32_t>(max_row_offset));
     const int32_t horizontal_thumb_x = horizontal_track.x + (max_col_offset == 0 ? 0 : (horizontal_range * static_cast<int32_t>(terminal_col_offset_)) / static_cast<int32_t>(max_col_offset));
 
-    framebuffer.fillRect({vertical_track.x + 2, vertical_thumb_y + 2, vertical_track.width - 4, vertical_thumb_height - 4}, {150, 150, 150, 255});
-    framebuffer.fillRect({horizontal_thumb_x + 2, horizontal_track.y + 2, horizontal_thumb_width - 4, horizontal_track.height - 4}, {150, 150, 150, 255});
+    const Rgba thumb = terminal_history_enabled_ ? Rgba {150, 150, 150, 255} : Rgba {82, 82, 82, 255};
+    framebuffer.fillRect({vertical_track.x + 2, vertical_thumb_y + 2, vertical_track.width - 4, vertical_thumb_height - 4}, thumb);
+    framebuffer.fillRect({horizontal_thumb_x + 2, horizontal_track.y + 2, horizontal_thumb_width - 4, horizontal_track.height - 4}, thumb);
 }
 
 bool Desktop::updateTerminalScrollFromCursor(const WindowModel& window) {
+    if (!terminal_history_enabled_) {
+        return false;
+    }
+
     const int32_t text_width = window.frame.width - kTerminalPadding * 2 - kScrollbarSize;
     const int32_t text_height = window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize;
     uint32_t visible_columns = 1;
@@ -801,6 +1054,95 @@ bool Desktop::updateTerminalScrollFromCursor(const WindowModel& window) {
     }
 
     return old_col_offset != terminal_col_offset_ || old_row_offset != terminal_row_offset_;
+}
+
+bool Desktop::updateTerminalBlockFromCursor(const WindowModel& window) {
+    const Rect text_area {
+        window.frame.x + kTerminalPadding,
+        window.frame.y + kTerminalTextTop,
+        window.frame.width - kTerminalPadding * 2 - kScrollbarSize,
+        window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize,
+    };
+    if (!containsPoint(text_area, cursor_x_, cursor_y_)) {
+        return false;
+    }
+
+    uint32_t visible_columns = 1;
+    uint32_t visible_rows = 1;
+    if (text_area.width > BitmapFont::advance) {
+        visible_columns = static_cast<uint32_t>(text_area.width / BitmapFont::advance);
+    }
+    if (text_area.height > BitmapFont::line_height) {
+        visible_rows = static_cast<uint32_t>(text_area.height / BitmapFont::line_height);
+    }
+    if (visible_columns > terminal_columns) {
+        visible_columns = terminal_columns;
+    }
+    if (visible_rows > terminal_rows) {
+        visible_rows = terminal_rows;
+    }
+
+    const uint32_t column = terminal_col_offset_ + static_cast<uint32_t>((cursor_x_ - text_area.x) / BitmapFont::advance);
+    const uint32_t row = terminal_row_offset_ + static_cast<uint32_t>((cursor_y_ - text_area.y) / BitmapFont::line_height);
+    const uint32_t clamped_column = column >= terminal_columns ? terminal_columns - 1 : column;
+    const uint32_t clamped_row = row >= terminal_rows ? terminal_rows - 1 : row;
+
+    if (!terminal_block_active_) {
+        terminal_block_active_ = true;
+        terminal_block_dragging_ = true;
+        terminal_block_start_row_ = clamped_row;
+        terminal_block_end_row_ = clamped_row;
+        terminal_block_start_col_ = clamped_column;
+        terminal_block_end_col_ = clamped_column;
+        return true;
+    }
+
+    const uint32_t old_row = terminal_block_end_row_;
+    const uint32_t old_end = terminal_block_end_col_;
+    terminal_block_dragging_ = true;
+    terminal_block_end_row_ = clamped_row;
+    terminal_block_end_col_ = clamped_column;
+    return old_row != terminal_block_end_row_ || old_end != terminal_block_end_col_ || visible_columns == 0 || visible_rows == 0;
+}
+
+bool Desktop::activateSettingsControl(const WindowModel& window) {
+    const Rect content {
+        window.frame.x + 1,
+        window.frame.y + 32,
+        window.frame.width - 2,
+        window.frame.height - 33,
+    };
+    const int32_t main_x = content.x + kSettingsSidebarWidth + 22;
+    const int32_t main_w = content.width - kSettingsSidebarWidth - 44;
+    if (main_w < 260 || content.height < 220) {
+        return false;
+    }
+
+    cursor_smoothing_enabled_ = true;
+
+    int32_t y = content.y + 44;
+    const int32_t option_start_x = main_x + 88;
+    const int32_t option_gap = 8;
+    const int32_t option_width = (main_w - 120 - option_gap * 2) / 3;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const Rect option {option_start_x + static_cast<int32_t>(i) * (option_width + option_gap), y + 46, option_width, 28};
+        if (containsPoint(option, cursor_x_, cursor_y_)) {
+            theme_ = static_cast<AppTheme>(i);
+            render_requested_ = true;
+            return true;
+        }
+    }
+
+    y += 112;
+    const Rect terminal_toggle {main_x + main_w - 66, y + 45, 48, 24};
+    if (containsPoint(terminal_toggle, cursor_x_, cursor_y_)) {
+        terminal_history_enabled_ = !terminal_history_enabled_;
+        scrollTerminalToCaret();
+        render_requested_ = true;
+        return true;
+    }
+
+    return false;
 }
 
 CursorKind Desktop::cursorKind() const {
@@ -943,12 +1285,14 @@ void Desktop::toggleMaximized(WindowModel& window) {
     if (window.maximized) {
         window.frame = window.restore_frame;
         window.maximized = false;
+        window.snapped = false;
         return;
     }
 
     window.restore_frame = window.frame;
     window.frame = {0, 28, static_cast<int32_t>(screen_width_), static_cast<int32_t>(screen_height_) - 28};
     window.maximized = true;
+    window.snapped = false;
 }
 
 void Desktop::minimizeWindow(WindowModel& window) {
@@ -961,8 +1305,38 @@ void Desktop::beginDrag(uint32_t index, HitTarget target) {
     dragging_ = true;
     drag_index_ = index;
     drag_target_ = target;
+
+    WindowModel& window = windows_[drag_index_];
+    if (target == HitTarget::Titlebar && (window.maximized || window.snapped)) {
+        Rect restored = window.restore_frame;
+        if (restored.width < kMinWindowWidth) {
+            restored.width = kMinWindowWidth;
+        }
+        if (restored.height < kMinWindowHeight) {
+            restored.height = kMinWindowHeight;
+        }
+        if (restored.width > static_cast<int32_t>(screen_width_)) {
+            restored.width = static_cast<int32_t>(screen_width_);
+        }
+        if (restored.height > static_cast<int32_t>(screen_height_) - 28) {
+            restored.height = static_cast<int32_t>(screen_height_) - 28;
+        }
+
+        const int32_t current_relative_x = cursor_x_ - window.frame.x;
+        const int32_t restored_anchor_x = clampInt(current_relative_x, 40, restored.width - 40);
+        restored.x = clampInt(cursor_x_ - restored_anchor_x, 0, maxInt(0, static_cast<int32_t>(screen_width_) - restored.width));
+        restored.y = clampInt(cursor_y_ - 14, 28, maxInt(28, static_cast<int32_t>(screen_height_) - restored.height));
+        window.frame = restored;
+        window.maximized = false;
+        window.snapped = false;
+    }
+
     previous_drag_frame_ = windows_[drag_index_].frame;
     if (target == HitTarget::Titlebar) {
+        snap_preview_visible_ = false;
+        previous_snap_preview_visible_ = false;
+        snap_preview_frame_ = {};
+        previous_snap_preview_frame_ = {};
         drag_underlay_requested_ = true;
         drag_damage_pending_ = true;
     }
@@ -971,6 +1345,62 @@ void Desktop::beginDrag(uint32_t index, HitTarget target) {
     drag_start_cursor_x_ = cursor_x_;
     drag_start_cursor_y_ = cursor_y_;
     drag_start_frame_ = windows_[drag_index_].frame;
+}
+
+bool Desktop::applyWindowSnap(WindowModel& window) {
+    if (window.maximized) {
+        return false;
+    }
+
+    bool should_snap = false;
+    bool maximize = false;
+    const Rect snapped_frame = snapFrameForCursor(should_snap, maximize);
+
+    if (!should_snap) {
+        return false;
+    }
+
+    if (!window.snapped && !window.maximized) {
+        window.restore_frame = drag_start_frame_;
+    }
+    window.frame = snapped_frame;
+    window.maximized = maximize;
+    window.snapped = !maximize;
+    drag_damage_pending_ = true;
+    return true;
+}
+
+void Desktop::updateSnapPreview() {
+    previous_snap_preview_visible_ = snap_preview_visible_;
+    previous_snap_preview_frame_ = snap_preview_frame_;
+
+    bool should_snap = false;
+    bool maximize = false;
+    snap_preview_frame_ = snapFrameForCursor(should_snap, maximize);
+    snap_preview_visible_ = should_snap;
+}
+
+Rect Desktop::snapFrameForCursor(bool& should_snap, bool& maximize) const {
+    should_snap = false;
+    maximize = false;
+
+    const int32_t work_top = 28;
+    const int32_t work_height = static_cast<int32_t>(screen_height_) - work_top;
+    const int32_t screen_width = static_cast<int32_t>(screen_width_);
+    if (cursor_y_ <= work_top + kSnapThreshold) {
+        should_snap = true;
+        maximize = true;
+        return {0, work_top, screen_width, work_height};
+    }
+    if (cursor_x_ <= kSnapThreshold) {
+        should_snap = true;
+        return {0, work_top, screen_width / 2, work_height};
+    }
+    if (cursor_x_ >= screen_width - kSnapThreshold - kCursorRightLimitPadding) {
+        should_snap = true;
+        return {screen_width / 2, work_top, screen_width - screen_width / 2, work_height};
+    }
+    return {};
 }
 
 void Desktop::beginSelection() {
@@ -992,6 +1422,7 @@ void Desktop::updateDrag() {
         previous_drag_frame_ = window.frame;
         window.frame.x = cursor_x_ - drag_offset_x_;
         window.frame.y = cursor_y_ - drag_offset_y_;
+        updateSnapPreview();
         drag_damage_pending_ = true;
         return;
     }
@@ -1011,6 +1442,9 @@ void Desktop::updateSelection() {
 }
 
 void Desktop::applyResize(WindowModel& window) {
+    window.maximized = false;
+    window.snapped = false;
+
     const int32_t dx = cursor_x_ - drag_start_cursor_x_;
     const int32_t dy = cursor_y_ - drag_start_cursor_y_;
     Rect frame = drag_start_frame_;

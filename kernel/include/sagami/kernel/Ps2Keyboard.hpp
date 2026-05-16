@@ -11,6 +11,8 @@ enum class Key {
     Up, Down, Left, Right,
     Return, Space, Backspace, Escape,
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    UpperA, UpperB, UpperC, UpperD, UpperE, UpperF, UpperG, UpperH, UpperI, UpperJ, UpperK, UpperL, UpperM,
+    UpperN, UpperO, UpperP, UpperQ, UpperR, UpperS, UpperT, UpperU, UpperV, UpperW, UpperX, UpperY, UpperZ,
     Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
     Slash, Dot, Comma,
 };
@@ -21,7 +23,13 @@ public:
     Key handleByte(uint8_t scancode);
 
 private:
+    [[nodiscard]] Key applyLetterCase(Key key) const;
+
     bool extended_ = false;
+    bool left_shift_down_ = false;
+    bool right_shift_down_ = false;
+    bool caps_lock_down_ = false;
+    bool uppercase_enabled_ = false;
 };
 
 } // namespace sagami::kernel

@@ -229,7 +229,7 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                             desktop.renderCursor(drag_buffer);
                             framebuffer.presentRectFrom(drag_buffer, damage_rect);
                             last_render_tick = tick;
-                        } else if (((dirty && !moving_window && !selecting_region) || drag_commit_requested) && tick != last_render_tick) {
+                        } else if (drag_commit_requested || ((dirty && !moving_window && !selecting_region) && tick != last_render_tick)) {
                             desktop.render(back_buffer);
                             framebuffer.presentFrom(back_buffer);
                             desktop.renderCursor(framebuffer);

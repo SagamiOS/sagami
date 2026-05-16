@@ -230,7 +230,7 @@ void Framebuffer::blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha) {
     *pixel = pack(blended);
 }
 
-void Framebuffer::drawDesktop() {
+void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {
     const WallpaperBitmap& wallpaper = wallpaperBitmap();
     if (wallpaper.pixels != nullptr && wallpaper.width > 0 && wallpaper.height > 0) {
         if (wallpaper.width == width_ && wallpaper.height == height_) {
@@ -260,17 +260,17 @@ void Framebuffer::drawDesktop() {
         }
     }
 
-    fillRect({0, 0, static_cast<int32_t>(width_), 26}, {0, 0, 0, 255});
+    fillRect({0, 0, static_cast<int32_t>(width_), 26}, topbar);
     
     BitmapFont font;
-    font.drawText(*this, 10, 6, "Applications", {255, 255, 255, 255});
-    font.drawText(*this, 128, 6, "Terminal", {220, 220, 220, 255});
-    font.drawText(*this, 234, 6, "Files", {220, 220, 220, 255});
-    font.drawText(*this, 316, 6, "Settings", {220, 220, 220, 255});
-    font.drawText(*this, 444, 6, "About", {220, 220, 220, 255});
+    font.drawText(*this, 10, 6, "Applications", topbar_text);
+    font.drawText(*this, 128, 6, "Terminal", menu_text);
+    font.drawText(*this, 234, 6, "Files", menu_text);
+    font.drawText(*this, 316, 6, "Settings", menu_text);
+    font.drawText(*this, 444, 6, "About", menu_text);
     char date_time_text[24];
     formatDateTime(readRtcDateTime(), date_time_text, sizeof(date_time_text));
-    font.drawText(*this, static_cast<int32_t>(width_) - 210, 6, date_time_text, {255, 255, 255, 255});
+    font.drawText(*this, static_cast<int32_t>(width_) - 210, 6, date_time_text, topbar_text);
 
     // Sidebar icons (simplified)
     const Rgba icon_bg {40, 40, 40, 180};
@@ -279,11 +279,13 @@ void Framebuffer::drawDesktop() {
     fillRect({10, 140, 40, 40}, icon_bg); // Doom icon placeholder
 }
 
-void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused) {
+void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color) {
     const int32_t radius = 10;
-    const Rgba border = focused ? Rgba {95, 105, 115, 255} : Rgba {55, 55, 60, 255};
-    const Rgba title_bar = focused ? Rgba {58, 60, 62, 255} : Rgba {38, 40, 42, 255};
-    const Rgba client_bg {0, 0, 0, 255};
+    if (!focused) {
+        border = mix(border, {160, 168, 180, 255}, 3, 8);
+        title_bar = mix(title_bar, client_bg, 3, 8);
+        title_color = mix(title_color, {122, 132, 148, 255}, 3, 8);
+    }
 
     fillRoundedRect(frame, radius, border, 255);
     fillRoundedRect({frame.x + 1, frame.y + 1, frame.width - 2, frame.height - 2}, radius - 1, client_bg, 255);
@@ -293,10 +295,10 @@ void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused) {
 
     // Title Text (Centered)
     BitmapFont font;
-    font.drawText(*this, frame.x + 10, frame.y + 6, title_text, {220, 220, 220, 255});
+    font.drawText(*this, frame.x + 10, frame.y + 6, title_text, title_color);
 
     // Window controls
-    const Rgba control {245, 245, 245, 255};
+    const Rgba control = title_color;
     fillRect({frame.x + frame.width - 73, frame.y + 15, 7, 2}, control);
     drawRect({frame.x + frame.width - 48, frame.y + 12, 8, 8}, control);
     font.drawText(*this, frame.x + frame.width - 22, frame.y + 7, "x", control);

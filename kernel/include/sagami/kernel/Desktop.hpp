@@ -24,6 +24,7 @@ struct WindowModel {
     bool visible = true;
     bool maximized = false;
     bool minimized = false;
+    bool snapped = false;
 };
 
 enum class HitTarget {
@@ -71,6 +72,12 @@ public:
     [[nodiscard]] bool selectingRegion() const;
 
 private:
+    enum class AppTheme : uint8_t {
+        Light,
+        Blue,
+        Graphite,
+    };
+
     static constexpr uint32_t terminal_rows = 128;
     static constexpr uint32_t terminal_columns = 96;
 
@@ -92,6 +99,8 @@ private:
     void drawContextMenu(Framebuffer& framebuffer);
     void drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel& window, uint32_t visible_columns, uint32_t visible_rows);
     bool updateTerminalScrollFromCursor(const WindowModel& window);
+    bool updateTerminalBlockFromCursor(const WindowModel& window);
+    bool activateSettingsControl(const WindowModel& window);
     [[nodiscard]] CursorKind cursorKind() const;
     [[nodiscard]] CursorKind cursorKindForTarget(HitTarget target) const;
     [[nodiscard]] HitTarget hitTest(const WindowModel& window) const;
@@ -103,6 +112,9 @@ private:
     void toggleMaximized(WindowModel& window);
     void minimizeWindow(WindowModel& window);
     void beginDrag(uint32_t index, HitTarget target);
+    bool applyWindowSnap(WindowModel& window);
+    void updateSnapPreview();
+    [[nodiscard]] Rect snapFrameForCursor(bool& should_snap, bool& maximize) const;
     void beginSelection();
     void updateDrag();
     void updateSelection();
@@ -118,7 +130,16 @@ private:
     WindowModel windows_[window_count];
     uint32_t terminal_col_offset_ = 0;
     uint32_t terminal_row_offset_ = 0;
+    bool terminal_block_active_ = false;
+    bool terminal_block_dragging_ = false;
+    uint32_t terminal_block_start_row_ = 0;
+    uint32_t terminal_block_end_row_ = 0;
+    uint32_t terminal_block_start_col_ = 0;
+    uint32_t terminal_block_end_col_ = 0;
     bool render_requested_ = false;
+    AppTheme theme_ = AppTheme::Graphite;
+    bool cursor_smoothing_enabled_ = true;
+    bool terminal_history_enabled_ = true;
     bool caret_visible_ = true;
     bool left_button_ = false;
     bool right_button_ = false;
@@ -131,6 +152,10 @@ private:
     uint32_t drag_index_ = 0;
     HitTarget drag_target_ = HitTarget::None;
     Rect previous_drag_frame_;
+    bool snap_preview_visible_ = false;
+    bool previous_snap_preview_visible_ = false;
+    Rect snap_preview_frame_;
+    Rect previous_snap_preview_frame_;
     int32_t drag_offset_x_ = 0;
     int32_t drag_offset_y_ = 0;
     int32_t drag_start_cursor_x_ = 0;
