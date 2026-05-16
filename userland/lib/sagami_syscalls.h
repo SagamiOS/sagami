@@ -34,9 +34,18 @@ static inline int sagami_read(int fd, char* buffer, int length) {
     return sagami_syscall3(9, fd, (int)buffer, length);
 }
 
+static inline int sagami_memfd_create(int size) {
+    return sagami_syscall3(8, size, 0, 0);
+}
+
+static inline int sagami_ftruncate(int fd, int size) {
+    return sagami_syscall3(13, fd, size, 0);
+}
+
 struct sagami_system_info {
     unsigned int uptime_seconds;
     unsigned int total_memory_kib;
+    unsigned int used_memory_kib;
     unsigned short year;
     unsigned char month;
     unsigned char day;
@@ -51,4 +60,8 @@ static inline int sagami_system_info(struct sagami_system_info* info) {
 
 static inline int sagami_reboot(void) {
     return sagami_syscall3(15, 0, 0, 0);
+}
+
+static inline int sagami_shutdown(void) {
+    return sagami_syscall3(16, 0, 0, 0);
 }
