@@ -1,58 +1,190 @@
-#include <stddef.h>
-#include <stdint.h>
+#include "sagami/kernel/Memory.hpp"
+#include "sagami/kernel/Paging.hpp"
 
 extern "C" {
 
 void* memcpy(void* dest, const void* src, size_t n) {
-    uint8_t* d = static_cast<uint8_t*>(dest);
-    const uint8_t* s = static_cast<const uint8_t*>(src);
+    void* d = dest;
+    size_t n8 = n / 8;
+    size_t n1 = n % 8;
+    asm volatile(
+        "cld; rep movsq; mov %3, %%rcx; rep movsb"
+        : "+D"(dest), "+S"(src), "+c"(n8)
+        : "r"(n1)
+        : "memory"
+    );
+    return d;
+}
 
-    // Try to copy in 32-bit chunks if aligned
-    if ((reinterpret_cast<uintptr_t>(d) & 3) == 0 && (reinterpret_cast<uintptr_t>(s) & 3) == 0) {
-        size_t n4 = n / 4;
-        uint32_t* d4 = reinterpret_cast<uint32_t*>(d);
-        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(s);
-        for (size_t i = 0; i < n4; ++i) {
-            d4[i] = s4[i];
-        }
-        d += n4 * 4;
-        s += n4 * 4;
-        n %= 4;
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        d[i] = s[i];
-    }
-    return dest;
+void* __memcpy_chk(void* dest, const void* src, size_t len, size_t destlen) {
+    (void)destlen;
+    return memcpy(dest, src, len);
 }
 
 void* memset(void* s, int c, size_t n) {
-    uint8_t* p = static_cast<uint8_t*>(s);
-    uint8_t v = static_cast<uint8_t>(c);
-
-    // Try to fill in 32-bit chunks if aligned
-    if ((reinterpret_cast<uintptr_t>(p) & 3) == 0) {
-        size_t n4 = n / 4;
-        uint32_t v4 = (static_cast<uint32_t>(v) << 24) | (static_cast<uint32_t>(v) << 16) | (static_cast<uint32_t>(v) << 8) | static_cast<uint32_t>(v);
-        uint32_t* p4 = reinterpret_cast<uint32_t*>(p);
-        for (size_t i = 0; i < n4; ++i) {
-            p4[i] = v4;
-        }
-        p += n4 * 4;
-        n %= 4;
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        p[i] = v;
-    }
-    return s;
+    void* p = s;
+    asm volatile(
+        "cld; rep stosb"
+        : "+D"(s), "+c"(n)
+        : "a"(static_cast<uint8_t>(c))
+        : "memory"
+    );
+    return p;
 }
 
-// Optimized 32-bit fill
+void* __memset_chk(void* dest, int val, size_t len, size_t destlen) {
+    (void)destlen;
+    return memset(dest, val, len);
+}
+
 void memset32(uint32_t* dest, uint32_t value, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        dest[i] = value;
-    }
+    asm volatile(
+        "cld; rep stosl"
+        : "+D"(dest), "+c"(count)
+        : "a"(value)
+        : "memory"
+    );
 }
 
 }
+
+namespace sagami::kernel {
+
+namespace {
+
+struct MemoryBlock {
+    size_t size;
+    bool free;
+    MemoryBlock* next;
+    MemoryBlock* prev;
+};
+
+MemoryBlock* g_heap_start = nullptr;
+
+size_t align8(size_t val) {
+    return (val + 7u) & ~7u;
+}
+
+MemoryBlock* growHeap(size_t required_size) {
+    const size_t total_required = required_size + sizeof(MemoryBlock);
+    const size_t pages_needed = (total_required + kPageSize - 1) / kPageSize;
+
+    uintptr_t first_page = 0;
+    for (size_t p = 0; p < pages_needed; ++p) {
+        uintptr_t page = allocatePage();
+        if (page == 0) {
+            return nullptr;
+        }
+        if (p == 0) {
+            first_page = page;
+        }
+    }
+
+    auto* block = reinterpret_cast<MemoryBlock*>(first_page);
+    block->size = pages_needed * kPageSize - sizeof(MemoryBlock);
+    block->free = true;
+    block->next = nullptr;
+    block->prev = nullptr;
+
+    return block;
+}
+
+} // namespace
+
+void* kmalloc(size_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
+
+    const size_t aligned_size = align8(size);
+
+    if (g_heap_start == nullptr) {
+        g_heap_start = growHeap(aligned_size);
+        if (g_heap_start == nullptr) {
+            return nullptr;
+        }
+    }
+
+    MemoryBlock* current = g_heap_start;
+    MemoryBlock* last = nullptr;
+    while (current != nullptr) {
+        if (current->free && current->size >= aligned_size) {
+            const size_t min_split_size = sizeof(MemoryBlock) + 8;
+            if (current->size >= aligned_size + min_split_size) {
+                auto* new_block = reinterpret_cast<MemoryBlock*>(
+                    reinterpret_cast<uint8_t*>(current) + sizeof(MemoryBlock) + aligned_size
+                );
+                new_block->size = current->size - aligned_size - sizeof(MemoryBlock);
+                new_block->free = true;
+                new_block->next = current->next;
+                new_block->prev = current;
+
+                if (current->next != nullptr) {
+                    current->next->prev = new_block;
+                }
+                current->next = new_block;
+                current->size = aligned_size;
+            }
+
+            current->free = false;
+            return reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(current) + sizeof(MemoryBlock));
+        }
+        last = current;
+        current = current->next;
+    }
+
+    MemoryBlock* new_block = growHeap(aligned_size);
+    if (new_block == nullptr) {
+        return nullptr;
+    }
+
+    if (last != nullptr) {
+        last->next = new_block;
+        new_block->prev = last;
+    }
+
+    if (new_block->size >= aligned_size + sizeof(MemoryBlock) + 8) {
+        auto* split = reinterpret_cast<MemoryBlock*>(
+            reinterpret_cast<uint8_t*>(new_block) + sizeof(MemoryBlock) + aligned_size
+        );
+        split->size = new_block->size - aligned_size - sizeof(MemoryBlock);
+        split->free = true;
+        split->next = nullptr;
+        split->prev = new_block;
+
+        new_block->next = split;
+        new_block->size = aligned_size;
+    }
+
+    new_block->free = false;
+    return reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(new_block) + sizeof(MemoryBlock));
+}
+
+void kfree(void* ptr) {
+    if (ptr == nullptr) {
+        return;
+    }
+
+    auto* block = reinterpret_cast<MemoryBlock*>(
+        reinterpret_cast<uint8_t*>(ptr) - sizeof(MemoryBlock)
+    );
+    block->free = true;
+
+    if (block->next != nullptr && block->next->free) {
+        block->size += sizeof(MemoryBlock) + block->next->size;
+        block->next = block->next->next;
+        if (block->next != nullptr) {
+            block->next->prev = block;
+        }
+    }
+
+    if (block->prev != nullptr && block->prev->free) {
+        block->prev->size += sizeof(MemoryBlock) + block->size;
+        block->prev->next = block->next;
+        if (block->next != nullptr) {
+            block->next->prev = block->prev;
+        }
+    }
+}
+
+} // namespace sagami::kernel

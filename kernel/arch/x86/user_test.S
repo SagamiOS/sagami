@@ -1,11 +1,12 @@
 .section .user_test,"ax",@progbits
+.code64
 .global userTestStart
 .type userTestStart, @function
 userTestStart:
-    mov $2, %eax
-    mov $1, %ebx
+    mov $2, %rax
+    mov $1, %rbx
     int $0x80
-    mov $1, %eax
+    mov $1, %rax
     int $0x80
 .hang:
     jmp .hang

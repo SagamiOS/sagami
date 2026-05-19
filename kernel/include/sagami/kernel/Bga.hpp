@@ -44,6 +44,7 @@ void bgaSetOffset(uint16_t x, uint16_t y);
 uint16_t bgaCurrentWidth();
 uint16_t bgaCurrentHeight();
 uint16_t bgaCurrentBitsPerPixel();
+uint16_t bgaCurrentPitchBytes();
 bool bgaReadHostWindowSize(uint16_t* width, uint16_t* height);
 void bgaSetDesiredResolution(uint16_t width, uint16_t height, uint16_t bits_per_pixel);
 bool bgaResolutionWatchdog();

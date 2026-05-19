@@ -5,6 +5,7 @@
 #include "sagami/kernel/Ps2Controller.hpp"
 #include "sagami/kernel/Ps2Keyboard.hpp"
 #include "sagami/kernel/Ps2Mouse.hpp"
+#include "sagami/kernel/Serial.hpp"
 
 namespace sagami::kernel {
 

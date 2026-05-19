@@ -5,10 +5,12 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/Framebuffer.hpp"
 #include "sagami/kernel/Gdt.hpp"
+#include "sagami/kernel/Hardware.hpp"
 #include "sagami/kernel/Idt.hpp"
 #include "sagami/kernel/InputQueue.hpp"
 #include "sagami/kernel/InitProcess.hpp"
 #include "sagami/kernel/Multiboot.hpp"
+#include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/Pic.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/Ps2Input.hpp"
@@ -56,9 +58,135 @@ sagami::kernel::Rect unionRect(sagami::kernel::Rect a, sagami::kernel::Rect b) {
     const int32_t y1 = maxInt(a.y + a.height, b.y + b.height);
     return {x0, y0, x1 - x0, y1 - y0};
 }
+
+sagami::kernel::Rect clampRectToScreen(sagami::kernel::Rect rect, uint32_t width, uint32_t height) {
+    const int32_t screen_width = static_cast<int32_t>(width);
+    const int32_t screen_height = static_cast<int32_t>(height);
+    int32_t x0 = rect.x;
+    int32_t y0 = rect.y;
+    int32_t x1 = rect.x + rect.width;
+    int32_t y1 = rect.y + rect.height;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > screen_width) x1 = screen_width;
+    if (y1 > screen_height) y1 = screen_height;
+    if (x1 <= x0 || y1 <= y0) {
+        return {0, 0, 0, 0};
+    }
+    return {x0, y0, x1 - x0, y1 - y0};
 }
 
-extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
+struct DirtyRegion {
+    static constexpr uint32_t max_rects = 24;
+    sagami::kernel::Rect rects[max_rects] {};
+    uint32_t count = 0;
+    uint32_t screen_width = 0;
+    uint32_t screen_height = 0;
+
+    void reset(uint32_t width, uint32_t height) {
+        screen_width = width;
+        screen_height = height;
+        clear();
+    }
+
+    void clear() {
+        count = 0;
+    }
+
+    void add(sagami::kernel::Rect rect) {
+        rect = clampRectToScreen(rect, screen_width, screen_height);
+        if (rect.width <= 0 || rect.height <= 0) {
+            return;
+        }
+
+        if (count < max_rects) {
+            rects[count++] = rect;
+            return;
+        }
+
+        sagami::kernel::Rect merged = rects[0];
+        for (uint32_t i = 1; i < count; ++i) {
+            merged = unionRect(merged, rects[i]);
+        }
+        rects[0] = unionRect(merged, rect);
+        count = 1;
+    }
+
+    void addFullScreen() {
+        rects[0] = {0, 0, static_cast<int32_t>(screen_width), static_cast<int32_t>(screen_height)};
+        count = 1;
+    }
+
+    [[nodiscard]] bool empty() const {
+        return count == 0;
+    }
+
+    [[nodiscard]] sagami::kernel::Rect merged() const {
+        if (count == 0) {
+            return {0, 0, 0, 0};
+        }
+
+        sagami::kernel::Rect result = rects[0];
+        for (uint32_t i = 1; i < count; ++i) {
+            result = unionRect(result, rects[i]);
+        }
+        return result;
+    }
+};
+
+uint32_t installedMemoryKibFromMultiboot(const sagami::kernel::Multiboot2Info* info) {
+    using namespace sagami::kernel;
+
+    if (info == nullptr) {
+        return 0;
+    }
+
+    const uintptr_t start = reinterpret_cast<uintptr_t>(info) + sizeof(Multiboot2Info);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(info) + info->total_size;
+    uint32_t basic_memory_kib = 0;
+    uint64_t highest_memory_end = 0;
+
+    for (uintptr_t scan_addr = start; scan_addr < end;) {
+        const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan_addr);
+        if (tag->type == kMultiboot2TagTypeEnd) {
+            break;
+        }
+
+        if (tag->type == kMultiboot2TagTypeBasicMemoryInfo) {
+            const auto* memory_tag = reinterpret_cast<const Multiboot2BasicMemoryInfoTag*>(tag);
+            basic_memory_kib = memory_tag->mem_upper_kib + 1024u;
+        } else if (tag->type == kMultiboot2TagTypeMemoryMap && tag->size >= sizeof(Multiboot2MemoryMapTag)) {
+            const auto* memory_map = reinterpret_cast<const Multiboot2MemoryMapTag*>(tag);
+            const uintptr_t entries_start = scan_addr + sizeof(Multiboot2MemoryMapTag);
+            const uintptr_t entries_end = scan_addr + tag->size;
+            for (uintptr_t entry_addr = entries_start;
+                 memory_map->entry_size >= sizeof(Multiboot2MemoryMapEntry) && entry_addr + sizeof(Multiboot2MemoryMapEntry) <= entries_end;
+                 entry_addr += memory_map->entry_size) {
+                const auto* entry = reinterpret_cast<const Multiboot2MemoryMapEntry*>(entry_addr);
+                if (entry->type != kMultiboot2MemoryAvailable) {
+                    continue;
+                }
+                const uint64_t entry_end = entry->base_addr + entry->length;
+                if (entry_end > highest_memory_end) {
+                    highest_memory_end = entry_end;
+                }
+            }
+        }
+
+        scan_addr += (tag->size + 7u) & ~static_cast<uintptr_t>(7);
+    }
+
+    if (highest_memory_end > 0) {
+        const uint64_t total_kib = highest_memory_end / 1024u;
+        return total_kib > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(total_kib);
+    }
+
+    return basic_memory_kib;
+}
+}
+
+extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info) {
     using namespace sagami::kernel;
 
     asm volatile("cli");
@@ -70,25 +198,15 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
         const auto* info = reinterpret_cast<const Multiboot2Info*>(multiboot_info);
         const auto end_addr = multiboot_info + info->total_size;
 
-        uint32_t total_memory_kib = 0;
-        for (auto scan_addr = multiboot_info + sizeof(Multiboot2Info); scan_addr < end_addr;) {
-            const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan_addr);
-            if (tag->type == kMultiboot2TagTypeEnd) {
-                break;
-            }
-            if (tag->type == kMultiboot2TagTypeBasicMemoryInfo) {
-                const auto* memory_tag = reinterpret_cast<const Multiboot2BasicMemoryInfoTag*>(tag);
-                total_memory_kib = memory_tag->mem_lower_kib + memory_tag->mem_upper_kib;
-            }
-            scan_addr += (tag->size + 7) & ~static_cast<uint32_t>(7);
-        }
-        setTotalMemoryKib(total_memory_kib);
+        setTotalMemoryKib(installedMemoryKibFromMultiboot(info));
         initializeAcpiPower(info);
         initializeVideoDriver(info);
+        initializeHardwareDevices();
+        initializeNetwork();
         initializeVboxGuest();
 
-        auto tag_addr = multiboot_info + sizeof(Multiboot2Info);
-        while (tag_addr < end_addr) {
+        auto tag_addr = reinterpret_cast<uintptr_t>(multiboot_info) + sizeof(Multiboot2Info);
+        while (tag_addr < reinterpret_cast<uintptr_t>(end_addr)) {
             const auto* tag = reinterpret_cast<const Multiboot2Tag*>(tag_addr);
             if (tag->type == kMultiboot2TagTypeEnd) {
                 break;
@@ -126,8 +244,10 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                     Desktop desktop {framebuffer.width(), framebuffer.height()};
                     g_desktop = &desktop;
                     desktop.render(back_buffer);
-                    framebuffer.presentFrom(back_buffer);
-                    desktop.renderCursor(framebuffer);
+                    drag_buffer.copyRectFrom(back_buffer, {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())});
+                    desktop.renderCursor(drag_buffer);
+                    framebuffer.presentFrom(drag_buffer);
+                    Rect displayed_cursor_rect = desktop.cursorDamageRect();
 
                     remapPic();
                     initializeIdt();
@@ -159,14 +279,18 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                     uint32_t last_caret_tick = last_render_tick;
                     uint32_t last_bga_watch_tick = last_render_tick;
                     bool dirty = false;
+                    DirtyRegion dirty_region;
+                    dirty_region.reset(framebuffer.width(), framebuffer.height());
                     asm volatile("sti");
 
                     for (;;) {
+                        const uint32_t tick = static_cast<uint32_t>(timerTicks());
+                        desktop.setAnimationTick(tick);
+
                         InputEvent event;
                         while (inputQueue().pop(event)) {
                             if (event.type == InputEventType::Key) {
                                 desktop.handleKey(event.key);
-                                dirty = true;
                             } else if (event.type == InputEventType::Mouse) {
                                 if (desktop.handleMouse(event.mouse.dx, event.mouse.dy, event.mouse.wheel, event.mouse.left, event.mouse.right)) {
                                     dirty = true;
@@ -174,11 +298,19 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                             }
                         }
 
-                        if (desktop.consumeRenderRequest()) {
-                            dirty = true;
+                        if (tick - last_caret_tick >= kTimerHz / 2) {
+                            last_caret_tick = tick;
+                            if (!desktop.movingWindow() && !desktop.selectingRegion()) {
+                                desktop.toggleCaret();
+                            }
                         }
 
-                        const uint32_t tick = static_cast<uint32_t>(timerTicks());
+                        Rect render_damage {};
+                        if (desktop.consumeRenderDamage(render_damage)) {
+                            dirty = true;
+                            dirty_region.add(render_damage);
+                        }
+
                         uint32_t requested_width = 0;
                         uint32_t requested_height = 0;
                         uint32_t requested_bpp = 32;
@@ -194,11 +326,24 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                                 drag_buffer = Framebuffer {next_info};
                                 drag_buffer.setDrawBuffer(g_drag_buffer);
                                 desktop.resize(next_info.width, next_info.height);
+                                displayed_cursor_rect = desktop.cursorDamageRect();
                                 dirty = true;
+                                dirty_region.reset(next_info.width, next_info.height);
+                                dirty_region.addFullScreen();
                             }
                         }
-                        const Rect old_cursor_rect = desktop.cursorDamageRect();
+                        const Rect old_cursor_rect = displayed_cursor_rect;
                         const bool cursor_moved = desktop.animateCursor();
+                        const bool window_animated = desktop.animateWindows(tick);
+                        if (window_animated) {
+                            dirty = true;
+                            Rect animation_damage {};
+                            if (desktop.consumeWindowAnimationDamage(animation_damage)) {
+                                dirty_region.add(animation_damage);
+                            } else {
+                                dirty_region.addFullScreen();
+                            }
+                        }
                         if (cursor_moved) {
                             desktop.updateMovingWindowFromCursor();
                             desktop.updateSelectionFromCursor();
@@ -218,6 +363,12 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                             last_clock_tick = tick;
                             if (!moving_window && !selecting_region) {
                                 dirty = true;
+                                dirty_region.add({
+                                    static_cast<int32_t>(framebuffer.width()) - 230,
+                                    0,
+                                    230,
+                                    28,
+                                });
                             }
                         }
                         if (tick - last_bga_watch_tick >= kTimerHz) {
@@ -234,56 +385,84 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                                     drag_buffer = Framebuffer {next_info};
                                     drag_buffer.setDrawBuffer(g_drag_buffer);
                                     desktop.resize(next_info.width, next_info.height);
+                                    displayed_cursor_rect = desktop.cursorDamageRect();
+                                    dirty_region.reset(next_info.width, next_info.height);
                                 }
                                 dirty = true;
+                                dirty_region.addFullScreen();
                             }
                         }
-                        if (tick - last_caret_tick >= kTimerHz / 2) {
-                            last_caret_tick = tick;
-                            desktop.toggleCaret();
-                            if (!moving_window && !selecting_region) {
-                                dirty = true;
-                            }
-                        }
-
                         if (drag_underlay_requested) {
-                            desktop.renderWithoutDraggedWindow(back_buffer);
                             if (drag_damage_pending || selection_damage_pending) {
+                                const Rect screen_rect {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())};
                                 Rect damage_rect = unionRect(previous_drag_rect, current_drag_rect);
                                 damage_rect = unionRect(damage_rect, previous_selection_rect);
                                 damage_rect = unionRect(damage_rect, current_selection_rect);
                                 damage_rect = unionRect(damage_rect, old_cursor_rect);
                                 damage_rect = unionRect(damage_rect, new_cursor_rect);
+                                back_buffer.setClip(damage_rect);
+                                desktop.renderWithoutDraggedWindow(back_buffer, damage_rect);
+                                back_buffer.setClip(screen_rect);
+                                drag_buffer.setClip(damage_rect);
                                 drag_buffer.copyRectFrom(back_buffer, damage_rect);
                                 desktop.renderDraggedWindow(drag_buffer);
                                 desktop.renderSelection(drag_buffer);
                                 desktop.renderCursor(drag_buffer);
+                                drag_buffer.setClip(screen_rect);
                                 framebuffer.presentRectFrom(drag_buffer, damage_rect);
+                                displayed_cursor_rect = new_cursor_rect;
                             }
                             last_render_tick = tick;
                             dirty = false;
+                            dirty_region.clear();
                         } else if (drag_damage_pending || selection_damage_pending) {
+                            const Rect screen_rect {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())};
                             Rect damage_rect = unionRect(previous_drag_rect, current_drag_rect);
                             damage_rect = unionRect(damage_rect, previous_selection_rect);
                             damage_rect = unionRect(damage_rect, current_selection_rect);
                             damage_rect = unionRect(damage_rect, old_cursor_rect);
                             damage_rect = unionRect(damage_rect, new_cursor_rect);
+                            drag_buffer.setClip(damage_rect);
                             drag_buffer.copyRectFrom(back_buffer, damage_rect);
                             desktop.renderDraggedWindow(drag_buffer);
                             desktop.renderSelection(drag_buffer);
                             desktop.renderCursor(drag_buffer);
+                            drag_buffer.setClip(screen_rect);
                             framebuffer.presentRectFrom(drag_buffer, damage_rect);
+                            displayed_cursor_rect = new_cursor_rect;
                             last_render_tick = tick;
+                            dirty_region.clear();
                         } else if (drag_commit_requested || ((dirty && !moving_window && !selecting_region) && tick != last_render_tick)) {
-                            desktop.render(back_buffer);
-                            framebuffer.presentFrom(back_buffer);
-                            desktop.renderCursor(framebuffer);
+                            const Rect screen_rect {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())};
+                            if (drag_commit_requested || dirty_region.empty()) {
+                                dirty_region.addFullScreen();
+                            }
+                            dirty_region.add(old_cursor_rect);
+                            dirty_region.add(new_cursor_rect);
+                            const Rect cursor_composited_rect = dirty_region.merged();
+                            for (uint32_t i = 0; i < dirty_region.count; ++i) {
+                                back_buffer.setClip(dirty_region.rects[i]);
+                                desktop.render(back_buffer, dirty_region.rects[i]);
+                            }
+                            back_buffer.setClip(screen_rect);
+                            drag_buffer.setClip(cursor_composited_rect);
+                            drag_buffer.copyRectFrom(back_buffer, cursor_composited_rect);
+                            desktop.renderCursor(drag_buffer);
+                            drag_buffer.setClip(screen_rect);
+                            framebuffer.presentRectFrom(drag_buffer, cursor_composited_rect);
+                            displayed_cursor_rect = new_cursor_rect;
                             last_render_tick = tick;
                             dirty = false;
+                            dirty_region.clear();
                         } else if (cursor_moved) {
-                            framebuffer.presentRectFrom(back_buffer, old_cursor_rect);
-                            framebuffer.presentRectFrom(back_buffer, new_cursor_rect);
-                            desktop.renderCursor(framebuffer);
+                            const Rect screen_rect {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())};
+                            const Rect cursor_damage = unionRect(old_cursor_rect, new_cursor_rect);
+                            drag_buffer.setClip(cursor_damage);
+                            drag_buffer.copyRectFrom(back_buffer, cursor_damage);
+                            desktop.renderCursor(drag_buffer);
+                            drag_buffer.setClip(screen_rect);
+                            framebuffer.presentRectFrom(drag_buffer, cursor_damage);
+                            displayed_cursor_rect = new_cursor_rect;
                             last_render_tick = tick;
                         }
 
@@ -294,7 +473,7 @@ extern "C" void kernel_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
                 }
             }
 
-            tag_addr += (tag->size + 7) & ~static_cast<uint32_t>(7);
+            tag_addr += (tag->size + 7) & ~static_cast<uintptr_t>(7);
         }
     }
 

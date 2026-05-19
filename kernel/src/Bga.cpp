@@ -85,6 +85,15 @@ uint16_t bgaCurrentBitsPerPixel() {
     return bgaRead(BgaRegisterBitsPerPixel);
 }
 
+uint16_t bgaCurrentPitchBytes() {
+    uint16_t virt_width = bgaRead(BgaRegisterVirtualWidth);
+    if (virt_width == 0) {
+        virt_width = bgaRead(BgaRegisterXResolution);
+    }
+    const uint16_t bpp = bgaRead(BgaRegisterBitsPerPixel);
+    return virt_width * (bpp / 8);
+}
+
 bool bgaReadHostWindowSize(uint16_t* width, uint16_t* height) {
     if (width) {
         *width = 0;

@@ -1,18 +1,22 @@
+/* ============================================================
+ * interrupts.S  —  64-bit IDT handlers & context saving
+ * ============================================================ */
 .section .text
+.code64
 
 .global idtLoad
 .type idtLoad, @function
 idtLoad:
-    mov 4(%esp), %eax
-    lidt (%eax)
+    /* rdi = pointer to IdtPointer { uint16_t limit; uint64_t base; } */
+    lidt (%rdi)
     ret
 
 .macro ISR_NOERR number
 .global isr\number
 isr\number:
     cli
-    push $0
-    push $\number
+    pushq $0
+    pushq $\number
     jmp interruptCommon
 .endm
 
@@ -20,8 +24,8 @@ isr\number:
 .global irq\number
 irq\number:
     cli
-    push $0
-    push $\vector
+    pushq $0
+    pushq $\vector
     jmp interruptCommon
 .endm
 
@@ -77,28 +81,42 @@ IRQ 14 46
 IRQ 15 47
 
 interruptCommon:
-    pusha
-    push %ds
-    push %es
-    push %fs
-    push %gs
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
 
-    mov $0x10, %ax
-    mov %ax, %ds
-    mov %ax, %es
-    mov %ax, %fs
-    mov %ax, %gs
-
-    push %esp
+    movq %rsp, %rdi
     call interruptDispatch
-    mov %eax, %esp
+    movq %rax, %rsp
 
-    pop %gs
-    pop %fs
-    pop %es
-    pop %ds
-    popa
-    add $8, %esp
-    iret
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    addq $16, %rsp
+    iretq
 
 .section .note.GNU-stack,"",@progbits

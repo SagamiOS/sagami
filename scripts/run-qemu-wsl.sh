@@ -16,4 +16,6 @@ qemu-system-x86_64 \
     -machine pc \
     -rtc base=localtime \
     -device VGA \
+    -netdev user,id=net0 \
+    -device e1000,netdev=net0 \
     -serial stdio

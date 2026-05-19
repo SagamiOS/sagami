@@ -5,6 +5,7 @@
 #include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Scheduler.hpp"
 #include "sagami/kernel/Serial.hpp"
+#include "sagami/kernel/UserProcess.hpp"
 
 #include <stdint.h>
 
@@ -16,6 +17,7 @@ namespace sagami::kernel {
 namespace {
 
 constexpr uint32_t kUserStackPage = kUserStackTop - kPageSize;
+UserProcess g_init_process;
 
 void clearPage(uint8_t* page) {
     for (uint32_t i = 0; i < kPageSize; ++i) {
@@ -23,31 +25,26 @@ void clearPage(uint8_t* page) {
     }
 }
 
-void copyBytes(uint8_t* destination, const uint8_t* source, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        destination[i] = source[i];
-    }
+uintptr_t alignDown(uintptr_t value) {
+    return value & ~static_cast<uintptr_t>(kPageSize - 1);
 }
 
-uint32_t alignDown(uint32_t value) {
-    return value & ~(kPageSize - 1);
-}
-
-uint32_t alignUp(uint32_t value) {
-    return (value + kPageSize - 1) & ~(kPageSize - 1);
+uintptr_t alignUp(uintptr_t value) {
+    return (value + kPageSize - 1) & ~static_cast<uintptr_t>(kPageSize - 1);
 }
 
 } // namespace
 
 void runEmbeddedInitProcess() {
     serialWrite("init: parse embedded ELF\n");
+    registerProcess("kernel", "running", 0);
 
     const auto* elf_start = sagami_init_elf_start;
     const auto* elf_end = sagami_init_elf_end;
-    const uint32_t elf_size = static_cast<uint32_t>(elf_end - elf_start);
+    const size_t elf_size = static_cast<size_t>(elf_end - elf_start);
 
     ElfImage image;
-    if (parseElf32Image(elf_start, elf_size, image) != ElfLoadResult::Ok) {
+    if (parseElfImage(elf_start, elf_size, image) != ElfLoadResult::Ok) {
         serialWrite("init: ELF parse failed\n");
         for (;;) {
             asm volatile("hlt");
@@ -59,57 +56,81 @@ void runEmbeddedInitProcess() {
 
     for (uint32_t i = 0; i < image.segment_count; ++i) {
         const ElfLoadSegment& segment = image.segments[i];
-        const uint32_t start = alignDown(segment.virtual_address);
-        const uint32_t end = alignUp(segment.virtual_address + segment.memory_size);
+        const uintptr_t start = alignDown(segment.virtual_address);
+        const uintptr_t end = alignUp(segment.virtual_address + segment.memory_size);
 
-        for (uint32_t address = start; address < end; address += kPageSize) {
-            const uint32_t page = allocatePage();
+        for (uintptr_t address = start; address < end; address += kPageSize) {
+            const uintptr_t page = allocatePage();
             clearPage(reinterpret_cast<uint8_t*>(page));
 
-            const uint32_t segment_offset = address - start;
-            const uint32_t file_base = segment.file_offset + segment_offset;
-            if (segment_offset < segment.file_size) {
-                uint32_t copy_size = kPageSize;
-                if (segment.file_size - segment_offset < copy_size) {
-                    copy_size = segment.file_size - segment_offset;
+            for (uint32_t byte = 0; byte < kPageSize; ++byte) {
+                const uintptr_t virtual_address = address + byte;
+                if (virtual_address < segment.virtual_address) {
+                    continue;
                 }
-                copyBytes(reinterpret_cast<uint8_t*>(page), elf_start + file_base, copy_size);
+                const uintptr_t segment_offset = virtual_address - segment.virtual_address;
+                if (segment_offset >= segment.file_size) {
+                    continue;
+                }
+                const size_t file_offset = segment.file_offset + segment_offset;
+                if (file_offset < elf_size) {
+                    reinterpret_cast<uint8_t*>(page)[byte] = elf_start[file_offset];
+                }
             }
 
             mapUserPage(address, page, PageWritable);
         }
     }
 
-    const uint32_t stack_page = allocatePage();
+    const uintptr_t stack_page = allocatePage();
     clearPage(reinterpret_cast<uint8_t*>(stack_page));
     mapUserPage(kUserStackPage, stack_page, PageWritable);
 
     serialWrite("init: setup task\n");
-    uint32_t kernel_stack_base = allocatePage();
+    uintptr_t kernel_stack_base = allocatePage();
     uint8_t* kernel_stack_top = reinterpret_cast<uint8_t*>(kernel_stack_base + kPageSize);
     
     auto* frame = reinterpret_cast<InterruptFrame*>(kernel_stack_top) - 1;
-    frame->gs = 0x23;
-    frame->fs = 0x23;
-    frame->es = 0x23;
-    frame->ds = 0x23;
-    frame->edi = 0;
-    frame->esi = 0;
-    frame->ebp = 0;
-    frame->esp_ignored = 0;
-    frame->ebx = 0;
-    frame->edx = 0;
-    frame->ecx = 0;
-    frame->eax = 0;
+    frame->r15 = 0;
+    frame->r14 = 0;
+    frame->r13 = 0;
+    frame->r12 = 0;
+    frame->r11 = 0;
+    frame->r10 = 0;
+    frame->r9 = 0;
+    frame->r8 = 0;
+    frame->rbp = 0;
+    frame->rdi = 0;
+    frame->rsi = 0;
+    frame->rdx = 0;
+    frame->rcx = 0;
+    frame->rbx = 0;
+    frame->rax = 0;
     frame->vector = 0;
     frame->error = 0;
-    frame->eip = image.entry;
+    frame->rip = image.entry;
     frame->cs = 0x1B;
-    frame->eflags = 0x202; // IF = 1
-    frame->user_esp = kUserStackTop - 16;
-    frame->user_ss = 0x23;
-    
-    addTask(reinterpret_cast<uint32_t>(frame));
+    frame->rflags = 0x202; // IF = 1
+    frame->rsp = kUserStackTop - 16;
+    frame->ss = 0x23;
+
+    g_init_process = {};
+    g_init_process.pid = registerProcess(SAGAMI_INIT_PROGRAM_NAME, "running", static_cast<uint32_t>(elf_size / 1024 + 4));
+    g_init_process.entry = image.entry;
+    g_init_process.user_stack_top = kUserStackTop;
+    g_init_process.active = true;
+    g_init_process.esp = reinterpret_cast<uintptr_t>(frame);
+    g_init_process.fd_table.initializeStandardFiles();
+    setCurrentProcess(&g_init_process);
+
+    addTask(reinterpret_cast<uintptr_t>(frame));
+    serialWrite("init: ");
+    serialWrite(SAGAMI_INIT_PROGRAM_NAME);
+    serialWrite(" task queued esp=");
+    serialWriteHex(reinterpret_cast<uintptr_t>(frame));
+    serialWrite(" entry=");
+    serialWriteHex(image.entry);
+    serialWrite("\n");
 }
 
 } // namespace sagami::kernel

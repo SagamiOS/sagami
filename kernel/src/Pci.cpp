@@ -50,17 +50,23 @@ void pciScan(PciScanCallback callback, void* context) {
                 }
 
                 const uint16_t device_id = pciReadConfig16(static_cast<uint8_t>(bus), slot, function, 0x02);
+                const uint32_t class_info = pciReadConfig32(static_cast<uint8_t>(bus), slot, function, 0x08);
+                const uint8_t header_type = static_cast<uint8_t>((pciReadConfig32(static_cast<uint8_t>(bus), slot, function, 0x0C) >> 16) & 0xFFu);
                 PciDevice device {
                     .bus = static_cast<uint8_t>(bus),
                     .slot = slot,
                     .function = function,
                     .vendor_id = vendor,
                     .device_id = device_id,
+                    .class_code = static_cast<uint8_t>((class_info >> 24) & 0xFFu),
+                    .subclass = static_cast<uint8_t>((class_info >> 16) & 0xFFu),
+                    .prog_if = static_cast<uint8_t>((class_info >> 8) & 0xFFu),
+                    .revision_id = static_cast<uint8_t>(class_info & 0xFFu),
+                    .header_type = header_type,
                 };
                 callback(device, context);
 
                 if (function == 0) {
-                    const uint8_t header_type = static_cast<uint8_t>((pciReadConfig32(static_cast<uint8_t>(bus), slot, function, 0x0C) >> 16) & 0xFFu);
                     if ((header_type & 0x80u) == 0) {
                         break;
                     }

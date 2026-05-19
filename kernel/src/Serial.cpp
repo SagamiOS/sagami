@@ -39,10 +39,10 @@ void serialWrite(const char* text) {
     }
 }
 
-void serialWriteHex(uint32_t value) {
+void serialWriteHex(uintptr_t value) {
     constexpr char digits[] = "0123456789ABCDEF";
     serialWrite("0x");
-    for (int shift = 28; shift >= 0; shift -= 4) {
+    for (int shift = static_cast<int>(sizeof(uintptr_t) * 8) - 4; shift >= 0; shift -= 4) {
         put(digits[(value >> shift) & 0xF]);
     }
 }

@@ -10,6 +10,11 @@ struct PciDevice {
     uint8_t function = 0;
     uint16_t vendor_id = 0xFFFF;
     uint16_t device_id = 0xFFFF;
+    uint8_t class_code = 0;
+    uint8_t subclass = 0;
+    uint8_t prog_if = 0;
+    uint8_t revision_id = 0;
+    uint8_t header_type = 0;
 };
 
 using PciScanCallback = void (*)(const PciDevice& device, void* context);

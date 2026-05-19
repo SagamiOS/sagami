@@ -7,7 +7,9 @@ namespace sagami::kernel {
 constexpr uint32_t kMultiboot2BootloaderMagic = 0x36D76289;
 constexpr uint32_t kMultiboot2TagTypeEnd = 0;
 constexpr uint32_t kMultiboot2TagTypeBasicMemoryInfo = 4;
+constexpr uint32_t kMultiboot2TagTypeMemoryMap = 6;
 constexpr uint32_t kMultiboot2TagTypeFramebuffer = 8;
+constexpr uint32_t kMultiboot2MemoryAvailable = 1;
 
 struct Multiboot2Info {
     uint32_t total_size;
@@ -24,6 +26,20 @@ struct Multiboot2BasicMemoryInfoTag {
     uint32_t size;
     uint32_t mem_lower_kib;
     uint32_t mem_upper_kib;
+} __attribute__((packed));
+
+struct Multiboot2MemoryMapTag {
+    uint32_t type;
+    uint32_t size;
+    uint32_t entry_size;
+    uint32_t entry_version;
+} __attribute__((packed));
+
+struct Multiboot2MemoryMapEntry {
+    uint64_t base_addr;
+    uint64_t length;
+    uint32_t type;
+    uint32_t reserved;
 } __attribute__((packed));
 
 struct Multiboot2FramebufferTag {

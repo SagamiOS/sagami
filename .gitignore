@@ -29,3 +29,6 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Secure Boot Keys
+/keys/

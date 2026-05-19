@@ -178,7 +178,7 @@ bool setupFromFadt(const Fadt* fadt) {
 
     uint16_t sleep_type_a = 0;
     uint16_t sleep_type_b = 0;
-    parseS5Package(reinterpret_cast<const SdtHeader*>(fadt->dsdt), sleep_type_a, sleep_type_b);
+    parseS5Package(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(fadt->dsdt)), sleep_type_a, sleep_type_b);
 
     g_pm1a_control_block = static_cast<uint16_t>(fadt->pm1a_cnt_blk);
     g_pm1b_control_block = static_cast<uint16_t>(fadt->pm1b_cnt_blk);
@@ -197,7 +197,24 @@ bool setupFromRsdt(const SdtHeader* rsdt) {
     const uint32_t entries = (rsdt->length - sizeof(SdtHeader)) / sizeof(uint32_t);
     const auto* entry = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(rsdt) + sizeof(SdtHeader));
     for (uint32_t i = 0; i < entries; ++i) {
-        const auto* header = reinterpret_cast<const SdtHeader*>(entry[i]);
+        const auto* header = reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i]));
+        if (validSdt(header, "FACP")) {
+            return setupFromFadt(reinterpret_cast<const Fadt*>(header));
+        }
+    }
+
+    return false;
+}
+
+bool setupFromXsdt(const SdtHeader* xsdt) {
+    if (!validSdt(xsdt, "XSDT")) {
+        return false;
+    }
+
+    const uint32_t entries = (xsdt->length - sizeof(SdtHeader)) / sizeof(uint64_t);
+    const auto* entry = reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(xsdt) + sizeof(SdtHeader));
+    for (uint32_t i = 0; i < entries; ++i) {
+        const auto* header = reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i]));
         if (validSdt(header, "FACP")) {
             return setupFromFadt(reinterpret_cast<const Fadt*>(header));
         }
@@ -211,11 +228,19 @@ bool setupFromRsdp(const Rsdp* rsdp) {
         return false;
     }
 
-    if (rsdp->rsdt_address == 0) {
-        return false;
+    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0) {
+        if (checksumOk(reinterpret_cast<const uint8_t*>(rsdp), rsdp->length)) {
+            if (setupFromXsdt(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(rsdp->xsdt_address)))) {
+                return true;
+            }
+        }
     }
 
-    return setupFromRsdt(reinterpret_cast<const SdtHeader*>(rsdp->rsdt_address));
+    if (rsdp->rsdt_address != 0) {
+        return setupFromRsdt(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(rsdp->rsdt_address)));
+    }
+
+    return false;
 }
 
 } // namespace
@@ -226,9 +251,9 @@ void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
         return;
     }
 
-    const uint32_t start = reinterpret_cast<uint32_t>(multiboot_info) + sizeof(Multiboot2Info);
-    const uint32_t end = reinterpret_cast<uint32_t>(multiboot_info) + multiboot_info->total_size;
-    for (uint32_t scan = start; scan < end;) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(multiboot_info) + sizeof(Multiboot2Info);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(multiboot_info) + multiboot_info->total_size;
+    for (uintptr_t scan = start; scan < end;) {
         const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan);
         if (tag->type == kMultiboot2TagTypeEnd) {
             break;
@@ -239,10 +264,14 @@ void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
                 return;
             }
         }
-        scan += (tag->size + 7u) & ~7u;
+        scan += (tag->size + 7u) & ~static_cast<uintptr_t>(7u);
     }
 
     serialWrite("acpi: power control unavailable\n");
+}
+
+bool acpiPowerReady() {
+    return g_power_ready;
 }
 
 bool acpiPowerOff() {

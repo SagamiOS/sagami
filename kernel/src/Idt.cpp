@@ -14,14 +14,16 @@ namespace {
 struct IdtEntry {
     uint16_t base_low;
     uint16_t selector;
-    uint8_t zero;
+    uint8_t ist;
     uint8_t flags;
-    uint16_t base_high;
+    uint16_t base_middle;
+    uint32_t base_high;
+    uint32_t reserved;
 } __attribute__((packed));
 
 struct IdtPointer {
     uint16_t limit;
-    uint32_t base;
+    uintptr_t base;
 } __attribute__((packed));
 
 IdtEntry g_idt[256] {};
@@ -47,13 +49,15 @@ DECLARE_IRQ(8); DECLARE_IRQ(9); DECLARE_IRQ(10); DECLARE_IRQ(11);
 DECLARE_IRQ(12); DECLARE_IRQ(13); DECLARE_IRQ(14); DECLARE_IRQ(15);
 
 void setGate(uint8_t index, void (*handler)(), uint8_t flags = 0x8E) {
-    const uint32_t base = reinterpret_cast<uint32_t>(handler);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(handler);
     g_idt[index] = {
         .base_low = static_cast<uint16_t>(base & 0xFFFF),
         .selector = 0x08,
-        .zero = 0,
+        .ist = 0,
         .flags = flags,
-        .base_high = static_cast<uint16_t>((base >> 16) & 0xFFFF),
+        .base_middle = static_cast<uint16_t>((base >> 16) & 0xFFFF),
+        .base_high = static_cast<uint32_t>(base >> 32),
+        .reserved = 0,
     };
 }
 
@@ -64,8 +68,8 @@ void sendEoi(uint8_t irq) {
     out8(0x20, 0x20);
 }
 
-uint32_t readCr2() {
-    uint32_t value;
+uintptr_t readCr2() {
+    uintptr_t value;
     asm volatile("mov %%cr2, %0" : "=r"(value));
     return value;
 }
@@ -94,7 +98,7 @@ void initializeIdt() {
 
     IdtPointer pointer {
         .limit = static_cast<uint16_t>(sizeof(g_idt) - 1),
-        .base = reinterpret_cast<uint32_t>(&g_idt[0]),
+        .base = reinterpret_cast<uintptr_t>(&g_idt[0]),
     };
     idtLoad(&pointer);
 }
@@ -105,18 +109,18 @@ void setIrqHandler(uint8_t irq, IrqHandler handler) {
     }
 }
 
-extern "C" uint32_t interruptDispatch(InterruptFrame* frame) {
+extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
     if (frame->vector == 0x80) {
         SyscallRegisters registers {
-            .eax = frame->eax,
-            .ebx = frame->ebx,
-            .ecx = frame->ecx,
-            .edx = frame->edx,
-            .esi = frame->esi,
-            .edi = frame->edi,
-            .ebp = frame->ebp,
+            .rax = frame->rax,
+            .rbx = frame->rbx,
+            .rcx = frame->rcx,
+            .rdx = frame->rdx,
+            .rsi = frame->rsi,
+            .rdi = frame->rdi,
+            .rbp = frame->rbp,
         };
-        frame->eax = dispatchSyscall(registers);
+        frame->rax = dispatchSyscall(registers);
         return schedule(frame);
     }
 
@@ -134,14 +138,14 @@ extern "C" uint32_t interruptDispatch(InterruptFrame* frame) {
         serialWriteHex(frame->vector);
         serialWrite(" error=");
         serialWriteHex(frame->error);
-        serialWrite(" eip=");
-        serialWriteHex(frame->eip);
+        serialWrite(" rip=");
+        serialWriteHex(frame->rip);
         if (frame->vector == 14) {
             serialWrite(" cr2=");
             serialWriteHex(readCr2());
         }
-        serialWrite(" eax=");
-        serialWriteHex(frame->eax);
+        serialWrite(" rax=");
+        serialWriteHex(frame->rax);
         serialWrite("\n");
         for (;;) {
             asm volatile("cli; hlt");

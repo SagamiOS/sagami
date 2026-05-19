@@ -77,6 +77,65 @@ void append4(char* out, uint32_t capacity, uint32_t& index, uint32_t value) {
     appendChar(out, capacity, index, static_cast<char>('0' + value % 10));
 }
 
+int daysInMonth(uint16_t year, uint8_t month) {
+    switch (month) {
+        case 4: case 6: case 9: case 11:
+            return 30;
+        case 2:
+            if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) {
+                return 29;
+            }
+            return 28;
+        default:
+            return 31;
+    }
+}
+
+void addHours(DateTime& dt, int hours) {
+    int new_hour = dt.hour + hours;
+    if (new_hour >= 0 && new_hour < 24) {
+        dt.hour = static_cast<uint8_t>(new_hour);
+        return;
+    }
+
+    if (new_hour >= 24) {
+        dt.hour = static_cast<uint8_t>(new_hour % 24);
+        int days_to_add = new_hour / 24;
+        while (days_to_add > 0) {
+            int dim = daysInMonth(dt.year, dt.month);
+            if (dt.day + 1 <= dim) {
+                dt.day++;
+            } else {
+                dt.day = 1;
+                if (dt.month + 1 <= 12) {
+                    dt.month++;
+                } else {
+                    dt.month = 1;
+                    dt.year++;
+                }
+            }
+            days_to_add--;
+        }
+    } else {
+        int days_to_sub = (-new_hour + 23) / 24;
+        dt.hour = static_cast<uint8_t>((new_hour + days_to_sub * 24) % 24);
+        while (days_to_sub > 0) {
+            if (dt.day > 1) {
+                dt.day--;
+            } else {
+                if (dt.month > 1) {
+                    dt.month--;
+                } else {
+                    dt.month = 12;
+                    dt.year--;
+                }
+                dt.day = static_cast<uint8_t>(daysInMonth(dt.year, dt.month));
+            }
+            days_to_sub--;
+        }
+    }
+}
+
 } // namespace
 
 DateTime readRtcDateTime() {
@@ -106,6 +165,7 @@ DateTime readRtcDateTime() {
     }
 
     second.year = static_cast<uint16_t>(2000 + second.year);
+    addHours(second, 9); // Convert UTC to JST (UTC+9)
     return second;
 }
 

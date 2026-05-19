@@ -1,13 +1,26 @@
 #include "sagami/kernel/Vfs.hpp"
 
+#include "sagami/kernel/Acpi.hpp"
+#include "sagami/kernel/Audio.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DisplayDevice.hpp"
+#include "sagami/kernel/Hardware.hpp"
 #include "sagami/kernel/InputDevice.hpp"
+#include "sagami/kernel/Network.hpp"
+#include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Serial.hpp"
+#include "sagami/kernel/UserProcess.hpp"
+#include "sagami/kernel/Fat32.hpp"
 
 namespace sagami::kernel {
 
 namespace {
+
+int32_t consoleRead(File&, char* buffer, uint32_t length) {
+    // Console reading is not implemented - return 0 to indicate no data available
+    // A proper implementation would need to queue keyboard input
+    return 0;
+}
 
 int32_t consoleWrite(File&, const char* buffer, uint32_t length) {
     if (g_desktop) {
@@ -25,6 +38,7 @@ int32_t consoleClose(File&) {
 }
 
 const FileOps g_console_ops {
+    .read = consoleRead,
     .write = consoleWrite,
     .close = consoleClose,
 };
@@ -42,6 +56,25 @@ constexpr uint32_t kMaxDevices = 32;
 RegisteredDevice g_devices[kMaxDevices];
 uint32_t g_device_count = 0;
 
+struct VirtualFileSlot {
+    File file;
+    char content[2048];
+    uint32_t length = 0;
+    uint32_t offset = 0;
+    bool used = false;
+};
+
+constexpr uint32_t kMaxVirtualFileSlots = 8;
+VirtualFileSlot g_virtual_files[kMaxVirtualFileSlots];
+
+bool startsWith(const char* str, const char* prefix) {
+    if (str == nullptr || prefix == nullptr) return false;
+    for (uint32_t i = 0; prefix[i] != '\0'; ++i) {
+        if (str[i] != prefix[i]) return false;
+    }
+    return true;
+}
+
 bool stringEquals(const char* lhs, const char* rhs) {
     if (lhs == nullptr || rhs == nullptr) return false;
     for (uint32_t i = 0;; ++i) {
@@ -54,12 +87,202 @@ bool stringEquals(const char* lhs, const char* rhs) {
     }
 }
 
+void copyString(char* out, uint32_t capacity, const char* input) {
+    if (capacity == 0) {
+        return;
+    }
+
+    uint32_t i = 0;
+    for (; i + 1 < capacity && input != nullptr && input[i] != '\0'; ++i) {
+        out[i] = input[i];
+    }
+    out[i] = '\0';
+}
+
+uint32_t stringLength(const char* value) {
+    uint32_t length = 0;
+    while (value != nullptr && value[length] != '\0') {
+        ++length;
+    }
+    return length;
+}
+
+void appendText(char* out, uint32_t& index, uint32_t capacity, const char* text) {
+    for (uint32_t i = 0; text != nullptr && text[i] != '\0' && index + 1 < capacity; ++i) {
+        out[index++] = text[i];
+    }
+    if (capacity > 0) {
+        out[index] = '\0';
+    }
+}
+
+void appendUint(char* out, uint32_t& index, uint32_t capacity, uint32_t value) {
+    char digits[10];
+    uint32_t count = 0;
+    if (value == 0) {
+        appendText(out, index, capacity, "0");
+        return;
+    }
+    while (value > 0 && count < sizeof(digits)) {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    }
+    while (count > 0 && index + 1 < capacity) {
+        out[index++] = digits[--count];
+    }
+    if (capacity > 0) {
+        out[index] = '\0';
+    }
+}
+
+int32_t virtualFileRead(File& file, char* buffer, uint32_t length) {
+    auto* slot = static_cast<VirtualFileSlot*>(file.private_data);
+    if (slot == nullptr || buffer == nullptr) {
+        return -14;
+    }
+
+    uint32_t count = 0;
+    while (count < length && slot->offset < slot->length) {
+        buffer[count++] = slot->content[slot->offset++];
+    }
+    return static_cast<int32_t>(count);
+}
+
+int32_t virtualFileClose(File& file) {
+    auto* slot = static_cast<VirtualFileSlot*>(file.private_data);
+    if (slot != nullptr) {
+        slot->used = false;
+        slot->length = 0;
+        slot->offset = 0;
+    }
+    return 0;
+}
+
+const FileOps g_virtual_file_ops {
+    .read = virtualFileRead,
+    .close = virtualFileClose,
+};
+
+VirtualFileSlot* allocateVirtualFileSlot() {
+    for (uint32_t i = 0; i < kMaxVirtualFileSlots; ++i) {
+        if (!g_virtual_files[i].used) {
+            g_virtual_files[i] = {};
+            g_virtual_files[i].used = true;
+            g_virtual_files[i].file.ops = &g_virtual_file_ops;
+            g_virtual_files[i].file.private_data = &g_virtual_files[i];
+            g_virtual_files[i].file.close_on_close = true;
+            return &g_virtual_files[i];
+        }
+    }
+    return nullptr;
+}
+
+File* createStaticVirtualFile(const char* text) {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+    slot->length = stringLength(text);
+    if (slot->length >= sizeof(slot->content)) {
+        slot->length = sizeof(slot->content) - 1;
+    }
+    for (uint32_t i = 0; i < slot->length; ++i) {
+        slot->content[i] = text[i];
+    }
+    slot->content[slot->length] = '\0';
+    return &slot->file;
+}
+
+File* createMeminfoFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+
+    uint32_t index = 0;
+    appendText(slot->content, index, sizeof(slot->content), "PagePoolTotal: ");
+    appendUint(slot->content, index, sizeof(slot->content), pagePoolTotalPages());
+    appendText(slot->content, index, sizeof(slot->content), "\nPagePoolUsed:  ");
+    appendUint(slot->content, index, sizeof(slot->content), pagePoolUsedPages());
+    appendText(slot->content, index, sizeof(slot->content), "\nPagePoolFree:  ");
+    appendUint(slot->content, index, sizeof(slot->content), pagePoolFreePages());
+    appendText(slot->content, index, sizeof(slot->content), "\nAllocatedKiB:  ");
+    appendUint(slot->content, index, sizeof(slot->content), allocatedMemoryKib());
+    appendText(slot->content, index, sizeof(slot->content), "\n");
+    slot->length = index;
+    return &slot->file;
+}
+
+File* createProcessesFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+
+    uint32_t index = 0;
+    appendText(slot->content, index, sizeof(slot->content), "PID STATE   MEMKiB NAME\n");
+    for (uint32_t i = 0; i < processCount(); ++i) {
+        ProcessSnapshot process;
+        if (!processSnapshotAt(i, process)) {
+            continue;
+        }
+        appendUint(slot->content, index, sizeof(slot->content), process.pid);
+        appendText(slot->content, index, sizeof(slot->content), "   ");
+        appendText(slot->content, index, sizeof(slot->content), process.state);
+        appendText(slot->content, index, sizeof(slot->content), " ");
+        appendUint(slot->content, index, sizeof(slot->content), process.memory_kib);
+        appendText(slot->content, index, sizeof(slot->content), "      ");
+        appendText(slot->content, index, sizeof(slot->content), process.name);
+        appendText(slot->content, index, sizeof(slot->content), "\n");
+    }
+    slot->length = index;
+    return &slot->file;
+}
+
+File* createDevicesFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+
+    slot->length = formatHardwareDeviceList(slot->content, sizeof(slot->content));
+    return &slot->file;
+}
+
+File* createAcpiFile() {
+    return createStaticVirtualFile(acpiPowerReady() ? "PowerControl: ready\n" : "PowerControl: unavailable\n");
+}
+
+File* createAudioFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+
+    slot->length = formatAudioStatus(slot->content, sizeof(slot->content));
+    return &slot->file;
+}
+
+File* createNetworkFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) {
+        return nullptr;
+    }
+
+    slot->length = formatNetworkStatus(slot->content, sizeof(slot->content));
+    return &slot->file;
+}
+
 } // namespace
 
 void initializeVfs() {
+    initializeAudio();
+    initializeFat32();
     registerDevice("/dev/console", &g_dev_console);
     registerDevice("/dev/display0", displayDeviceFile());
     registerDevice("/dev/input/event0", inputDeviceFile());
+    registerDevice("/dev/mixer", audioMixerFile());
+    registerDevice("/dev/net0", networkDeviceFile());
 }
 
 void registerDevice(const char* path, File* device_file) {
@@ -74,13 +297,231 @@ File* vfsOpen(const char* path, uint32_t) {
         return nullptr;
     }
 
+    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio")) {
+        return audioOpenDsp();
+    }
+    if (stringEquals(path, "/dev/mixer")) {
+        return createAudioFile();
+    }
+    if (stringEquals(path, "/proc/net")) {
+        return createNetworkFile();
+    }
+
     for (uint32_t i = 0; i < g_device_count; ++i) {
         if (stringEquals(path, g_devices[i].path)) {
             return g_devices[i].file;
         }
     }
 
+    if (stringEquals(path, "/etc/motd")) {
+        return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
+    }
+    if (stringEquals(path, "/proc/version")) {
+        return createStaticVirtualFile("SagamiOS kernel shell preview\n");
+    }
+    if (stringEquals(path, "/proc/meminfo")) {
+        return createMeminfoFile();
+    }
+    if (stringEquals(path, "/proc/processes")) {
+        return createProcessesFile();
+    }
+    if (stringEquals(path, "/proc/devices")) {
+        return createDevicesFile();
+    }
+    if (stringEquals(path, "/proc/acpi")) {
+        return createAcpiFile();
+    }
+    if (stringEquals(path, "/proc/audio")) {
+        return createAudioFile();
+    }
+    if (stringEquals(path, "/proc/net")) {
+        return createNetworkFile();
+    }
+    if (stringEquals(path, "/iso/boot/grub/grub.cfg")) {
+        return createStaticVirtualFile("set timeout=0\nset default=0\n\nmenuentry \"SagamiOS\" {\n    multiboot2 /boot/sagami-os.elf\n    boot\n}\n");
+    }
+    if (stringEquals(path, "/iso/boot/sagami-os.elf")) {
+        return createStaticVirtualFile("ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked\n");
+    }
+
+    if (startsWith(path, "/disk")) {
+        const char* subpath = path + 5;
+        if (subpath[0] == '\0') {
+            subpath = "/";
+        }
+
+        bool exists = false;
+        bool is_dir = false;
+        uint32_t size = 0;
+        if (!fat32Stat(subpath, exists, is_dir, size) || is_dir) {
+            return nullptr;
+        }
+
+        VirtualFileSlot* slot = allocateVirtualFileSlot();
+        if (slot == nullptr) {
+            return nullptr;
+        }
+
+        if (!fat32ReadFile(subpath, slot->content, sizeof(slot->content) - 1, slot->length)) {
+            slot->used = false;
+            return nullptr;
+        }
+        slot->content[slot->length] = '\0';
+        return &slot->file;
+    }
+
     return nullptr;
+}
+
+bool vfsStat(const char* path, VfsStat& out) {
+    out = {};
+    if (path == nullptr) {
+        return false;
+    }
+
+    if (stringEquals(path, "/") || stringEquals(path, "/dev") || stringEquals(path, "/dev/input") ||
+        stringEquals(path, "/etc") || stringEquals(path, "/home") || stringEquals(path, "/proc") ||
+        stringEquals(path, "/iso") || stringEquals(path, "/iso/boot") || stringEquals(path, "/iso/boot/grub") ||
+        stringEquals(path, "/disk")) {
+        out.type = VfsNodeType::Directory;
+        out.mode = 0555;
+        return true;
+    }
+
+    if (startsWith(path, "/disk")) {
+        const char* subpath = path + 5;
+        if (subpath[0] == '\0') {
+            subpath = "/";
+        }
+        bool exists = false;
+        bool is_dir = false;
+        uint32_t size = 0;
+        if (fat32Stat(subpath, exists, is_dir, size)) {
+            out.type = is_dir ? VfsNodeType::Directory : VfsNodeType::File;
+            out.size = size;
+            out.mode = is_dir ? 0555 : 0444;
+            return true;
+        }
+        return false;
+    }
+
+    for (uint32_t i = 0; i < g_device_count; ++i) {
+        if (stringEquals(path, g_devices[i].path)) {
+            out.type = VfsNodeType::Device;
+            out.mode = 0666;
+            return true;
+        }
+    }
+
+    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio")) {
+        out.type = VfsNodeType::Device;
+        out.mode = 0666;
+        return true;
+    }
+
+    if (stringEquals(path, "/etc/motd")) {
+        out.type = VfsNodeType::File;
+        out.size = 45;
+        out.mode = 0444;
+        return true;
+    }
+    if (stringEquals(path, "/proc/version") || stringEquals(path, "/proc/acpi") || stringEquals(path, "/proc/meminfo") ||
+        stringEquals(path, "/proc/processes") || stringEquals(path, "/proc/devices") || stringEquals(path, "/proc/audio") ||
+        stringEquals(path, "/proc/net")) {
+        out.type = VfsNodeType::File;
+        out.mode = 0444;
+        return true;
+    }
+    if (stringEquals(path, "/iso/boot/grub/grub.cfg")) {
+        out.type = VfsNodeType::File;
+        out.size = 94;
+        out.mode = 0444;
+        return true;
+    }
+    if (stringEquals(path, "/iso/boot/sagami-os.elf")) {
+        out.type = VfsNodeType::File;
+        out.size = 78;
+        out.mode = 0444;
+        return true;
+    }
+
+    return false;
+}
+
+bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
+    out = {};
+    if (path == nullptr) {
+        return false;
+    }
+
+    const char* root_names[] = {"dev", "etc", "home", "iso", "proc"};
+    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0"};
+    const char* dev_input_names[] = {"event0"};
+    const char* etc_names[] = {"motd"};
+    const char* home_names[] = {"local", "guest"};
+    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version"};
+    const char* iso_names[] = {"boot"};
+    const char* iso_boot_names[] = {"grub", "sagami-os.elf"};
+    const char* iso_boot_grub_names[] = {"grub.cfg"};
+
+    const char** names = nullptr;
+    uint32_t count = 0;
+    VfsNodeType default_type = VfsNodeType::File;
+
+    if (stringEquals(path, "/")) {
+        names = root_names;
+        count = sizeof(root_names) / sizeof(root_names[0]);
+        default_type = VfsNodeType::Directory;
+    } else if (stringEquals(path, "/dev")) {
+        names = dev_names;
+        count = sizeof(dev_names) / sizeof(dev_names[0]);
+        default_type = VfsNodeType::Device;
+    } else if (stringEquals(path, "/dev/input")) {
+        names = dev_input_names;
+        count = sizeof(dev_input_names) / sizeof(dev_input_names[0]);
+        default_type = VfsNodeType::Device;
+    } else if (stringEquals(path, "/etc")) {
+        names = etc_names;
+        count = sizeof(etc_names) / sizeof(etc_names[0]);
+    } else if (stringEquals(path, "/home")) {
+        names = home_names;
+        count = sizeof(home_names) / sizeof(home_names[0]);
+        default_type = VfsNodeType::Directory;
+    } else if (stringEquals(path, "/proc")) {
+        names = proc_names;
+        count = sizeof(proc_names) / sizeof(proc_names[0]);
+    } else if (stringEquals(path, "/iso")) {
+        names = iso_names;
+        count = sizeof(iso_names) / sizeof(iso_names[0]);
+        default_type = VfsNodeType::Directory;
+    } else if (stringEquals(path, "/iso/boot")) {
+        names = iso_boot_names;
+        count = sizeof(iso_boot_names) / sizeof(iso_boot_names[0]);
+        default_type = VfsNodeType::Directory;
+    } else if (stringEquals(path, "/iso/boot/grub")) {
+        names = iso_boot_grub_names;
+        count = sizeof(iso_boot_grub_names) / sizeof(iso_boot_grub_names[0]);
+        default_type = VfsNodeType::File;
+    }
+
+    if (names == nullptr || index >= count) {
+        return false;
+    }
+
+    copyString(out.name, sizeof(out.name), names[index]);
+    out.type = default_type;
+    if (stringEquals(path, "/") || (stringEquals(path, "/dev") && stringEquals(names[index], "input")) ||
+        stringEquals(path, "/iso") || (stringEquals(path, "/iso/boot") && stringEquals(names[index], "grub")) ||
+        (stringEquals(path, "/") && stringEquals(names[index], "disk"))) {
+        out.type = VfsNodeType::Directory;
+    }
+    if (stringEquals(path, "/iso/boot") && stringEquals(names[index], "sagami-os.elf")) {
+        out.type = VfsNodeType::File;
+    }
+    if (stringEquals(path, "/proc")) {
+        out.type = VfsNodeType::File;
+    }
+    return true;
 }
 
 } // namespace sagami::kernel

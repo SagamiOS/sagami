@@ -7,6 +7,7 @@
 namespace sagami::kernel {
 
 void initializeAcpiPower(const Multiboot2Info* multiboot_info);
+[[nodiscard]] bool acpiPowerReady();
 bool acpiPowerOff();
 
 } // namespace sagami::kernel

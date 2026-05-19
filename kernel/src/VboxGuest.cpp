@@ -178,7 +178,9 @@ bool vboxGuestPollDisplayChange(uint32_t current_width, uint32_t current_height)
 
     const uint32_t requested_width = g_display_request->xres;
     const uint32_t requested_height = g_display_request->yres;
-    const uint32_t requested_bpp = g_display_request->bpp ? g_display_request->bpp : 32;
+    // SagamiOS Framebuffer assumes 32-bpp (4 bytes per pixel).
+    // If we accept 24-bpp, Framebuffer will write out of bounds and shear.
+    const uint32_t requested_bpp = 32;
     if (!saneRequestedMode(requested_width, requested_height, requested_bpp)) {
         return false;
     }

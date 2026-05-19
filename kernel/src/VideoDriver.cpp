@@ -153,11 +153,11 @@ void initializeVideoDriver(const Multiboot2Info* multiboot_info) {
         return;
     }
 
-    const uint32_t start = reinterpret_cast<uint32_t>(multiboot_info) + sizeof(Multiboot2Info);
-    const uint32_t end = reinterpret_cast<uint32_t>(multiboot_info) + multiboot_info->total_size;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(multiboot_info) + sizeof(Multiboot2Info);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(multiboot_info) + multiboot_info->total_size;
     bool seen_vbe = false;
 
-    for (uint32_t scan = start; scan < end;) {
+    for (uintptr_t scan = start; scan < end;) {
         const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan);
         if (tag->type == kMultiboot2TagTypeEnd) {
             break;
@@ -183,7 +183,7 @@ void initializeVideoDriver(const Multiboot2Info* multiboot_info) {
             g_ready = true;
         }
 
-        scan += (tag->size + 7u) & ~7u;
+        scan += (tag->size + 7u) & ~static_cast<uintptr_t>(7u);
     }
 
     if (!g_ready) {
@@ -213,6 +213,12 @@ void initializeVideoDriver(const Multiboot2Info* multiboot_info) {
         g_backend = VideoBackend::Vbe;
     } else {
         g_backend = VideoBackend::MultibootFramebuffer;
+    }
+
+    if (g_ready && (g_current_mode.width != 1024 || g_current_mode.height != 768)) {
+        if (g_qemu_mmio_available || g_vmware_available || g_bga_available) {
+            setVideoMode(1024, 768, 32);
+        }
     }
 }
 
@@ -323,7 +329,11 @@ bool setVideoMode(uint32_t width, uint32_t height, uint32_t bpp) {
     g_current_mode.height = height;
     g_current_mode.bpp = static_cast<uint8_t>(bpp);
     if (g_current_mode.pitch == 0 || g_backend != VideoBackend::VmwareSvga) {
-        g_current_mode.pitch = width * (bpp / 8u);
+        if (g_backend == VideoBackend::Bga || g_backend == VideoBackend::VirtualBoxBga) {
+            g_current_mode.pitch = bgaCurrentPitchBytes();
+        } else {
+            g_current_mode.pitch = width * (bpp / 8u);
+        }
     }
     g_current_mode.type = 1;
     serialWrite("video: mode set\n");

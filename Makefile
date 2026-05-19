@@ -4,12 +4,14 @@ SAGAMI_RUN_INIT_ELF ?= 1
 BOOT_WIDTH ?= 1024
 BOOT_HEIGHT ?= 768
 BUILD_STAMP ?= $(shell date +%Y%m%d.%H%M%S)
+$(info USER_PROGRAM at top: $(USER_PROGRAM))
 USERLAND_BUILD_DIR := build/userland/$(USER_PROGRAM)
 ISO_DIR := $(BUILD_DIR)/iso
 KERNEL := $(BUILD_DIR)/sagami-os.elf
 ISO := build/sagami-os.iso
 INIT_ELF := $(USERLAND_BUILD_DIR)/$(USER_PROGRAM).elf
 INIT_ELF_OBJ := $(BUILD_DIR)/init_elf.o
+
 FONTGEN := build/fontgen
 CURSORGEN := build/cursorgen
 WALLPAPERGEN := build/wallpapergen
@@ -26,7 +28,9 @@ GENERATED_WALLPAPER_OBJ := $(BUILD_DIR)/WallpaperData.o
 APP_SOURCE := apps/$(USER_PROGRAM).c
 USERLAND_SOURCE := userland/$(USER_PROGRAM)/main.c
 
-ifneq ($(wildcard $(APP_SOURCE)),)
+ifeq ($(USER_PROGRAM),terminal)
+USER_MAIN_SOURCE := apps/terminal.c
+else ifneq ($(wildcard $(APP_SOURCE)),)
 USER_MAIN_SOURCE := $(APP_SOURCE)
 else
 USER_MAIN_SOURCE := $(USERLAND_SOURCE)
@@ -41,8 +45,8 @@ USER_LINKER_SCRIPT := userland/init/linker.ld
 endif
 
 USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h
-ifeq ($(USER_PROGRAM),terminal)
-USER_MAIN_DEPS += userland/terminal/main.c
+ifneq ($(filter $(USER_PROGRAM),terminal swm),)
+USER_MAIN_DEPS += apps/terminal.c
 endif
 
 CXX ?= g++
@@ -50,13 +54,24 @@ CC ?= gcc
 AS := gcc
 OBJCOPY ?= objcopy
 
-CXXFLAGS := -m32 -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include
-CFLAGS := -m32 -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra
-ASFLAGS := -m32 -ffreestanding -fno-pic -fno-pie
+CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include
+CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra
+ASFLAGS := -m64 -mcmodel=large -mno-red-zone -ffreestanding -fno-pic -fno-pie
 ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
 CXXFLAGS += -DSAGAMI_BUILD_ID='"prerelease.$(BUILD_STAMP)"'
-LDFLAGS := -m elf_i386 -T kernel/linker.ld -nostdlib
-USER_LDFLAGS := -m elf_i386 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib
+$(info USER_PROGRAM is $(USER_PROGRAM))
+ifeq ($(USER_PROGRAM),terminal)
+CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"terminal\""
+$(info Setting init program to terminal)
+else ifeq ($(USER_PROGRAM),swm)
+CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"swm\""
+$(info Setting init program to swm)
+else
+CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"$(USER_PROGRAM)\""
+$(info Setting init program to $(USER_PROGRAM))
+endif
+LDFLAGS := -m elf_x86_64 -z max-page-size=0x1000 -T kernel/linker.ld -nostdlib
+USER_LDFLAGS := -m elf_x86_64 -z max-page-size=0x1000 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib
 
 ifeq ($(SAGAMI_RUN_USERMODE_TEST),1)
 CXXFLAGS += -DSAGAMI_RUN_USERMODE_TEST=1
@@ -72,6 +87,7 @@ OBJS := \
 	$(BUILD_DIR)/user_mode.o \
 	$(BUILD_DIR)/user_test.o \
 	$(BUILD_DIR)/Acpi.o \
+	$(BUILD_DIR)/Audio.o \
 	$(BUILD_DIR)/Bga.o \
 	$(BUILD_DIR)/main.o \
 	$(GENERATED_CURSOR_OBJ) \
@@ -83,11 +99,13 @@ OBJS := \
 	$(BUILD_DIR)/Font.o \
 	$(GENERATED_FONT_OBJ) \
 	$(BUILD_DIR)/Gdt.o \
+	$(BUILD_DIR)/Hardware.o \
 	$(BUILD_DIR)/Idt.o \
 	$(BUILD_DIR)/InitProcess.o \
 	$(BUILD_DIR)/InputQueue.o \
 	$(BUILD_DIR)/InputDevice.o \
 	$(BUILD_DIR)/MemoryObject.o \
+	$(BUILD_DIR)/Network.o \
 	$(BUILD_DIR)/Pic.o \
 	$(BUILD_DIR)/Paging.o \
 	$(BUILD_DIR)/Pci.o \
@@ -109,17 +127,22 @@ OBJS := \
 	$(BUILD_DIR)/VideoDriver.o \
 	$(BUILD_DIR)/VboxGuest.o \
 	$(BUILD_DIR)/Vfs.o \
+	$(BUILD_DIR)/Ata.o \
+	$(BUILD_DIR)/Fat32.o \
 	$(INIT_ELF_OBJ) \
 	$(BUILD_DIR)/VgaText.o
 
-.PHONY: all iso run-qemu clean FORCE
+.PHONY: all iso run-qemu run-qemu-uefi clean FORCE
 
 all: $(KERNEL)
 
 iso: $(ISO)
 
 run-qemu: $(ISO)
-	qemu-system-x86_64 -cdrom $(ISO) -m 1G -serial stdio
+	qemu-system-x86_64 -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
+
+run-qemu-uefi: $(ISO)
+	qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -173,6 +196,9 @@ $(BUILD_DIR)/user_test.o: kernel/arch/x86/user_test.S | $(BUILD_DIR)
 $(BUILD_DIR)/Acpi.o: kernel/src/Acpi.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/Audio.o: kernel/src/Audio.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/Bga.o: kernel/src/Bga.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -209,6 +235,9 @@ $(GENERATED_WALLPAPER_OBJ): $(GENERATED_WALLPAPER_CPP) $(GENERATED_WALLPAPER_HPP
 $(BUILD_DIR)/Gdt.o: kernel/src/Gdt.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/Hardware.o: kernel/src/Hardware.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/Idt.o: kernel/src/Idt.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -222,6 +251,9 @@ $(BUILD_DIR)/InputDevice.o: kernel/src/InputDevice.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/MemoryObject.o: kernel/src/MemoryObject.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/Network.o: kernel/src/Network.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Pic.o: kernel/src/Pic.cpp | $(BUILD_DIR)
@@ -278,6 +310,13 @@ $(BUILD_DIR)/Vfs.o: kernel/src/Vfs.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/Memory.o: kernel/src/Memory.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/Ata.o: kernel/src/Ata.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/Fat32.o: kernel/src/Fat32.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+
 $(BUILD_DIR)/VideoDriver.o: kernel/src/VideoDriver.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -294,21 +333,27 @@ $(USERLAND_BUILD_DIR)/main.o: $(USER_MAIN_DEPS) | $(USERLAND_BUILD_DIR)
 	$(CC) $(CFLAGS) -Iuserland/lib -c $(USER_MAIN_SOURCE) -o $@
 
 $(INIT_ELF): $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o $(USER_LINKER_SCRIPT) Makefile
-	ld -m elf_i386 -T $(USER_LINKER_SCRIPT) -nostdlib $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o -o $@
+	ld -m elf_x86_64 -z max-page-size=0x1000 -T $(USER_LINKER_SCRIPT) -nostdlib $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o -o $@
 
 $(INIT_ELF_OBJ): $(INIT_ELF) | $(BUILD_DIR)
-	$(OBJCOPY) -I binary -O elf32-i386 -B i386 $(INIT_ELF) $@
+	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 $(INIT_ELF) $@
 	$(OBJCOPY) \
+		--rename-section .data=.init_elf,alloc,load,readonly,data,contents \
 		--redefine-sym _binary_build_userland_$(USER_PROGRAM)_$(USER_PROGRAM)_elf_start=sagami_init_elf_start \
 		--redefine-sym _binary_build_userland_$(USER_PROGRAM)_$(USER_PROGRAM)_elf_end=sagami_init_elf_end \
 		--redefine-sym _binary_build_userland_$(USER_PROGRAM)_$(USER_PROGRAM)_elf_size=sagami_init_elf_size \
 		$@
+
 
 $(KERNEL): $(OBJS)
 	ld $(LDFLAGS) $(OBJS) -o $(KERNEL)
 	@if command -v grub-file >/dev/null 2>&1; then grub-file --is-x86-multiboot2 $(KERNEL); fi
 
 $(ISO): $(KERNEL) grub/grub.cfg
+	@if [ ! -d "/usr/lib/grub/x86_64-efi" ]; then \
+		echo "Warning: /usr/lib/grub/x86_64-efi not found. UEFI boot will not be supported in the generated ISO."; \
+		echo "To support UEFI, please install grub-efi-amd64-bin: sudo apt install -y grub-efi-amd64-bin"; \
+	fi
 	mkdir -p $(ISO_DIR)/boot/grub
 	cp $(KERNEL) $(ISO_DIR)/boot/sagami-os.elf
 	cp grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg

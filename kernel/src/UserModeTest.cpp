@@ -14,8 +14,8 @@ namespace sagami::kernel {
 
 namespace {
 
-constexpr uint32_t kUserProgramAddress = kUserBase;
-constexpr uint32_t kUserStackPage = kUserStackTop - kPageSize;
+constexpr uintptr_t kUserProgramAddress = kUserBase;
+constexpr uintptr_t kUserStackPage = kUserStackTop - kPageSize;
 
 void copyBytes(uint8_t* destination, const uint8_t* source, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
@@ -35,8 +35,8 @@ void clearPage(uint8_t* page) {
     serialWrite("usermode: init paging\n");
     initializePaging();
 
-    const uint32_t code_page = allocatePage();
-    const uint32_t stack_page = allocatePage();
+    const uintptr_t code_page = allocatePage();
+    const uintptr_t stack_page = allocatePage();
     serialWrite("usermode: pages allocated\n");
 
     clearPage(reinterpret_cast<uint8_t*>(code_page));

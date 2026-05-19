@@ -1,7 +1,7 @@
 #pragma once
 
-static inline int sagami_syscall3(int number, int arg0, int arg1, int arg2) {
-    int result;
+static inline long sagami_syscall3(long number, long arg0, long arg1, long arg2) {
+    long result;
     __asm__ volatile(
         "int $0x80"
         : "=a"(result)
@@ -11,35 +11,35 @@ static inline int sagami_syscall3(int number, int arg0, int arg1, int arg2) {
 }
 
 static inline int sagami_write(int fd, const char* text, int length) {
-    return sagami_syscall3(2, fd, (int)text, length);
+    return (int)sagami_syscall3(2, fd, (long)text, length);
 }
 
 static inline int sagami_mmap(void* address, int length, int fd) {
-    return sagami_syscall3(3, (int)address, length, fd);
+    return (int)sagami_syscall3(3, (long)address, length, fd);
 }
 
 static inline int sagami_poll(int fd) {
-    return sagami_syscall3(4, fd, 0, 0);
+    return (int)sagami_syscall3(4, fd, 0, 0);
 }
 
 static inline int sagami_open(const char* path, int flags) {
-    return sagami_syscall3(6, (int)path, flags, 0);
+    return (int)sagami_syscall3(6, (long)path, flags, 0);
 }
 
 static inline int sagami_close(int fd) {
-    return sagami_syscall3(7, fd, 0, 0);
+    return (int)sagami_syscall3(7, fd, 0, 0);
 }
 
 static inline int sagami_read(int fd, char* buffer, int length) {
-    return sagami_syscall3(9, fd, (int)buffer, length);
+    return (int)sagami_syscall3(9, fd, (long)buffer, length);
 }
 
 static inline int sagami_memfd_create(int size) {
-    return sagami_syscall3(8, size, 0, 0);
+    return (int)sagami_syscall3(8, size, 0, 0);
 }
 
 static inline int sagami_ftruncate(int fd, int size) {
-    return sagami_syscall3(13, fd, size, 0);
+    return (int)sagami_syscall3(13, fd, size, 0);
 }
 
 struct sagami_system_info {
@@ -52,16 +52,65 @@ struct sagami_system_info {
     unsigned char hour;
     unsigned char minute;
     unsigned char second;
+    unsigned int page_total;
+    unsigned int page_used;
+    unsigned int page_free;
+    unsigned int process_count;
 };
 
 static inline int sagami_system_info(struct sagami_system_info* info) {
-    return sagami_syscall3(14, (int)info, 0, 0);
+    return (int)sagami_syscall3(14, (long)info, 0, 0);
 }
 
 static inline int sagami_reboot(void) {
-    return sagami_syscall3(15, 0, 0, 0);
+    return (int)sagami_syscall3(15, 0, 0, 0);
 }
 
 static inline int sagami_shutdown(void) {
-    return sagami_syscall3(16, 0, 0, 0);
+    return (int)sagami_syscall3(16, 0, 0, 0);
+}
+
+struct sagami_process_info {
+    unsigned int index;
+    unsigned int pid;
+    unsigned int memory_kib;
+    unsigned int priority;
+    char name[24];
+    char state[16];
+};
+
+static inline int sagami_process_info(struct sagami_process_info* info) {
+    return (int)sagami_syscall3(17, (long)info, 0, 0);
+}
+
+static inline int sagami_sleep(int milliseconds) {
+    return (int)sagami_syscall3(18, milliseconds, 0, 0);
+}
+
+static inline int sagami_kill(int pid) {
+    return (int)sagami_syscall3(19, pid, 0, 0);
+}
+
+static inline int sagami_waitpid(int pid) {
+    return (int)sagami_syscall3(20, pid, 0, 0);
+}
+
+struct sagami_stat {
+    unsigned int type;
+    unsigned int size;
+    unsigned int mode;
+};
+
+struct sagami_dir_entry {
+    char name[32];
+    unsigned int type;
+    unsigned int size;
+};
+
+static inline int sagami_stat(const char* path, struct sagami_stat* out) {
+    return (int)sagami_syscall3(21, (long)path, (long)out, 0);
+}
+
+static inline int sagami_readdir(const char* path, int index, struct sagami_dir_entry* out) {
+    return (int)sagami_syscall3(22, (long)path, index, (long)out);
 }

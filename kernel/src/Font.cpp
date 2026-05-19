@@ -17,20 +17,26 @@ uint8_t glyphIndex(char c) {
 } // namespace
 
 void BitmapFont::drawText(Framebuffer& framebuffer, int32_t x, int32_t y, const char* text, Rgba color) {
+    const Rect clip = framebuffer.clip();
+    if (y + line_height <= clip.y || y >= clip.y + clip.height) {
+        return;
+    }
+
     int32_t cursor_x = x;
     for (uint32_t i = 0; text[i] != '\0'; ++i) {
-        drawGlyph(framebuffer, cursor_x, y, text[i], color);
+        if (cursor_x + advance > clip.x && cursor_x < clip.x + clip.width) {
+            drawGlyph(framebuffer, cursor_x, y, text[i], color);
+        }
         cursor_x += advance;
+        if (cursor_x >= clip.x + clip.width) {
+            break;
+        }
     }
 }
 
 void BitmapFont::drawGlyph(Framebuffer& framebuffer, int32_t x, int32_t y, char c, Rgba color) {
     const uint8_t index = glyphIndex(c);
-    for (int32_t gy = 0; gy < kFontLineHeight; ++gy) {
-        for (int32_t gx = 0; gx < kFontCellWidth; ++gx) {
-            framebuffer.blendPixel(x + gx, y + gy, color, kFontGlyphs[index][gy][gx]);
-        }
-    }
+    framebuffer.drawGlyph(x, y, kFontGlyphs[index], color);
 }
 
 } // namespace sagami::kernel

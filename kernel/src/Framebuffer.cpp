@@ -24,6 +24,13 @@ int32_t absInt(int32_t value) {
     return value < 0 ? -value : value;
 }
 
+bool rectsIntersect(Rect a, Rect b) {
+    return a.x < b.x + b.width &&
+           a.x + a.width > b.x &&
+           a.y < b.y + b.height &&
+           a.y + a.height > b.y;
+}
+
 Rgba mix(Rgba a, Rgba b, uint32_t amount, uint32_t max_amount) {
     return {
         static_cast<uint8_t>((a.r * (max_amount - amount) + b.r * amount) / max_amount),
@@ -86,13 +93,23 @@ void Framebuffer::setDrawBuffer(volatile uint8_t* buffer) {
     buffer_ = buffer;
 }
 
+void Framebuffer::setClip(Rect clip) {
+    clip_ = clip;
+}
+
 extern "C" void* memcpy(void* dest, const void* src, size_t n);
 
 void Framebuffer::copyRectFrom(const Framebuffer& source_buffer, Rect rect) {
-    const int32_t x0 = maxInt(rect.x, 0);
-    const int32_t y0 = maxInt(rect.y, 0);
-    const int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    const int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
+    int32_t x0 = maxInt(rect.x, 0);
+    int32_t y0 = maxInt(rect.y, 0);
+    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
+    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
+
+    x0 = maxInt(x0, clip_.x);
+    y0 = maxInt(y0, clip_.y);
+    x1 = minInt(x1, clip_.x + clip_.width);
+    y1 = minInt(y1, clip_.y + clip_.height);
+
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -110,10 +127,16 @@ void Framebuffer::presentFrom(const Framebuffer& back_buffer) {
 }
 
 void Framebuffer::presentRectFrom(const Framebuffer& back_buffer, Rect rect) {
-    const int32_t x0 = maxInt(rect.x, 0);
-    const int32_t y0 = maxInt(rect.y, 0);
-    const int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    const int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
+    int32_t x0 = maxInt(rect.x, 0);
+    int32_t y0 = maxInt(rect.y, 0);
+    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
+    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
+
+    x0 = maxInt(x0, clip_.x);
+    y0 = maxInt(y0, clip_.y);
+    x1 = minInt(x1, clip_.x + clip_.width);
+    y1 = minInt(y1, clip_.y + clip_.height);
+
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -133,11 +156,16 @@ void Framebuffer::clear(Rgba color) {
 extern "C" void memset32(uint32_t* dest, uint32_t value, size_t count);
 
 void Framebuffer::fillRect(Rect rect, Rgba color) {
-    const int32_t x0 = maxInt(rect.x, 0);
-    const int32_t y0 = maxInt(rect.y, 0);
-    const int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    const int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
+    int32_t x0 = maxInt(rect.x, 0);
+    int32_t y0 = maxInt(rect.y, 0);
+    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
+    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
     
+    x0 = maxInt(x0, clip_.x);
+    y0 = maxInt(y0, clip_.y);
+    x1 = minInt(x1, clip_.x + clip_.width);
+    y1 = minInt(y1, clip_.y + clip_.height);
+
     if (x0 >= x1 || y0 >= y1) return;
 
     const uint32_t pixel = pack(color);
@@ -354,7 +382,8 @@ void Framebuffer::fillRoundedRect(Rect rect, int32_t radius, Rgba color, uint8_t
 }
 
 void Framebuffer::blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha) {
-    if (alpha == 0 || x < 0 || y < 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_)) {
+    if (alpha == 0 || x < 0 || y < 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_) ||
+        x < clip_.x || y < clip_.y || x >= clip_.x + clip_.width || y >= clip_.y + clip_.height) {
         return;
     }
     if (alpha == 255) {
@@ -378,20 +407,34 @@ void Framebuffer::blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha) {
 }
 
 void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {
+    drawDesktop({0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)}, topbar, topbar_text, menu_text);
+}
+
+void Framebuffer::drawDesktop(Rect clip, Rgba topbar, Rgba topbar_text, Rgba menu_text) {
+    int32_t clip_x0 = clip.x < 0 ? 0 : clip.x;
+    int32_t clip_y0 = clip.y < 0 ? 0 : clip.y;
+    int32_t clip_x1 = clip.x + clip.width;
+    int32_t clip_y1 = clip.y + clip.height;
+    if (clip_x1 > static_cast<int32_t>(width_)) clip_x1 = static_cast<int32_t>(width_);
+    if (clip_y1 > static_cast<int32_t>(height_)) clip_y1 = static_cast<int32_t>(height_);
+    if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) {
+        return;
+    }
+
     const WallpaperBitmap& wallpaper = wallpaperBitmap();
     if (wallpaper.pixels != nullptr && wallpaper.width > 0 && wallpaper.height > 0) {
         if (wallpaper.width == width_ && wallpaper.height == height_) {
-            for (uint32_t y = 0; y < height_; ++y) {
-                auto* row = const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_);
-                const auto* source = reinterpret_cast<const uint8_t*>(wallpaper.pixels + static_cast<size_t>(y) * wallpaper.width);
-                memcpy(row, source, static_cast<size_t>(width_) * 4u);
+            for (int32_t y = clip_y0; y < clip_y1; ++y) {
+                auto* row = const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_ + static_cast<size_t>(clip_x0) * 4u);
+                const auto* source = reinterpret_cast<const uint8_t*>(wallpaper.pixels + static_cast<size_t>(y) * wallpaper.width + static_cast<size_t>(clip_x0));
+                memcpy(row, source, static_cast<size_t>(clip_x1 - clip_x0) * 4u);
             }
         } else {
-            for (uint32_t y = 0; y < height_; ++y) {
+            for (int32_t y = clip_y0; y < clip_y1; ++y) {
                 uint32_t* row = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_));
-                const uint32_t source_y = (y * wallpaper.height) / height_;
-                for (uint32_t x = 0; x < width_; ++x) {
-                    const uint32_t source_x = (x * wallpaper.width) / width_;
+                const uint32_t source_y = (static_cast<uint32_t>(y) * wallpaper.height) / height_;
+                for (int32_t x = clip_x0; x < clip_x1; ++x) {
+                    const uint32_t source_x = (static_cast<uint32_t>(x) * wallpaper.width) / width_;
                     row[x] = wallpaper.pixels[source_y * wallpaper.width + source_x];
                 }
             }
@@ -399,61 +442,118 @@ void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {
     } else {
         const Rgba top {30, 80, 140, 255};
         const Rgba bottom {100, 160, 220, 255};
-        for (uint32_t y = 0; y < height_; ++y) {
-            const Rgba color = mix(top, bottom, y, height_ == 0 ? 1 : height_);
+        for (int32_t y = clip_y0; y < clip_y1; ++y) {
+            const Rgba color = mix(top, bottom, static_cast<uint32_t>(y), height_ == 0 ? 1 : height_);
             const uint32_t pixel = pack(color);
             uint32_t* row = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_));
-            memset32(row, pixel, width_);
+            memset32(row + clip_x0, pixel, static_cast<uint32_t>(clip_x1 - clip_x0));
         }
     }
 
-    fillRect({0, 0, static_cast<int32_t>(width_), 26}, topbar);
-    
     BitmapFont font;
-    font.drawText(*this, 10, 6, "Applications", topbar_text);
-    font.drawText(*this, 128, 6, "Terminal", menu_text);
-    font.drawText(*this, 234, 6, "Files", menu_text);
-    font.drawText(*this, 316, 6, "Settings", menu_text);
-    font.drawText(*this, 444, 6, "About", menu_text);
-    char date_time_text[24];
-    formatDateTime(readRtcDateTime(), date_time_text, sizeof(date_time_text));
-    font.drawText(*this, static_cast<int32_t>(width_) - 210, 6, date_time_text, topbar_text);
-
-    // Sidebar icons (simplified)
-    const Rgba icon_bg {40, 40, 40, 180};
-    fillRect({10, 40, 40, 40}, icon_bg); // Terminal icon placeholder
-    fillRect({10, 90, 40, 40}, icon_bg); // Gears icon placeholder
-    fillRect({10, 140, 40, 40}, icon_bg); // Doom icon placeholder
-
-    const int32_t build_right = static_cast<int32_t>(width_) - 18;
-    const int32_t build_y = static_cast<int32_t>(height_) - BitmapFont::line_height * 2 - 18;
-    drawRightAlignedText(*this, font, build_right, build_y, "Sagami OS", {245, 247, 250, 255});
-    drawRightAlignedText(*this, font, build_right, build_y + BitmapFont::line_height, "Build " SAGAMI_BUILD_ID, {225, 230, 238, 255});
-}
-
-void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color) {
-    const int32_t radius = 10;
-    if (!focused) {
-        border = mix(border, {160, 168, 180, 255}, 3, 8);
-        title_bar = mix(title_bar, client_bg, 3, 8);
-        title_color = mix(title_color, {122, 132, 148, 255}, 3, 8);
+    const Rect topbar_rect {0, 0, static_cast<int32_t>(width_), 26};
+    if (rectsIntersect(clip, topbar_rect)) {
+        fillRect(topbar_rect, topbar);
+        font.drawText(*this, 10, 6, "Applications", topbar_text);
+        font.drawText(*this, 128, 6, "Terminal", menu_text);
+        font.drawText(*this, 234, 6, "Files", menu_text);
+        font.drawText(*this, 316, 6, "Settings", menu_text);
+        font.drawText(*this, 444, 6, "About", menu_text);
+        char date_time_text[24];
+        formatDateTime(readRtcDateTime(), date_time_text, sizeof(date_time_text));
+        font.drawText(*this, static_cast<int32_t>(width_) - 210, 6, date_time_text, topbar_text);
     }
 
-    fillRoundedRect(frame, radius, border, 255);
-    fillRoundedRect({frame.x + 1, frame.y + 1, frame.width - 2, frame.height - 2}, radius - 1, client_bg, 255);
-    fillRoundedRect({frame.x + 1, frame.y + 1, frame.width - 2, 30}, radius - 1, title_bar, 255);
-    fillRect({frame.x + 1, frame.y + 25, frame.width - 2, 7}, title_bar);
-    fillRect({frame.x + 1, frame.y + 32, frame.width - 2, frame.height - 33}, client_bg);
 
-    // Title Text (Centered)
+
+    constexpr int32_t kDesktopTaskbarReserve = 40;
+    const int32_t build_right = static_cast<int32_t>(width_) - 18;
+    const int32_t build_y = static_cast<int32_t>(height_) - kDesktopTaskbarReserve - BitmapFont::line_height * 2 - 18;
+    const Rect build_rect {static_cast<int32_t>(width_) - 310, build_y, 300, BitmapFont::line_height * 2};
+    if (rectsIntersect(clip, build_rect)) {
+        drawRightAlignedText(*this, font, build_right, build_y, "Sagami OS", {245, 247, 250, 255});
+        drawRightAlignedText(*this, font, build_right, build_y + BitmapFont::line_height, "Build " SAGAMI_BUILD_ID, {225, 230, 238, 255});
+    }
+}
+
+void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color, uint8_t alpha) {
+    const int32_t radius = 8;
+    if (alpha == 0) {
+        return;
+    }
+
+    // Colors for unfocused state
+    if (!focused) {
+        border = mix(border, {0, 0, 0, 30}, 0, 255); // keep border but slightly transparent
+        // Use a dimmer title bar
+        title_bar = mix(title_bar, {20, 20, 20, 255}, 100, 255);
+        title_color = mix(title_color, {150, 150, 150, 255}, 100, 255);
+    }
+
+    // Shadow: offset down and right, dark with low alpha - more realistic shadow
+    const int32_t shadow_offset_x = 2;
+    const int32_t shadow_offset_y = 4;
+
+    // Draw shadow with blur effect (multiple layers)
+    for (int i = 0; i < 3; i++) {
+        int offset = i * 2;
+        uint8_t shadow_alpha = static_cast<uint8_t>(80 / (i + 1));
+        Rgba blurred_shadow {0, 0, 0, shadow_alpha};
+        Rect blurred_rect {frame.x + shadow_offset_x + offset, frame.y + shadow_offset_y + offset, frame.width, frame.height};
+        fillRoundedRect(blurred_rect, radius, blurred_shadow, alpha);
+    }
+
+    // Main window background with slight gradient effect
+    fillRoundedRect(frame, radius, client_bg, alpha);
+
+    // Title bar area (top part, height 28) - more distinct appearance
+    const int32_t title_bar_height = 28;
+    Rect title_bar_rect {frame.x, frame.y, frame.width, title_bar_height};
+    fillRoundedRect(title_bar_rect, radius, title_bar, alpha);
+
+    // Title bar separator line
+    Rect separator_rect {frame.x, frame.y + title_bar_height - 1, frame.width, 1};
+    uint8_t separator_alpha = focused ? 30 : 15;
+    Rgba separator_color {0, 0, 0, separator_alpha};
+    fillRect(separator_rect, separator_color);
+
+    // Title Text (Centered with better spacing)
     BitmapFont font;
-    font.drawText(*this, frame.x + 10, frame.y + 6, title_text, title_color);
+    // Compute text width to center
+    int32_t text_width = 0;
+    while (title_text[text_width] != '\0') {
+        ++text_width;
+    }
+    text_width *= BitmapFont::advance;
+    int32_t text_x = frame.x + (frame.width - text_width) / 2;
+    if (text_x < frame.x + 12) {
+        text_x = frame.x + 12; // minimum padding
+    }
+    font.drawText(*this, text_x, frame.y + 7, title_text, title_color); // Slower Y for better centering
 
-    // Window controls
-    const Rgba control = title_color;
-    fillRect({frame.x + frame.width - 73, frame.y + 15, 7, 2}, control);
-    drawRect({frame.x + frame.width - 48, frame.y + 12, 8, 8}, control);
-    font.drawText(*this, frame.x + frame.width - 22, frame.y + 7, "x", control);
+    // Window controls (close, maximize, minimize) placed on the right side of title bar
+    const int32_t control_size = 12;
+    const int32_t control_spacing = 8;
+    int32_t control_x = frame.x + frame.width - 12 - control_size; // start from right with padding
+
+    // Draw close button (X) - red
+    {
+        const Rgba close_color {255, 95, 86, 255}; // #ff5f56
+        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "X", close_color);
+        control_x -= control_size + control_spacing;
+    }
+    // Draw maximize button (M) - yellow
+    {
+        const Rgba max_color {255, 187, 45, 255}; // #ffbb2d
+        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "M", max_color);
+        control_x -= control_size + control_spacing;
+    }
+    // Draw minimize button (-) - green
+    {
+        const Rgba min_color {40, 201, 64, 255}; // #28c940
+        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "-", min_color);
+        // control_x -= control_size + control_spacing; // not needed after last
+    }
 }
 
 void Framebuffer::drawCursor(int32_t x, int32_t y, CursorKind kind) {
@@ -480,7 +580,8 @@ void Framebuffer::drawCursor(int32_t x, int32_t y, CursorKind kind) {
 }
 
 void Framebuffer::putPixel(int32_t x, int32_t y, Rgba color) {
-    if (x < 0 || y < 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_)) {
+    if (x < 0 || y < 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_) ||
+        x < clip_.x || y < clip_.y || x >= clip_.x + clip_.width || y >= clip_.y + clip_.height) {
         return;
     }
 
@@ -492,6 +593,86 @@ uint32_t Framebuffer::pack(Rgba color) const {
     return (static_cast<uint32_t>(color.r) << red_pos_) |
            (static_cast<uint32_t>(color.g) << green_pos_) |
            (static_cast<uint32_t>(color.b) << blue_pos_);
+}
+
+void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t glyph[17][11], Rgba color) {
+    if (x + 11 <= 0 || y + 17 <= 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_)) {
+        return;
+    }
+
+    const uint32_t target_pixel = pack(color);
+    const bool full_opaque_color = (color.a == 255);
+
+    if (x >= clip_.x && y >= clip_.y && x + 11 <= clip_.x + clip_.width && y + 17 <= clip_.y + clip_.height) {
+        for (int32_t gy = 0; gy < 17; ++gy) {
+            volatile uint32_t* row = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(y + gy) * pitch_) + x;
+            for (int32_t gx = 0; gx < 11; ++gx) {
+                const uint8_t glyph_alpha = glyph[gy][gx];
+                if (glyph_alpha == 0) {
+                    continue;
+                }
+
+                if (full_opaque_color && glyph_alpha == 255) {
+                    row[gx] = target_pixel;
+                } else {
+                    const uint32_t alpha = (static_cast<uint32_t>(glyph_alpha) * color.a) / 255u;
+                    if (alpha == 255) {
+                        row[gx] = target_pixel;
+                    } else if (alpha > 0) {
+                        const uint32_t existing = row[gx];
+                        const uint8_t dst_r = static_cast<uint8_t>((existing >> red_pos_) & 0xFF);
+                        const uint8_t dst_g = static_cast<uint8_t>((existing >> green_pos_) & 0xFF);
+                        const uint8_t dst_b = static_cast<uint8_t>((existing >> blue_pos_) & 0xFF);
+                        const uint32_t inv_alpha = 255u - alpha;
+                        const uint32_t r = (static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u;
+                        const uint32_t g = (static_cast<uint32_t>(color.g) * alpha + static_cast<uint32_t>(dst_g) * inv_alpha) / 255u;
+                        const uint32_t b = (static_cast<uint32_t>(color.b) * alpha + static_cast<uint32_t>(dst_b) * inv_alpha) / 255u;
+                        row[gx] = (r << red_pos_) | (g << green_pos_) | (b << blue_pos_);
+                    }
+                }
+            }
+        }
+    } else {
+        const int32_t x0 = maxInt(x, clip_.x);
+        const int32_t y0 = maxInt(y, clip_.y);
+        const int32_t x1 = minInt(x + 11, clip_.x + clip_.width);
+        const int32_t y1 = minInt(y + 17, clip_.y + clip_.height);
+
+        if (x0 >= x1 || y0 >= y1) {
+            return;
+        }
+
+        for (int32_t cy = y0; cy < y1; ++cy) {
+            const int32_t gy = cy - y;
+            volatile uint32_t* row = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(cy) * pitch_);
+            for (int32_t cx = x0; cx < x1; ++cx) {
+                const int32_t gx = cx - x;
+                const uint8_t glyph_alpha = glyph[gy][gx];
+                if (glyph_alpha == 0) {
+                    continue;
+                }
+
+                if (full_opaque_color && glyph_alpha == 255) {
+                    row[cx] = target_pixel;
+                } else {
+                    const uint32_t alpha = (static_cast<uint32_t>(glyph_alpha) * color.a) / 255u;
+                    if (alpha == 255) {
+                        row[cx] = target_pixel;
+                    } else if (alpha > 0) {
+                        const uint32_t existing = row[cx];
+                        const uint8_t dst_r = static_cast<uint8_t>((existing >> red_pos_) & 0xFF);
+                        const uint8_t dst_g = static_cast<uint8_t>((existing >> green_pos_) & 0xFF);
+                        const uint8_t dst_b = static_cast<uint8_t>((existing >> blue_pos_) & 0xFF);
+                        const uint32_t inv_alpha = 255u - alpha;
+                        const uint32_t r = (static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u;
+                        const uint32_t g = (static_cast<uint32_t>(color.g) * alpha + static_cast<uint32_t>(dst_g) * inv_alpha) / 255u;
+                        const uint32_t b = (static_cast<uint32_t>(color.b) * alpha + static_cast<uint32_t>(dst_b) * inv_alpha) / 255u;
+                        row[cx] = (r << red_pos_) | (g << green_pos_) | (b << blue_pos_);
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace sagami::kernel
