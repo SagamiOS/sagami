@@ -126,6 +126,8 @@ OBJS := \
 	$(BUILD_DIR)/Memory.o \
 	$(BUILD_DIR)/VideoDriver.o \
 	$(BUILD_DIR)/VboxGuest.o \
+	$(BUILD_DIR)/VmwareGuest.o \
+	$(BUILD_DIR)/UsbHci.o \
 	$(BUILD_DIR)/Vfs.o \
 	$(BUILD_DIR)/Ata.o \
 	$(BUILD_DIR)/Fat32.o \
@@ -316,7 +318,13 @@ $(BUILD_DIR)/Fat32.o: kernel/drivers/Storage/Fat32.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/VideoDriver.o: kernel/src/VideoDriver.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/UsbHci.o: kernel/src/UsbHci.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/VboxGuest.o: kernel/modules/VboxGuest.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/VmwareGuest.o: kernel/modules/VmwareGuest.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Scheduler.o: kernel/src/Scheduler.cpp | $(BUILD_DIR)

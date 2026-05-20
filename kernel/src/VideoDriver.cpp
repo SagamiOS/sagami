@@ -5,6 +5,7 @@
 #include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Pci.hpp"
 #include "sagami/kernel/Serial.hpp"
+#include "sagami/kernel/VmwareGuest.hpp"
 
 namespace sagami::kernel {
 
@@ -148,6 +149,7 @@ void initializeVideoDriver(const Multiboot2Info* multiboot_info) {
     g_qemu_mmio = 0;
     g_vmware_io = 0;
     pciScan(detectVideoPciDevice, nullptr);
+    initializeVmwareGuest();
 
     if (multiboot_info == nullptr) {
         return;

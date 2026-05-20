@@ -19,6 +19,7 @@
 #include "sagami/kernel/Syscall.hpp"
 #include "sagami/kernel/UserModeTest.hpp"
 #include "sagami/kernel/VboxGuest.hpp"
+#include "sagami/kernel/VmwareGuest.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Vfs.hpp"
 
@@ -204,6 +205,7 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
         initializeHardwareDevices();
         initializeNetwork();
         initializeVboxGuest();
+        initializeUsbHci();
 
         auto tag_addr = reinterpret_cast<uintptr_t>(multiboot_info) + sizeof(Multiboot2Info);
         while (tag_addr < reinterpret_cast<uintptr_t>(end_addr)) {
@@ -375,6 +377,7 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                             last_bga_watch_tick = tick;
                             bool video_changed = bgaResolutionWatchdog();
                             video_changed = vboxGuestPollDisplayChange(framebuffer.width(), framebuffer.height()) || video_changed;
+                            video_changed = vmwareGuestPollDisplayChange(framebuffer.width(), framebuffer.height()) || video_changed;
                             if (video_changed) {
                                 const FramebufferInfo next_info = currentFramebufferInfo();
                                 if (next_info.width <= kBackBufferWidth && next_info.height <= kBackBufferHeight && next_info.address != 0) {
