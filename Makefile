@@ -17,27 +17,27 @@ CURSORGEN := build/cursorgen
 WALLPAPERGEN := build/wallpapergen
 FONT_FILE := fonts/DejaVuSansMono.ttf
 WALLPAPER_FILE := wallpaper/wallpaper1.bmp
-GENERATED_FONT_HPP := kernel/include/sagami/kernel/generated/FontData.hpp
-GENERATED_FONT_CPP := kernel/generated/FontData.cpp
+GENERATED_FONT_HPP := build/generated/sagami/kernel/generated/FontData.hpp
+GENERATED_FONT_CPP := build/generated/sagami/kernel/generated/FontData.cpp
 GENERATED_FONT_OBJ := $(BUILD_DIR)/FontData.o
-GENERATED_CURSOR_CPP := kernel/generated/CursorData.cpp
+GENERATED_CURSOR_CPP := build/generated/sagami/kernel/generated/CursorData.cpp
 GENERATED_CURSOR_OBJ := $(BUILD_DIR)/CursorData.o
-GENERATED_WALLPAPER_HPP := kernel/include/sagami/kernel/generated/WallpaperData.hpp
-GENERATED_WALLPAPER_CPP := kernel/generated/WallpaperData.cpp
+GENERATED_WALLPAPER_HPP := build/generated/sagami/kernel/generated/WallpaperData.hpp
+GENERATED_WALLPAPER_CPP := build/generated/sagami/kernel/generated/WallpaperData.cpp
 GENERATED_WALLPAPER_OBJ := $(BUILD_DIR)/WallpaperData.o
 APP_SOURCE := apps/$(USER_PROGRAM).c
 USERLAND_SOURCE := userland/$(USER_PROGRAM)/main.c
 
 ifeq ($(USER_PROGRAM),terminal)
-USER_MAIN_SOURCE := apps/terminal.c
+USER_MAIN_SOURCE := userland/apps/terminal/main.c
 else ifneq ($(wildcard $(APP_SOURCE)),)
 USER_MAIN_SOURCE := $(APP_SOURCE)
 else
 USER_MAIN_SOURCE := $(USERLAND_SOURCE)
 endif
 
-ifneq ($(wildcard apps/$(USER_PROGRAM)/linker.ld),)
-USER_LINKER_SCRIPT := apps/$(USER_PROGRAM)/linker.ld
+ifeq ($(USER_PROGRAM),terminal)
+USER_LINKER_SCRIPT := userland/apps/terminal/linker.ld
 else ifneq ($(wildcard userland/$(USER_PROGRAM)/linker.ld),)
 USER_LINKER_SCRIPT := userland/$(USER_PROGRAM)/linker.ld
 else
@@ -46,7 +46,7 @@ endif
 
 USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h
 ifneq ($(filter $(USER_PROGRAM),terminal swm),)
-USER_MAIN_DEPS += apps/terminal.c
+USER_MAIN_DEPS += userland/apps/terminal/main.c
 endif
 
 CXX ?= g++
@@ -54,8 +54,8 @@ CC ?= gcc
 AS := gcc
 OBJCOPY ?= objcopy
 
-CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include
-CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra
+CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include -Ibuild/generated
+CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Iuserland/lib -Ibuild/generated
 ASFLAGS := -m64 -mcmodel=large -mno-red-zone -ffreestanding -fno-pic -fno-pie
 ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
 CXXFLAGS += -DSAGAMI_BUILD_ID='"prerelease.$(BUILD_STAMP)"'
@@ -107,8 +107,8 @@ OBJS := \
 	$(BUILD_DIR)/MemoryObject.o \
 	$(BUILD_DIR)/Network.o \
 	$(BUILD_DIR)/Pic.o \
-	$(BUILD_DIR)/Paging.o \
 	$(BUILD_DIR)/Pci.o \
+	$(BUILD_DIR)/Paging.o \
 	$(BUILD_DIR)/Pit.o \
 	$(BUILD_DIR)/Rtc.o \
 	$(BUILD_DIR)/Ps2Controller.o \
@@ -147,11 +147,8 @@ run-qemu-uefi: $(ISO)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-kernel/include/sagami/kernel/generated:
-	mkdir -p kernel/include/sagami/kernel/generated
-
-kernel/generated:
-	mkdir -p kernel/generated
+build/generated/sagami/kernel/generated:
+	mkdir -p build/generated/sagami/kernel/generated
 
 $(FONTGEN): tools/fontgen.cpp
 	@pkg-config --exists freetype2 || { echo "freetype2 development files are missing. Install package: sudo apt install -y libfreetype-dev pkg-config"; exit 1; }
@@ -166,13 +163,13 @@ $(WALLPAPERGEN): tools/wallpapergen.cpp
 	mkdir -p build
 	g++ -std=c++17 tools/wallpapergen.cpp -o $@
 
-$(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP): $(FONTGEN) $(FONT_FILE) | kernel/include/sagami/kernel/generated kernel/generated
+$(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP): $(FONTGEN) $(FONT_FILE) | build/generated/sagami/kernel/generated
 	$(FONTGEN) $(FONT_FILE) $(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP)
 
-$(GENERATED_CURSOR_CPP): $(CURSORGEN) cursors/Normal\ Select.cur cursors/Busy.cur cursors/Working\ In\ Background.cur cursors/Move.cur cursors/Horizontal\ Resize.cur cursors/Vertical\ Resize.cur cursors/Diagonal\ Resize\ 1.cur cursors/Diagonal\ Resize\ 2.cur | kernel/generated
+$(GENERATED_CURSOR_CPP): $(CURSORGEN) cursors/Normal\ Select.cur cursors/Busy.cur cursors/Working\ In\ Background.cur cursors/Move.cur cursors/Horizontal\ Resize.cur cursors/Vertical\ Resize.cur cursors/Diagonal\ Resize\ 1.cur cursors/Diagonal\ Resize\ 2.cur | build/generated/sagami/kernel/generated
 	$(CURSORGEN) $(GENERATED_CURSOR_CPP)
 
-$(GENERATED_WALLPAPER_HPP) $(GENERATED_WALLPAPER_CPP): $(WALLPAPERGEN) $(WALLPAPER_FILE) | kernel/include/sagami/kernel/generated kernel/generated
+$(GENERATED_WALLPAPER_HPP) $(GENERATED_WALLPAPER_CPP): $(WALLPAPERGEN) $(WALLPAPER_FILE) | build/generated/sagami/kernel/generated
 	$(WALLPAPERGEN) $(WALLPAPER_FILE) $(GENERATED_WALLPAPER_HPP) $(GENERATED_WALLPAPER_CPP)
 
 $(USERLAND_BUILD_DIR):
@@ -196,10 +193,10 @@ $(BUILD_DIR)/user_test.o: kernel/arch/x86/user_test.S | $(BUILD_DIR)
 $(BUILD_DIR)/Acpi.o: kernel/src/Acpi.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Audio.o: kernel/src/Audio.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Audio.o: kernel/modules/Audio.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Bga.o: kernel/src/Bga.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Bga.o: kernel/drivers/Video/Bga.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main.o: kernel/src/main.cpp | $(BUILD_DIR)
@@ -253,7 +250,7 @@ $(BUILD_DIR)/InputDevice.o: kernel/src/InputDevice.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/MemoryObject.o: kernel/src/MemoryObject.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Network.o: kernel/src/Network.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Network.o: kernel/drivers/Network/Network.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Pic.o: kernel/src/Pic.cpp | $(BUILD_DIR)
@@ -271,22 +268,22 @@ $(BUILD_DIR)/Pit.o: kernel/src/Pit.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/Rtc.o: kernel/src/Rtc.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Ps2Controller.o: kernel/src/Ps2Controller.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ps2Controller.o: kernel/drivers/Input/Ps2Controller.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Ps2Input.o: kernel/src/Ps2Input.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ps2Input.o: kernel/drivers/Input/Ps2Input.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Ps2Keyboard.o: kernel/src/Ps2Keyboard.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ps2Keyboard.o: kernel/drivers/Input/Ps2Keyboard.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Ps2Mouse.o: kernel/src/Ps2Mouse.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ps2Mouse.o: kernel/drivers/Input/Ps2Mouse.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Serial.o: kernel/src/Serial.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Socket.o: kernel/src/Socket.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Socket.o: kernel/drivers/Network/Socket.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Syscall.o: kernel/src/Syscall.cpp | $(BUILD_DIR)
@@ -310,17 +307,16 @@ $(BUILD_DIR)/Vfs.o: kernel/src/Vfs.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/Memory.o: kernel/src/Memory.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Ata.o: kernel/src/Ata.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ata.o: kernel/drivers/Storage/Ata.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Fat32.o: kernel/src/Fat32.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/Fat32.o: kernel/drivers/Storage/Fat32.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-
 
 $(BUILD_DIR)/VideoDriver.o: kernel/src/VideoDriver.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/VboxGuest.o: kernel/src/VboxGuest.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/VboxGuest.o: kernel/modules/VboxGuest.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Scheduler.o: kernel/src/Scheduler.cpp | $(BUILD_DIR)
@@ -360,4 +356,4 @@ $(ISO): $(KERNEL) grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(ISO_DIR)
 
 clean:
-	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen kernel/generated kernel/include/sagami/kernel/generated
+	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/generated

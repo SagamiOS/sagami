@@ -1,1 +1,1 @@
-#include "../../apps/terminal.c"
+#include "../apps/terminal/main.c"
