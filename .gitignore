@@ -8,6 +8,8 @@
 *.img
 *.map
 
+CLAUDE.md
+
 /docs/md/
 
 # Generated kernel assets
