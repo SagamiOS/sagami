@@ -21,6 +21,7 @@
 #include "sagami/kernel/VboxGuest.hpp"
 #include "sagami/kernel/VmwareGuest.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
+#include "sagami/kernel/UsbHci.hpp"
 #include "sagami/kernel/Vfs.hpp"
 
 namespace sagami::kernel {
