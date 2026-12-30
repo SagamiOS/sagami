@@ -12,6 +12,7 @@ using FileReadFn = int32_t (*)(File& file, char* buffer, uint32_t length);
 using FilePollFn = uint32_t (*)(File& file);
 using FileTruncateFn = int32_t (*)(File& file, uint32_t size);
 using FileCloseFn = int32_t (*)(File& file);
+using FileSeekFn = int32_t (*)(File& file, int32_t offset, uint32_t whence);
 
 struct FileOps {
     FileReadFn read = nullptr;
@@ -19,6 +20,7 @@ struct FileOps {
     FilePollFn poll = nullptr;
     FileTruncateFn truncate = nullptr;
     FileCloseFn close = nullptr;
+    FileSeekFn seek = nullptr;
 };
 
 struct File {

@@ -144,12 +144,25 @@ uint32_t ramPoll(File& file) {
     if (slot->offset < g_nodes[slot->node].size) events |= 1; // POLLIN
     return events;
 }
+int32_t ramSeek(File& file, int32_t offset, uint32_t whence) {
+    auto* slot = static_cast<OpenSlot*>(file.private_data);
+    if (slot == nullptr || slot->node < 0) return -14;
+    int64_t base = 0;
+    if (whence == 1) base = slot->offset;
+    else if (whence == 2) base = g_nodes[slot->node].size;
+    else if (whence != 0) return -22;
+    const int64_t target = base + offset;
+    if (target < 0 || target > static_cast<int64_t>(kMaxFileSize)) return -22;
+    slot->offset = static_cast<uint32_t>(target);
+    return static_cast<int32_t>(slot->offset);
+}
 const FileOps g_ram_ops {
     .read = ramRead,
     .write = ramWrite,
     .poll = ramPoll,
     .truncate = ramTruncate,
     .close = ramClose,
+    .seek = ramSeek,
 };
 
 } // namespace
