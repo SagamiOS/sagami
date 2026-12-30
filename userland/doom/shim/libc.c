@@ -48,10 +48,29 @@ void sagami_console_write(const char* text, size_t length) {
 
 __attribute__((weak)) uint32_t sagami_platform_ticks_ms(void) { return 0; }
 
-void exit(int status) {
+void _exit(int status) {
     sagami_syscall3(1, status, 0, 0);
     for (;;) {
     }
+}
+
+#define MAX_ATEXIT 32
+static void (*g_atexit[MAX_ATEXIT])(void);
+static int g_atexit_count = 0;
+
+int atexit(void (*func)(void)) {
+    if (!func || g_atexit_count >= MAX_ATEXIT) {
+        return -1;
+    }
+    g_atexit[g_atexit_count++] = func;
+    return 0;
+}
+
+void exit(int status) {
+    while (g_atexit_count > 0) {
+        g_atexit[--g_atexit_count]();
+    }
+    _exit(status);
 }
 
 void abort(void) {
@@ -64,24 +83,116 @@ void sagami_assert_fail(const char* condition, const char* file, int line) {
     abort();
 }
 
-int atexit(void (*func)(void)) {
-    (void)func;
-    return 0; /* DOOM registers its own I_AtExit list; libc atexit unused. */
-}
+/* No asynchronous signals exist here; handlers are stored so that
+ * raise() can dispatch synchronously and signal() round-trips. */
+#define MAX_SIGNALS 32
+static sighandler_t g_signal_handlers[MAX_SIGNALS];
 
 sighandler_t signal(int signum, sighandler_t handler) {
-    (void)signum;
-    return handler;
+    if (signum < 0 || signum >= MAX_SIGNALS) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    sighandler_t previous = g_signal_handlers[signum];
+    g_signal_handlers[signum] = handler;
+    return previous;
 }
 
 int raise(int signum) {
-    (void)signum;
-    return -1;
+    if (signum < 0 || signum >= MAX_SIGNALS) {
+        errno = EINVAL;
+        return -1;
+    }
+    sighandler_t handler = g_signal_handlers[signum];
+    if (handler == SIG_IGN) {
+        return 0;
+    }
+    if (handler != SIG_DFL) {
+        handler(signum);
+        return 0;
+    }
+    if (signum == SIGABRT || signum == SIGILL || signum == SIGSEGV ||
+        signum == SIGFPE || signum == SIGTERM || signum == SIGINT) {
+        abort();
+    }
+    return 0;
 }
 
+/* Small environment table. Nothing is inherited from the kernel;
+ * setenv() is how the platform layer can pass values to DOOM. */
+#define MAX_ENV 16
+static struct {
+    char* name;
+    char* value;
+} g_env[MAX_ENV];
+
 char* getenv(const char* name) {
-    (void)name;
+    if (!name) {
+        return NULL;
+    }
+    for (int i = 0; i < MAX_ENV; ++i) {
+        if (g_env[i].name && strcmp(g_env[i].name, name) == 0) {
+            return g_env[i].value;
+        }
+    }
     return NULL;
+}
+
+int setenv(const char* name, const char* value, int overwrite) {
+    if (!name || !*name || strchr(name, '=') || !value) {
+        errno = EINVAL;
+        return -1;
+    }
+    int empty = -1;
+    for (int i = 0; i < MAX_ENV; ++i) {
+        if (g_env[i].name && strcmp(g_env[i].name, name) == 0) {
+            if (!overwrite) {
+                return 0;
+            }
+            char* copy = strdup(value);
+            if (!copy) {
+                errno = ENOMEM;
+                return -1;
+            }
+            free(g_env[i].value);
+            g_env[i].value = copy;
+            return 0;
+        }
+        if (!g_env[i].name && empty < 0) {
+            empty = i;
+        }
+    }
+    if (empty < 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    g_env[empty].name = strdup(name);
+    g_env[empty].value = strdup(value);
+    if (!g_env[empty].name || !g_env[empty].value) {
+        free(g_env[empty].name);
+        free(g_env[empty].value);
+        g_env[empty].name = NULL;
+        g_env[empty].value = NULL;
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
+
+int unsetenv(const char* name) {
+    if (!name || !*name || strchr(name, '=')) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (int i = 0; i < MAX_ENV; ++i) {
+        if (g_env[i].name && strcmp(g_env[i].name, name) == 0) {
+            free(g_env[i].name);
+            free(g_env[i].value);
+            g_env[i].name = NULL;
+            g_env[i].value = NULL;
+        }
+    }
+    return 0;
 }
 
 int system(const char* command) {
@@ -349,6 +460,8 @@ int ispunct(int c) { return isprint(c) && !isalnum(c) && c != ' '; }
 int isxdigit(int c) {
     return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
+int isgraph(int c) { return c > 0x20 && c < 0x7f; }
+int isblank(int c) { return c == ' ' || c == '\t'; }
 int toupper(int c) { return islower(c) ? c - 'a' + 'A' : c; }
 int tolower(int c) { return isupper(c) ? c - 'A' + 'a' : c; }
 
@@ -447,32 +560,81 @@ size_t strcspn(const char* text, const char* reject) {
     return n;
 }
 
-char* strtok(char* text, const char* delimiters) {
-    static char* saved = NULL;
-    if (text) {
-        saved = text;
-    }
+char* strtok_r(char* text, const char* delimiters, char** saveptr) {
+    char* saved = text ? text : *saveptr;
     if (!saved) {
         return NULL;
     }
     saved += strspn(saved, delimiters);
     if (!*saved) {
-        saved = NULL;
+        *saveptr = NULL;
         return NULL;
     }
     char* token = saved;
     saved += strcspn(saved, delimiters);
     if (*saved) {
         *saved++ = '\0';
+        *saveptr = saved;
     } else {
-        saved = NULL;
+        *saveptr = NULL;
     }
     return token;
 }
 
+char* strtok(char* text, const char* delimiters) {
+    static char* saved = NULL;
+    return strtok_r(text, delimiters, &saved);
+}
+
+char* strpbrk(const char* text, const char* accept) {
+    for (; *text; ++text) {
+        if (strchr(accept, *text)) {
+            return (char*)text;
+        }
+    }
+    return NULL;
+}
+
+void* memmem(const void* haystack, size_t haystack_length,
+             const void* needle, size_t needle_length) {
+    const unsigned char* hay = haystack;
+    if (needle_length == 0) {
+        return (void*)haystack;
+    }
+    if (needle_length > haystack_length) {
+        return NULL;
+    }
+    for (size_t i = 0; i + needle_length <= haystack_length; ++i) {
+        if (memcmp(hay + i, needle, needle_length) == 0) {
+            return (void*)(hay + i);
+        }
+    }
+    return NULL;
+}
+
 char* strerror(int error_number) {
-    (void)error_number;
-    return "error";
+    switch (error_number) {
+    case 0: return "Success";
+    case EPERM: return "Operation not permitted";
+    case ENOENT: return "No such file or directory";
+    case EIO: return "Input/output error";
+    case EBADF: return "Bad file descriptor";
+    case EAGAIN: return "Resource temporarily unavailable";
+    case ENOMEM: return "Cannot allocate memory";
+    case EACCES: return "Permission denied";
+    case EFAULT: return "Bad address";
+    case EEXIST: return "File exists";
+    case ENODEV: return "No such device";
+    case ENOTDIR: return "Not a directory";
+    case EISDIR: return "Is a directory";
+    case EINVAL: return "Invalid argument";
+    case ENFILE: return "Too many open files in system";
+    case EMFILE: return "Too many open files";
+    case ENOSPC: return "No space left on device";
+    case ERANGE: return "Numerical result out of range";
+    case ENOSYS: return "Function not implemented";
+    default: return "Unknown error";
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -481,6 +643,40 @@ char* strerror(int error_number) {
 
 int abs(int value) { return value < 0 ? -value : value; }
 long labs(long value) { return value < 0 ? -value : value; }
+long long llabs(long long value) { return value < 0 ? -value : value; }
+
+div_t div(int numerator, int denominator) {
+    div_t result = {numerator / denominator, numerator % denominator};
+    return result;
+}
+ldiv_t ldiv(long numerator, long denominator) {
+    ldiv_t result = {numerator / denominator, numerator % denominator};
+    return result;
+}
+lldiv_t lldiv(long long numerator, long long denominator) {
+    lldiv_t result = {numerator / denominator, numerator % denominator};
+    return result;
+}
+
+void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
+              int (*compare)(const void*, const void*)) {
+    const unsigned char* array = base;
+    size_t low = 0;
+    size_t high = nmemb;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        int order = compare(key, array + mid * size);
+        if (order == 0) {
+            return (void*)(array + mid * size);
+        }
+        if (order < 0) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    return NULL;
+}
 
 static int digit_value(int c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -525,6 +721,14 @@ long strtol(const char* text, char** endptr, int base) {
 
 unsigned long strtoul(const char* text, char** endptr, int base) {
     return (unsigned long)strtol(text, endptr, base);
+}
+
+long long strtoll(const char* text, char** endptr, int base) {
+    return (long long)strtol(text, endptr, base);
+}
+
+unsigned long long strtoull(const char* text, char** endptr, int base) {
+    return (unsigned long long)strtol(text, endptr, base);
 }
 
 int atoi(const char* text) { return (int)strtol(text, NULL, 10); }
@@ -725,20 +929,106 @@ double atan2(double y, double x) {
     return 0;
 }
 
+double log(double value) {
+    if (value <= 0) {
+        errno = ERANGE;
+        return value == 0 ? -1e308 : 0;
+    }
+    /* Reduce to [sqrt(1/2), sqrt(2)) by powers of two, then use the
+     * atanh series log(x) = 2 * atanh((x-1)/(x+1)). */
+    int exponent = 0;
+    while (value >= 1.4142135623730951) {
+        value /= 2;
+        exponent++;
+    }
+    while (value < 0.7071067811865476) {
+        value *= 2;
+        exponent--;
+    }
+    double z = (value - 1) / (value + 1);
+    double z2 = z * z;
+    double term = z;
+    double sum = z;
+    for (int n = 1; n <= 15; ++n) {
+        term *= z2;
+        sum += term / (2 * n + 1);
+    }
+    return 2 * sum + exponent * 0.6931471805599453;
+}
+
+double log10(double value) {
+    return log(value) / 2.302585092994046;
+}
+
+double exp(double value) {
+    if (value > 709) {
+        errno = ERANGE;
+        return 1e308;
+    }
+    if (value < -745) {
+        return 0;
+    }
+    /* Reduce by ln(2): exp(x) = 2^k * exp(r), |r| <= ln(2)/2. */
+    double k = floor(value / 0.6931471805599453 + 0.5);
+    double r = value - k * 0.6931471805599453;
+    double term = 1;
+    double sum = 1;
+    for (int n = 1; n <= 15; ++n) {
+        term *= r / n;
+        sum += term;
+    }
+    long long scale = (long long)k;
+    while (scale > 0) {
+        sum *= 2;
+        scale--;
+    }
+    while (scale < 0) {
+        sum /= 2;
+        scale++;
+    }
+    return sum;
+}
+
+double trunc(double value) {
+    return value < 0 ? ceil(value) : floor(value);
+}
+
+double round(double value) {
+    return value < 0 ? ceil(value - 0.5) : floor(value + 0.5);
+}
+
+double hypot(double x, double y) {
+    x = fabs(x);
+    y = fabs(y);
+    double big = x > y ? x : y;
+    double small = x > y ? y : x;
+    if (big == 0) {
+        return 0;
+    }
+    double ratio = small / big;
+    return big * sqrt(1 + ratio * ratio);
+}
+
 double pow(double base, double exponent) {
     if (exponent == 0) return 1;
-    if (base == 0) return 0;
-    /* Integer exponents only; DOOM does not call pow() in this config. */
+    if (base == 0) return exponent > 0 ? 0 : 1e308;
     long long n = (long long)exponent;
-    double result = 1;
-    double factor = n < 0 ? 1 / base : base;
-    if (n < 0) n = -n;
-    while (n > 0) {
-        if (n & 1) result *= factor;
-        factor *= factor;
-        n >>= 1;
+    if ((double)n == exponent && n >= -1000 && n <= 1000) {
+        double result = 1;
+        double factor = n < 0 ? 1 / base : base;
+        if (n < 0) n = -n;
+        while (n > 0) {
+            if (n & 1) result *= factor;
+            factor *= factor;
+            n >>= 1;
+        }
+        return result;
     }
-    return result;
+    if (base < 0) {
+        errno = ERANGE;
+        return 0;
+    }
+    return exp(exponent * log(base));
 }
 
 /* ------------------------------------------------------------------ */
@@ -758,27 +1048,23 @@ int stat(const char* path, struct stat* out) {
     return sagami_shim_stat(path, out);
 }
 
+/* Virtual directories live in the stdio registry so mkdir/stat/
+ * access/chdir agree with each other within the session. They are
+ * not persisted; see ../README.md. */
+int sagami_shim_mkdir(const char* path);
+int sagami_shim_rmdir(const char* path);
+int sagami_shim_chdir(const char* path);
+char* sagami_shim_getcwd(char* buffer, size_t size);
+
 int mkdir(const char* path, mode_t mode) {
-    (void)path;
     (void)mode;
-    return 0; /* Pretend success: config/save dirs are virtual here. */
+    return sagami_shim_mkdir(path);
 }
 
 int isatty(int fd) { return fd >= 0 && fd <= 2; }
 int unlink(const char* path) { return remove(path); }
-int rmdir(const char* path) {
-    (void)path;
-    return 0;
-}
+int rmdir(const char* path) { return sagami_shim_rmdir(path); }
 char* getcwd(char* buffer, size_t size) {
-    if (size < 2) {
-        return NULL;
-    }
-    buffer[0] = '/';
-    buffer[1] = '\0';
-    return buffer;
+    return sagami_shim_getcwd(buffer, size);
 }
-int chdir(const char* path) {
-    (void)path;
-    return 0;
-}
+int chdir(const char* path) { return sagami_shim_chdir(path); }

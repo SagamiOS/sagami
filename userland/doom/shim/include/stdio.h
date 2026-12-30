@@ -50,6 +50,19 @@ int putc(int c, FILE* stream);
 int putchar(int c);
 char* fgets(char* buffer, int size, FILE* stream);
 int fgetc(FILE* stream);
+int getchar(void);
+int ungetc(int c, FILE* stream);
+typedef long fpos_t;
+int fgetpos(FILE* stream, fpos_t* position);
+int fsetpos(FILE* stream, const fpos_t* position);
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
+#define BUFSIZ 4096
+int setvbuf(FILE* stream, char* buffer, int mode, size_t size);
+void setbuf(FILE* stream, char* buffer);
+FILE* tmpfile(void);
+int fileno(FILE* stream);
 int getc(FILE* stream);
 void perror(const char* text);
 

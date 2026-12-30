@@ -26,6 +26,10 @@ char* strstr(const char* haystack, const char* needle);
 char* strdup(const char* text);
 char* strndup(const char* text, size_t n);
 char* strtok(char* text, const char* delimiters);
+char* strtok_r(char* text, const char* delimiters, char** saveptr);
+char* strpbrk(const char* text, const char* accept);
+void* memmem(const void* haystack, size_t haystack_length,
+             const void* needle, size_t needle_length);
 size_t strspn(const char* text, const char* accept);
 size_t strcspn(const char* text, const char* reject);
 char* strerror(int error_number);

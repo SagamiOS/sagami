@@ -82,6 +82,76 @@ static void copy_name(char* dest, const char* src) {
     dest[i] = '\0';
 }
 
+/* Virtual directories (config/save dirs DOOM creates). Session-only,
+ * like memfiles, but stat/access/chdir answer consistently. */
+#define MAX_DIRS 16
+static char g_dirs[MAX_DIRS][NAME_CAPACITY];
+static int g_dir_count = 0;
+static char g_cwd[NAME_CAPACITY] = "/";
+
+static int is_virtual_dir(const char* path) {
+    const char* base = basename_of(path);
+    if (strcmp(path, "/") == 0 || strcmp(path, ".") == 0 ||
+        strcmp(path, "./") == 0) {
+        return 1;
+    }
+    for (int i = 0; i < g_dir_count; ++i) {
+        if (strcasecmp(g_dirs[i], base) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int sagami_shim_mkdir(const char* path) {
+    if (is_virtual_dir(path)) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (g_dir_count >= MAX_DIRS) {
+        errno = ENOSPC;
+        return -1;
+    }
+    copy_name(g_dirs[g_dir_count++], basename_of(path));
+    return 0;
+}
+
+int sagami_shim_rmdir(const char* path) {
+    const char* base = basename_of(path);
+    for (int i = 0; i < g_dir_count; ++i) {
+        if (strcasecmp(g_dirs[i], base) == 0) {
+            g_dir_count--;
+            copy_name(g_dirs[i], g_dirs[g_dir_count]);
+            return 0;
+        }
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+int sagami_shim_chdir(const char* path) {
+    if (!is_virtual_dir(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strcmp(path, "/") == 0 || strcmp(path, ".") == 0) {
+        copy_name(g_cwd, "/");
+    } else {
+        g_cwd[0] = '/';
+        copy_name(g_cwd + 1, basename_of(path));
+    }
+    return 0;
+}
+
+char* sagami_shim_getcwd(char* buffer, size_t size) {
+    if (!buffer || size <= strlen(g_cwd)) {
+        errno = ERANGE;
+        return NULL;
+    }
+    strcpy(buffer, g_cwd);
+    return buffer;
+}
+
 void sagami_libc_register_preload(const char* path, const void* data,
                                   size_t length) {
     if (g_preload_count >= MAX_PRELOADS) {
@@ -138,7 +208,8 @@ static struct memfile* find_memfile(const char* path, int create) {
 }
 
 int sagami_shim_access(const char* path) {
-    if (find_preload(path) || find_memfile(path, 0)) {
+    if (is_virtual_dir(path) || find_preload(path) ||
+        find_memfile(path, 0)) {
         return 0;
     }
     errno = ENOENT;
@@ -146,6 +217,11 @@ int sagami_shim_access(const char* path) {
 }
 
 int sagami_shim_stat(const char* path, struct stat* out) {
+    if (is_virtual_dir(path)) {
+        out->st_mode = S_IFDIR | 0755;
+        out->st_size = 0;
+        return 0;
+    }
     struct preload* preload = find_preload(path);
     if (preload) {
         out->st_mode = S_IFREG | 0444;
@@ -323,7 +399,7 @@ long ftell(FILE* stream) {
         errno = EINVAL;
         return -1;
     }
-    return (long)stream->position;
+    return (long)stream->position - (stream->pushback >= 0 ? 1 : 0);
 }
 
 int feof(FILE* stream) { return stream ? stream->eof : 0; }
@@ -385,6 +461,64 @@ int fgetc(FILE* stream) {
     return fread(&byte, 1, 1, stream) == 1 ? byte : EOF;
 }
 int getc(FILE* stream) { return fgetc(stream); }
+int getchar(void) { return fgetc(stdin); }
+
+int ungetc(int c, FILE* stream) {
+    if (!stream || c == EOF || stream->pushback >= 0) {
+        return EOF;
+    }
+    stream->pushback = c & 0xff;
+    stream->eof = 0;
+    return c;
+}
+
+int fgetpos(FILE* stream, fpos_t* position) {
+    if (!stream || !position) {
+        errno = EINVAL;
+        return -1;
+    }
+    *position = ftell(stream);
+    return 0;
+}
+
+int fsetpos(FILE* stream, const fpos_t* position) {
+    if (!stream || !position) {
+        errno = EINVAL;
+        return -1;
+    }
+    return fseek(stream, (long)*position, SEEK_SET);
+}
+
+/* Memfiles and the console are unbuffered already, so buffering
+ * requests are accepted and have nothing to change. */
+int setvbuf(FILE* stream, char* buffer, int mode, size_t size) {
+    (void)buffer;
+    (void)size;
+    if (!stream || (mode != _IOFBF && mode != _IOLBF && mode != _IONBF)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+void setbuf(FILE* stream, char* buffer) {
+    setvbuf(stream, buffer, buffer ? _IOFBF : _IONBF, BUFSIZ);
+}
+
+FILE* tmpfile(void) {
+    static int counter = 0;
+    char name[32];
+    snprintf(name, sizeof(name), ".tmpfile%d", counter++);
+    return fopen(name, "w+");
+}
+
+int fileno(FILE* stream) {
+    if (stream == stdin) return 0;
+    if (stream == stdout) return 1;
+    if (stream == stderr) return 2;
+    errno = EBADF;
+    return -1;
+}
 
 char* fgets(char* buffer, int size, FILE* stream) {
     if (size <= 0) {

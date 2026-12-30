@@ -1,7 +1,12 @@
 #pragma once
 /* Host stub: console writes go to host stdout via write(2) number 1. */
 static inline long sagami_syscall3(long n, long a, long b, long c) {
-    (void)n; (void)a; (void)b; (void)c; return -38;
+    (void)b; (void)c;
+    if (n == 1) { /* exit: leave the host process with the status */
+        long r; __asm__ volatile("syscall" : "=a"(r) : "a"(60L), "D"(a) : "rcx", "r11", "memory");
+        (void)r;
+    }
+    return -38;
 }
 static inline int sagami_write(int fd, const char* text, int length) {
     (void)fd;

@@ -15,6 +15,12 @@ double floor(double value);
 double ceil(double value);
 double pow(double base, double exponent);
 double fmod(double x, double y);
+double log(double value);
+double log10(double value);
+double exp(double value);
+double round(double value);
+double trunc(double value);
+double hypot(double x, double y);
 
 #ifdef __cplusplus
 }
