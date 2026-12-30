@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  tr a-z A-Z text  change case\n");
     print("  uniq path   drop repeated adjacent lines\n");
     print("  sort path   sort lines of a file\n");
     print("  env         show environment\n");
@@ -1025,6 +1026,8 @@ static void run_command(const char* line) {
         command_sort(line + 4);
     } else if (streq(line, "uniq") || starts_with(line, "uniq ")) {
         command_uniq(line + 4);
+    } else if (streq(line, "tr") || starts_with(line, "tr ")) {
+        command_tr(line + 2);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

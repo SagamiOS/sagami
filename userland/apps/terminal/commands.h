@@ -384,3 +384,19 @@ static void command_uniq(const char* args) {
         }
     }
 }
+
+static void command_tr(const char* args) {
+    // tr a-z A-Z text  /  tr A-Z a-z text
+    char mode[8]; char text[128];
+    split_two_args(args, mode, sizeof(mode), text, sizeof(text));
+    int upper = streq(mode, "a-z");
+    int lower = streq(mode, "A-Z");
+    if ((!upper && !lower) || text[0] == '\0') { print("usage: tr a-z A-Z text\n"); return; }
+    for (int i = 0; text[i] != '\0'; ++i) {
+        char c = text[i];
+        if (upper && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (lower && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        printn(&c, 1);
+    }
+    print("\n");
+}
