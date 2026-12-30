@@ -16,7 +16,7 @@ static int read_whole_file(const char* path, char* buffer, int capacity) {
     return total;
 }
 
-static void split_two_args(const char* args, char* first, int first_cap, char* second, int second_cap) {
+__attribute__((unused)) static void split_two_args(const char* args, char* first, int first_cap, char* second, int second_cap) {
     args = skip_spaces(args);
     int i = 0;
     while (args[i] != '\0' && args[i] != ' ' && i + 1 < first_cap) {
