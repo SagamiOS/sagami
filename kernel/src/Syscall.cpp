@@ -337,6 +337,14 @@ uintptr_t sysMkdir(SyscallRegisters& registers) {
     return static_cast<uintptr_t>(ramfsMkdir(path));
 }
 
+
+uintptr_t sysUnlink(SyscallRegisters& registers) {
+    char path[128] {};
+    if (!copyUserString(registers.rbx, path, sizeof(path))) return static_cast<uintptr_t>(-14);
+    if (!(path[0] == '/' && path[1] == 't' && path[2] == 'm' && path[3] == 'p')) return static_cast<uintptr_t>(-13);
+    return static_cast<uintptr_t>(ramfsUnlink(path));
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -410,6 +418,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Unlink)] = sysUnlink;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mkdir)] = sysMkdir;
 }
 

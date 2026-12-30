@@ -122,3 +122,7 @@ static inline int sagami_readdir(const char* path, int index, struct sagami_dir_
 static inline int sagami_mkdir(const char* path) {
     return (int)sagami_syscall3(24, (long)path, 0, 0);
 }
+
+static inline int sagami_unlink(const char* path) {
+    return (int)sagami_syscall3(25, (long)path, 0, 0);
+}
