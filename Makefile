@@ -113,6 +113,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/InitProcess.cpp \
 	kernel/src/InputDevice.cpp \
 	kernel/src/InputQueue.cpp \
+	kernel/src/MaterialIcon.cpp \
 	kernel/src/Memory.cpp \
 	kernel/src/MemoryObject.cpp \
 	kernel/src/Paging.cpp \
@@ -124,6 +125,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Scheduler.cpp \
 	kernel/src/Serial.cpp \
 	kernel/src/Smp.cpp \
+	kernel/src/SvgPath.cpp \
 	kernel/src/Syscall.cpp \
 	kernel/src/UserAccess.cpp \
 	kernel/src/UserMode.cpp \
