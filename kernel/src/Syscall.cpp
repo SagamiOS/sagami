@@ -384,6 +384,9 @@ uintptr_t sysAccess(SyscallRegisters& registers) {
     return 0;
 }
 
+
+uintptr_t sysGetUid(SyscallRegisters&) { return 0; }
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -457,6 +460,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::GetUid)] = sysGetUid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Access)] = sysAccess;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Dup)] = sysDup;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetPid)] = sysGetPid;

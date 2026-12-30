@@ -142,3 +142,7 @@ static inline int sagami_dup(int fd) {
 static inline int sagami_access(const char* path, int mode) {
     return (int)sagami_syscall3(29, (long)path, mode, 0);
 }
+
+static inline int sagami_getuid(void) {
+    return (int)sagami_syscall3(30, 0, 0, 0);
+}
