@@ -4,6 +4,7 @@
 // Included after commands.h so print/resolve_path/read_whole_file and
 // current_directory are available.
 
+#include "../../lib/sagami_window.h"
 #include "../../python/sagami_python.h"
 
 // Characters consumed while polling for Ctrl-C are replayed to the
@@ -161,6 +162,59 @@ static int python_list_dir(void* ctx, const char* path, char* buffer, int capaci
     return 0;
 }
 
+// GUI window backing the tkinter module: one client window presented
+// through the desktop compositor (see userland/lib/sagami_window.h).
+static sagami_window_t python_window;
+static int python_window_open;
+
+static int python_gui_open(void* ctx, int width, int height,
+                           const char* title, unsigned int** pixels) {
+    (void)ctx;
+    if (python_window_open) {
+        sagami_window_close(&python_window);
+        python_window_open = 0;
+    }
+    if (sagami_window_open(&python_window, (unsigned int)width,
+                           (unsigned int)height, title) != 0) {
+        return -1;
+    }
+    python_window_open = 1;
+    *pixels = python_window.pixels;
+    return 0;
+}
+
+static int python_gui_present(void* ctx) {
+    (void)ctx;
+    if (!python_window_open) return -1;
+    return sagami_window_present(&python_window);
+}
+
+static void python_gui_set_title(void* ctx, const char* title) {
+    (void)ctx;
+    if (python_window_open) sagami_window_set_title(&python_window, title);
+}
+
+static void python_gui_close(void* ctx) {
+    (void)ctx;
+    if (python_window_open) {
+        sagami_window_close(&python_window);
+        python_window_open = 0;
+    }
+}
+
+static int python_gui_poll(void* ctx, struct PyGuiEvent* event) {
+    (void)ctx;
+    if (!python_window_open) return 0;
+    struct sagami_window_event record;
+    if (!sagami_window_poll_event(&python_window, &record)) return 0;
+    event->type = (int)record.type;
+    event->code = record.code;
+    event->x = record.x;
+    event->y = record.y;
+    event->buttons = (int)record.buttons;
+    return 1;
+}
+
 static struct PyPlatform python_platform = {
     .ctx = (void*)0,
     .write_text = python_write,
@@ -174,6 +228,11 @@ static struct PyPlatform python_platform = {
     .sleep_ms = python_sleep_ms,
     .cwd = (const char*)0, // set from current_directory per invocation
     .list_dir = python_list_dir,
+    .gui_open = python_gui_open,
+    .gui_present = python_gui_present,
+    .gui_set_title = python_gui_set_title,
+    .gui_close = python_gui_close,
+    .gui_poll = python_gui_poll,
 };
 
 static const char* const python_demo_source =
@@ -196,6 +255,32 @@ static const char* const python_demo_source =
     "    n += 1\n"
     "    if n % 2 == 0:\n"
     "        print(n, 'is even')\n";
+
+static const char* const python_gui_demo_source =
+    "import tkinter as tk\n"
+    "from tkinter import messagebox\n"
+    "root = tk.Tk()\n"
+    "root.title('Python GUI Demo')\n"
+    "root.geometry('460x360')\n"
+    "count = tk.IntVar(value=0)\n"
+    "name = tk.StringVar(value='SagamiOS')\n"
+    "tk.Label(root, text='tkinter on SagamiOS', font=('TkDefaultFont', 14)).pack(pady=12)\n"
+    "tk.Label(root, textvariable=count).pack()\n"
+    "def inc():\n"
+    "    count.set(count.get() + 1)\n"
+    "tk.Button(root, text='Increment', command=inc, width=18).pack(pady=6)\n"
+    "entry = tk.Entry(root, textvariable=name, width=24)\n"
+    "entry.pack(pady=6)\n"
+    "def greet():\n"
+    "    messagebox.showinfo('Hello', 'Hello, ' + name.get() + '!')\n"
+    "tk.Button(root, text='Greet', command=greet, width=18).pack(pady=6)\n"
+    "canvas = tk.Canvas(root, width=220, height=70, bg='white')\n"
+    "canvas.pack(pady=8)\n"
+    "canvas.create_rectangle(10, 10, 90, 60, fill='blue', outline='navy')\n"
+    "canvas.create_oval(110, 10, 170, 60, fill='red', outline='maroon')\n"
+    "canvas.create_line(180, 60, 215, 15, fill='green', width=3)\n"
+    "tk.Button(root, text='Quit', command=root.destroy, width=18).pack(pady=6)\n"
+    "root.mainloop()\n";
 
 // The user stack is only a few pages, far too small for a recursive
 // tree-walking interpreter, so Python runs on its own static stack.
@@ -261,6 +346,7 @@ static void command_python_usage(void) {
     print("       python script.py      run a script (e.g. /tmp/hello.py)\n");
     print("       python -c \"code\"      run a one-liner\n");
     print("       python --demo         run the built-in demo\n");
+    print("       python --gui-demo     run the tkinter GUI demo\n");
     print("       python --version      show version\n");
 }
 
@@ -279,6 +365,11 @@ static void command_python(const char* args) {
     }
     if (streq(args, "--help") || streq(args, "-h")) {
         command_python_usage();
+        return;
+    }
+    if (streq(args, "--gui-demo")) {
+        python_run_job(1, python_gui_demo_source, "<gui-demo>",
+                       (const char* const*)0, 0);
         return;
     }
     if (streq(args, "--demo")) {
