@@ -134,6 +134,15 @@ struct W32Window {
     int edit_modified;  // EM_GETMODIFY / EM_SETMODIFY
     int edit_limit;     // EM_SETLIMITTEXT (0 = capacity)
     int edit_scroll_line; // first visible line (multiline EDIT)
+    int edit_scroll_x;    // horizontal scroll px (single-line EDIT)
+    // Font set through WM_SETFONT (0 height = system default 15).
+    // The handle is kept so WM_GETFONT returns what was set; the
+    // metrics are copied so deleting the HFONT cannot dangle.
+    void* font_handle;
+    int font_height;
+    int font_weight;
+    int font_italic;
+    int font_underline;
 };
 
 struct W32Class {
@@ -289,6 +298,26 @@ static int w32_screen_probed;
 static int w32_hover_control = -1;
 static int w32_press_control = -1;
 static int w32_mouse_x, w32_mouse_y, w32_mouse_buttons;
+// Application caret (CreateCaret): one per thread, like Windows.
+// EDIT controls draw their own insertion caret; this is for
+// windows that manage a caret themselves.
+static int w32_caret_window = -1;
+static int w32_caret_x, w32_caret_y;
+static int w32_caret_w = 1, w32_caret_h = 16;
+static int w32_caret_shown;   // ShowCaret/HideCaret nesting count
+static int w32_caret_blink_ms = 530; // Windows default
+static long w32_caret_epoch_ms;      // last activity: blink phase 0
+static int w32_edit_drag_window = -1; // EDIT drag-selection owner
+static int w32_edit_drag_anchor;      // selection anchor offset
+static void w32_caret_touch(void) {
+    w32_caret_epoch_ms = sagami_clock_ms();
+}
+static int w32_caret_blink_visible(void) {
+    if (w32_caret_blink_ms <= 0) return 1;
+    long phase = (sagami_clock_ms() - w32_caret_epoch_ms) /
+                 w32_caret_blink_ms;
+    return (phase & 1) == 0;
+}
 // Modifier state for GetKeyState: the desktop delivers press-only
 // key events, so a Ctrl+letter event marks Control down until the
 // next plain key event (enough for TranslateAccelerator, which
@@ -715,17 +744,6 @@ static void w32_ellipse(struct W32Canvas* c, int x, int y, int w, int h,
         }
     }
 }
-static int w32_text_width(const char* text, int length) {
-    if (length < 0) length = w32_strlen(text);
-    int width = 0;
-    for (int i = 0; i < length;) {
-        int len = w32_text_char_len(text, i, length - i);
-        width += sagami_font_codepoint_advance(
-            w32_text_codepoint(text, i, len));
-        i += len;
-    }
-    return width;
-}
 // Area-averaged glyph alpha for one destination pixel. The baked
 // glyphs are 17 px tall but most Win32 text is drawn at 15 px;
 // nearest-neighbour sampling dropped whole source rows/columns and
@@ -760,37 +778,163 @@ static int w32_glyph_alpha(w32_u32 ch, int row, int col,
     int lifted = 255 - (255 - alpha) * (255 - alpha) / 255;
     return (alpha + lifted) / 2;
 }
-// Draw text; scale is font height in px (17 = native).
-static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
-                          int length, w32_u32 color, int font_height) {
+// Font height in px, clamped to what the baked glyphs can be
+// scaled to without turning into mush or eating the frame.
+static int w32_font_height_clamp(int font_height) {
+    if (font_height <= 0) return 15;
+    if (font_height < 6) return 6;
+    if (font_height > 96) return 96;
+    return font_height;
+}
+// Advance of one character at a font height. Width measurement
+// and drawing share this exact rounding, so caret and selection
+// positions land on the glyphs that were actually drawn at any
+// scale (the old whole-string rounding drifted by a pixel or
+// two on long lines).
+static int w32_char_advance_scaled(w32_u32 ch, int font_height) {
+    int adv = (sagami_font_codepoint_advance(ch) * font_height + 8) / 17;
+    return adv < 1 ? 1 : adv;
+}
+// Draw text; scale is font height in px (17 = native). Bold is a
+// second strike one pixel right (the same trick the menu default
+// item uses), italic shears each row, underline/strikeout draw
+// rules under/through the text.
+static void w32_draw_text_ex(struct W32Canvas* c, int x, int y,
+                             const char* text, int length,
+                             w32_u32 color, int font_height, int bold,
+                             int italic, int underline) {
     if (length < 0) length = w32_strlen(text);
-    if (font_height <= 0) font_height = 17;
+    font_height = w32_font_height_clamp(font_height);
     int cx = x;
     for (int i = 0; i < length;) {
         int len = w32_text_char_len(text, i, length - i);
         w32_u32 ch = w32_text_codepoint(text, i, len);
         i += len;
-        int adv = (sagami_font_codepoint_advance(ch) * font_height + 8) / 17;
-        if (adv < 1) adv = 1;
+        int adv = w32_char_advance_scaled(ch, font_height);
         int gw = (SAGAMI_FONT_WIDTH * font_height + 8) / 17;
         if (gw < 1) gw = 1;
-        for (int row = 0; row < font_height; ++row) {
-            for (int col = 0; col < gw; ++col) {
-                int alpha = w32_glyph_alpha(ch, row, col, font_height, gw);
-                if (!alpha) continue;
-                w32_u32 colr = (color & 0x00FFFFFFu) |
-                               ((w32_u32)(alpha * (int)(color >> 24) / 255)
-                                << 24);
-                w32_canvas_put(c, cx + col, y + row, colr);
+        for (int strike = 0; strike < (bold ? 2 : 1); ++strike) {
+            for (int row = 0; row < font_height; ++row) {
+                int shear = italic
+                                ? (font_height - row) * font_height / 68
+                                : 0;
+                for (int col = 0; col < gw; ++col) {
+                    int alpha =
+                        w32_glyph_alpha(ch, row, col, font_height, gw);
+                    if (!alpha) continue;
+                    w32_u32 colr =
+                        (color & 0x00FFFFFFu) |
+                        ((w32_u32)(alpha * (int)(color >> 24) / 255)
+                         << 24);
+                    w32_canvas_put(c, cx + strike + shear + col,
+                                   y + row, colr);
+                }
             }
         }
         cx += adv;
     }
+    if (underline && cx > x) {
+        int uy = y + font_height - 1;
+        w32_fill_rect(c, x, uy, cx - x, font_height >= 24 ? 2 : 1,
+                      color);
+    }
+}
+static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
+                          int length, w32_u32 color, int font_height) {
+    w32_draw_text_ex(c, x, y, text, length, color, font_height, 0, 0, 0);
 }
 static int w32_text_width_scaled(const char* text, int length,
                                  int font_height) {
-    if (font_height <= 0) font_height = 17;
-    return (w32_text_width(text, length) * font_height + 8) / 17;
+    if (length < 0) length = w32_strlen(text);
+    font_height = w32_font_height_clamp(font_height);
+    int width = 0;
+    for (int i = 0; i < length;) {
+        int len = w32_text_char_len(text, i, length - i);
+        width += w32_char_advance_scaled(
+            w32_text_codepoint(text, i, len), font_height);
+        i += len;
+    }
+    return width;
+}
+// EDIT metrics from the window's WM_SETFONT font.
+static int w32_edit_font_height(struct W32Window* win) {
+    return w32_font_height_clamp(win ? win->font_height : 0);
+}
+static int w32_edit_line_height(struct W32Window* win) {
+    return w32_edit_font_height(win) + 2;
+}
+// Client coordinates of a character index in a multiline EDIT
+// (x/y relative to the control, honouring the scroll line).
+static void w32_edit_pos_from_char(struct W32Window* win, int index,
+                                   int* out_x, int* out_y) {
+    int fh = w32_edit_font_height(win);
+    int length = w32_strlen(win->text);
+    if (index < 0) index = 0;
+    if (index > length) index = length;
+    int line = 0, line_start = 0;
+    for (int i = 0; i < index; ++i) {
+        if (win->text[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    *out_x = 4 + w32_text_width_scaled(win->text + line_start,
+                                       index - line_start, fh);
+    *out_y = 3 + (line - win->edit_scroll_line) *
+                     w32_edit_line_height(win);
+}
+// Character index nearest to a point in an EDIT control, the
+// inverse of the layout above: the line is chosen by y, then
+// the character whose midpoint the x has passed (so clicking
+// the right half of a glyph places the caret after it, like
+// Windows). Returns a byte offset into the stored text.
+static int w32_edit_char_from_point(struct W32Window* win, int px,
+                                    int py) {
+    int fh = w32_edit_font_height(win);
+    int length = w32_strlen(win->text);
+    if (!(win->style & 0x0004u)) { // single-line
+        int target = px - 4 + win->edit_scroll_x;
+        int x = 0;
+        for (int i = 0; i < length;) {
+            int len = w32_text_char_len(win->text, i, length - i);
+            int adv = w32_char_advance_scaled(
+                w32_text_codepoint(win->text, i, len), fh);
+            if (target < x + adv / 2) return i;
+            x += adv;
+            i += len;
+        }
+        return length;
+    }
+    int want_line = win->edit_scroll_line +
+                    (py - 3) / w32_edit_line_height(win);
+    if (py < 3) want_line = win->edit_scroll_line;
+    if (want_line < 0) want_line = 0;
+    int line = 0, start = 0;
+    while (line < want_line) {
+        int i = start;
+        while (win->text[i] && win->text[i] != '\n') ++i;
+        if (!win->text[i]) {
+            start = i;
+            break;
+        }
+        start = i + 1;
+        ++line;
+    }
+    int target = px - 4;
+    int x = 0;
+    for (int i = start; win->text[i] && win->text[i] != '\n';) {
+        if (win->text[i] == '\r' && win->text[i + 1] == '\n') break;
+        int len = w32_text_char_len(win->text, i, length - i);
+        int adv = w32_char_advance_scaled(
+            w32_text_codepoint(win->text, i, len), fh);
+        if (target < x + adv / 2) return i;
+        x += adv;
+        i += len;
+    }
+    int end = start;
+    while (win->text[end] && win->text[end] != '\n') ++end;
+    if (end > start && win->text[end - 1] == '\r') --end;
+    return end;
 }
 
 // Clipboard text (CF_TEXT / CF_UNICODETEXT share one UTF-8 store,
@@ -1834,16 +1978,44 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
             masked[n] = '\0';
             shown = masked;
         }
+        int fh = w32_edit_font_height(win);
+        int line_h = w32_edit_line_height(win);
+        int bold = win->font_weight >= 600;
+        int sel_lo = win->edit_sel_start < win->edit_sel_end
+                         ? win->edit_sel_start
+                         : win->edit_sel_end;
+        int sel_hi = win->edit_sel_start < win->edit_sel_end
+                         ? win->edit_sel_end
+                         : win->edit_sel_start;
+        // SetWindowText can shrink the text under a stale
+        // selection; clamp before measuring or drawing.
+        {
+            int text_len = w32_strlen(shown);
+            if (sel_lo < 0) sel_lo = 0;
+            if (sel_lo > text_len) sel_lo = text_len;
+            if (sel_hi < sel_lo) sel_hi = sel_lo;
+            if (sel_hi > text_len) sel_hi = text_len;
+            if (win->edit_sel_end > text_len)
+                win->edit_sel_end = text_len;
+            if (win->edit_sel_start > text_len)
+                win->edit_sel_start = text_len;
+        }
+        int caret_w = fh >= 24 ? 2 : 1;
+        int caret_on = w32_focus_index == index && win->enabled &&
+                       w32_caret_blink_visible();
+        // Clip text to the control interior so a large font or a
+        // long line never paints over the frame or neighbours.
+        struct W32Canvas inner = *c;
+        if (inner.clip_x0 < x + 1) inner.clip_x0 = x + 1;
+        if (inner.clip_y0 < y + 1) inner.clip_y0 = y + 1;
+        if (inner.clip_x1 > x + win->w - 1)
+            inner.clip_x1 = x + win->w - 1;
+        if (inner.clip_y1 > y + win->h - 1)
+            inner.clip_y1 = y + win->h - 1;
         if (win->style & 0x0004u) { // ES_MULTILINE: draw lines
             int ly = y + 3;
             const char* p = shown;
             int line_no = 0;
-            int sel_lo = win->edit_sel_start < win->edit_sel_end
-                             ? win->edit_sel_start
-                             : win->edit_sel_end;
-            int sel_hi = win->edit_sel_start < win->edit_sel_end
-                             ? win->edit_sel_end
-                             : win->edit_sel_start;
             while (1) {
                 int len = 0;
                 while (p[len] && p[len] != '\n') ++len;
@@ -1851,54 +2023,96 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
                 if (len > 0 && p[len - 1] == '\r') --len;
                 int line_start = (int)(p - shown);
                 if (line_no >= win->edit_scroll_line &&
-                    ly + 15 < y + win->h) {
-                    // Selection highlight behind the text.
+                    ly + fh <= y + win->h - 1) {
                     int from = sel_lo > line_start ? sel_lo : line_start;
                     int to = sel_hi < line_start + len
                                  ? sel_hi
                                  : line_start + len;
-                    if (to > from) {
+                    if (to > from || (sel_hi > sel_lo &&
+                                      sel_lo <= line_start + len &&
+                                      sel_hi > line_start + len)) {
                         int hx = x + 4 + w32_text_width_scaled(
-                                             p, from - line_start, 15);
+                                             p, from - line_start, fh);
                         int hw = w32_text_width_scaled(
-                            p + (from - line_start), to - from, 15);
-                        w32_fill_rect(c, hx, ly, hw, 16,
+                            p + (from - line_start), to - from, fh);
+                        // A selection that includes the newline
+                        // highlights a little past the line end,
+                        // like Windows.
+                        if (sel_hi > line_start + len) hw += fh / 2;
+                        w32_fill_rect(&inner, hx, ly - 1, hw, line_h,
                                       w32_colorref(w32_sys_color(13)));
-                        w32_draw_text(c, x + 4, ly, p, len,
-                                      w32_rgb(0, 0, 0), 15);
-                        w32_draw_text(c, hx, ly, p + (from - line_start),
-                                      to - from, w32_rgb(255, 255, 255),
-                                      15);
+                        w32_draw_text_ex(&inner, x + 4, ly, p, len,
+                                         w32_rgb(0, 0, 0), fh, bold,
+                                         win->font_italic,
+                                         win->font_underline);
+                        if (to > from)
+                            w32_draw_text_ex(
+                                &inner, hx, ly,
+                                p + (from - line_start), to - from,
+                                w32_rgb(255, 255, 255), fh, bold,
+                                win->font_italic, win->font_underline);
                     } else {
-                        w32_draw_text(c, x + 4, ly, p, len,
-                                      w32_rgb(0, 0, 0), 15);
+                        w32_draw_text_ex(&inner, x + 4, ly, p, len,
+                                         w32_rgb(0, 0, 0), fh, bold,
+                                         win->font_italic,
+                                         win->font_underline);
                     }
-                    if (w32_focus_index == index &&
-                        sel_lo == sel_hi &&
-                        sel_lo >= line_start &&
-                        sel_lo <= line_start + len) {
+                    // Insertion caret at the active end of the
+                    // selection (edit_sel_end), blinking.
+                    if (caret_on &&
+                        win->edit_sel_end >= line_start &&
+                        win->edit_sel_end <= line_start + len) {
                         int caret_x =
-                            x + 4 + w32_text_width_scaled(
-                                        p, sel_lo - line_start, 15);
-                        w32_fill_rect(c, caret_x, ly, 1, 16,
+                            x + 4 +
+                            w32_text_width_scaled(
+                                p, win->edit_sel_end - line_start, fh);
+                        w32_fill_rect(&inner, caret_x, ly, caret_w, fh,
                                       w32_rgb(0, 0, 0));
                     }
-                    ly += 17;
+                    ly += line_h;
                 }
                 if (!p[raw_len]) break;
                 p += raw_len + 1;
                 ++line_no;
             }
         } else {
-            w32_draw_text(c, x + 4, y + (win->h - 15) / 2, shown, -1,
-                          win->enabled ? w32_rgb(0, 0, 0)
-                                       : w32_rgb(109, 109, 109),
-                          15);
-            if (w32_focus_index == index) {
-                int caret_x = x + 4 + w32_text_width_scaled(shown, -1, 15);
-                w32_fill_rect(c, caret_x, y + 3, 1, win->h - 6,
-                              w32_rgb(0, 0, 0));
+            int ty = y + (win->h - fh) / 2;
+            if (ty < y + 1) ty = y + 1;
+            int text_w = w32_text_width_scaled(shown, -1, fh);
+            int caret_px = w32_text_width_scaled(
+                shown, win->edit_sel_end, fh);
+            // Keep the caret in view by scrolling horizontally.
+            int avail = win->w - 9;
+            if (avail < 1) avail = 1;
+            if (caret_px - win->edit_scroll_x > avail)
+                win->edit_scroll_x = caret_px - avail;
+            if (caret_px - win->edit_scroll_x < 0)
+                win->edit_scroll_x = caret_px;
+            if (win->edit_scroll_x > text_w) win->edit_scroll_x = text_w;
+            if (win->edit_scroll_x < 0) win->edit_scroll_x = 0;
+            int tx = x + 4 - win->edit_scroll_x;
+            if (sel_hi > sel_lo) {
+                int hx = tx + w32_text_width_scaled(shown, sel_lo, fh);
+                int hw = w32_text_width_scaled(shown + sel_lo,
+                                               sel_hi - sel_lo, fh);
+                w32_fill_rect(&inner, hx, ty - 1, hw, line_h,
+                              w32_colorref(w32_sys_color(13)));
             }
+            w32_draw_text_ex(&inner, tx, ty, shown, -1,
+                             win->enabled ? w32_rgb(0, 0, 0)
+                                          : w32_rgb(109, 109, 109),
+                             fh, bold, win->font_italic,
+                             win->font_underline);
+            if (sel_hi > sel_lo)
+                w32_draw_text_ex(&inner,
+                                 tx + w32_text_width_scaled(shown, sel_lo,
+                                                            fh),
+                                 ty, shown + sel_lo, sel_hi - sel_lo,
+                                 w32_rgb(255, 255, 255), fh, bold,
+                                 win->font_italic, win->font_underline);
+            if (caret_on)
+                w32_fill_rect(&inner, tx + caret_px, ty, caret_w, fh,
+                              w32_rgb(0, 0, 0));
         }
         break;
     }
@@ -2059,6 +2273,23 @@ static void w32_render_controls_for(int index) {
                             (top->style & 0x00010000u) != 0);
     w32_draw_caption_button(&c, index, 2,
                             (top->style & 0x00080000u) != 0);
+    // Application caret (CreateCaret/ShowCaret), in the client
+    // coordinates of its window, blinking like the EDIT caret.
+    if (w32_caret_window >= 0 && w32_caret_shown > 0 &&
+        w32_caret_blink_visible() &&
+        w32_top_ancestor(w32_caret_window) == index) {
+        struct W32Window* cw = w32_win(w32_caret_window);
+        if (cw && cw->control_kind != W32_CTRL_EDIT) {
+            int cx = ox + w32_caret_x, cy = oy + w32_caret_y;
+            if (cw->parent >= 0) {
+                cx += cw->x;
+                cy += cw->y;
+            }
+            w32_fill_rect(&c, cx, cy, w32_caret_w > 0 ? w32_caret_w : 1,
+                          w32_caret_h > 0 ? w32_caret_h : 16,
+                          w32_rgb(0, 0, 0));
+        }
+    }
 }
 
 // ---- taskbar strip (restore UI for minimized windows) --------------

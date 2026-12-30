@@ -466,6 +466,10 @@ static void w32_reset_runtime(void) {
     w32_press_caption = -1;
     w32_hover_control = -1;
     w32_press_control = -1;
+    w32_caret_window = -1;
+    w32_caret_shown = 0;
+    w32_caret_blink_ms = 530;
+    w32_edit_drag_window = -1;
     w32_quit = 0;
     w32_quit_code = 0;
     w32_last_error = 0;

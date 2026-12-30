@@ -67,6 +67,9 @@ struct W32GdiObject {
     int stock;        // stock object: DeleteObject is a no-op
     int x, y;         // region origin (width/height hold the size)
     int shape;        // region shape: 0 rect, 1 ellipse
+    int italic;       // font: italic / underline / strikeout
+    int underline;
+    int strikeout;
 };
 #define W32_MAX_GDI 128
 static struct W32GdiObject w32_gdi[W32_MAX_GDI];
@@ -114,6 +117,9 @@ static int w32_gdi_new(int kind) {
             o->x = 0;
             o->y = 0;
             o->shape = 0;
+            o->italic = 0;
+            o->underline = 0;
+            o->strikeout = 0;
             return i;
         }
     }
@@ -264,13 +270,18 @@ static W32_API void* w32_CreateFontA(int height, int width, int esc,
                                      w32_u32 charset, w32_u32 out_prec,
                                      w32_u32 clip_prec, w32_u32 quality,
                                      w32_u32 pitch_family, const char* face) {
-    (void)width; (void)esc; (void)orient; (void)italic; (void)underline;
-    (void)strike; (void)charset; (void)out_prec; (void)clip_prec;
+    (void)width; (void)esc; (void)orient;
+    (void)charset; (void)out_prec; (void)clip_prec;
     (void)quality; (void)pitch_family; (void)face;
     int i = w32_gdi_new(W32_GDI_FONT);
     if (i < 0) return (void*)0;
-    w32_gdi[i].height = height;
+    // Negative height is the em height, positive the cell
+    // height; both become the drawn glyph height here.
+    w32_gdi[i].height = height < 0 ? -height : height;
     w32_gdi[i].style = weight;
+    w32_gdi[i].italic = italic != 0;
+    w32_gdi[i].underline = underline != 0;
+    w32_gdi[i].strikeout = strike != 0;
     return w32_gdi_handle(W32_GDI_FONT, i);
 }
 struct W32LogFontA {
@@ -282,8 +293,12 @@ struct W32LogFontA {
 };
 static W32_API void* w32_CreateFontIndirectA(const struct W32LogFontA* lf) {
     if (!lf) return (void*)0;
-    return w32_CreateFontA(lf->height, lf->width, 0, 0, lf->weight, 0, 0, 0,
-                           0, 0, 0, 0, 0, lf->face_name);
+    return w32_CreateFontA(lf->height, lf->width, lf->escapement,
+                           lf->orientation, lf->weight, lf->italic,
+                           lf->underline, lf->strikeout, lf->charset,
+                           lf->out_precision, lf->clip_precision,
+                           lf->quality, lf->pitch_and_family,
+                           lf->face_name);
 }
 static W32_API void* w32_CreateBitmap(int w, int h, w32_u32 planes,
                                       w32_u32 bpp, const void* bits) {
@@ -451,20 +466,35 @@ static W32_API int w32_TextOutA(void* hdc, int x, int y, const char* text,
         int tw = w32_text_width_scaled(text, length, fh);
         w32_fill_rect(&c, x, y, tw, fh, w32_colorref(dc->bk_color));
     }
-    w32_draw_text(&c, x, y, text, length, w32_colorref(dc->text_color), fh);
+    {
+        int bold = 0, italic = 0, underline = 0;
+        if (dc->font >= 0) {
+            bold = w32_gdi[dc->font].style >= 600;
+            italic = w32_gdi[dc->font].italic;
+            underline = w32_gdi[dc->font].underline;
+        }
+        w32_draw_text_ex(&c, x, y, text, length,
+                         w32_colorref(dc->text_color), fh, bold, italic,
+                         underline);
+    }
     dc->cur_x = x + w32_text_width_scaled(text, length, fh);
     dc->cur_y = y;
     return 1;
 }
 static W32_API int w32_TextOutW(void* hdc, int x, int y,
                                 const unsigned short* text, int length) {
-    char buf[512];
+    // UTF-16 to UTF-8 so kana/fullwidth glyphs render instead
+    // of '?'. w32_copy_wstr needs a NUL-terminated source, so
+    // copy the requested span first.
+    unsigned short wide[256];
+    char buf[768];
+    if (!text) return 0;
     if (length < 0) length = w32_wstrlen(text);
-    if (length > 500) length = 500;
-    for (int i = 0; i < length; ++i)
-        buf[i] = text[i] < 128 ? (char)text[i] : '?';
-    buf[length] = '\0';
-    return w32_TextOutA(hdc, x, y, buf, length);
+    if (length > 255) length = 255;
+    for (int i = 0; i < length; ++i) wide[i] = text[i];
+    wide[length] = 0;
+    w32_copy_wstr(buf, (int)sizeof(buf), wide);
+    return w32_TextOutA(hdc, x, y, buf, -1);
 }
 static W32_API int w32_ExtTextOutA(void* hdc, int x, int y, w32_u32 options,
                                    const void* rect, const char* text,
@@ -482,6 +512,19 @@ static W32_API int w32_GetTextExtentPoint32A(void* hdc, const char* text,
     size->cx = w32_text_width_scaled(text, length, fh);
     size->cy = fh;
     return 1;
+}
+static W32_API int w32_GetTextExtentPoint32W(
+    void* hdc, const unsigned short* text, int length,
+    struct W32Size* size) {
+    unsigned short wide[256];
+    char buf[768];
+    if (!text || !size) return 0;
+    if (length < 0) length = w32_wstrlen(text);
+    if (length > 255) length = 255;
+    for (int i = 0; i < length; ++i) wide[i] = text[i];
+    wide[length] = 0;
+    w32_copy_wstr(buf, (int)sizeof(buf), wide);
+    return w32_GetTextExtentPoint32A(hdc, buf, -1, size);
 }
 static W32_API int w32_Rectangle(void* hdc, int left, int top, int right,
                                  int bottom) {
@@ -846,9 +889,22 @@ static W32_API int w32_GetTextMetricsA(void* hdc,
     tm->height = fh;
     tm->ascent = fh * 4 / 5;
     tm->descent = fh - tm->ascent;
-    tm->ave_char_width = fh / 2;
-    tm->max_char_width = fh;
-    tm->weight = 400;
+    tm->internal_leading = fh / 8;
+    tm->external_leading = 2;
+    // Measured from the baked glyphs at this scale, so layout
+    // code that trusts TEXTMETRIC agrees with what is drawn.
+    tm->ave_char_width = w32_text_width_scaled("abcdefghijklmnopqrstuvwxyz"
+                                               "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                                               52, fh) / 52;
+    tm->max_char_width = w32_char_advance_scaled(0x3042, fh);
+    tm->weight = dc && dc->font >= 0 && w32_gdi[dc->font].style > 0
+                     ? w32_gdi[dc->font].style
+                     : 400;
+    tm->italic = dc && dc->font >= 0 ? w32_gdi[dc->font].italic : 0;
+    tm->underlined =
+        dc && dc->font >= 0 ? w32_gdi[dc->font].underline : 0;
+    tm->struck_out =
+        dc && dc->font >= 0 ? w32_gdi[dc->font].strikeout : 0;
     tm->first_char = 32;
     tm->last_char = 126;
     tm->default_char = '?';
