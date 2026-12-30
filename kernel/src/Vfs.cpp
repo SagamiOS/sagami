@@ -102,6 +102,41 @@ const FileOps g_random_ops {.read = randomRead, .write = randomWrite, .poll = ra
 File g_dev_random {.ops = &g_random_ops};
 File g_dev_urandom {.ops = &g_random_ops};
 
+struct RtcSlot { File file; char text[32]; uint32_t length = 0; uint32_t offset = 0; bool used = false; };
+RtcSlot g_rtc_slots[4];
+int32_t rtcRead(File& file, char* buffer, uint32_t length) {
+    auto* slot = static_cast<RtcSlot*>(file.private_data);
+    if (slot == nullptr) return -14;
+    uint32_t count = 0;
+    while (count < length && slot->offset < slot->length) buffer[count++] = slot->text[slot->offset++];
+    return static_cast<int32_t>(count);
+}
+int32_t rtcClose(File& file) {
+    auto* slot = static_cast<RtcSlot*>(file.private_data);
+    if (slot != nullptr) slot->used = false;
+    return 0;
+}
+const FileOps g_rtc_ops {.read = rtcRead, .close = rtcClose};
+File* openRtcFile() {
+    for (auto& slot : g_rtc_slots) {
+        if (!slot.used) {
+            slot = {};
+            slot.used = true;
+            formatDateTime(readRtcDateTime(), slot.text, sizeof(slot.text) - 2);
+            uint32_t len = 0;
+            while (slot.text[len] != '\0') ++len;
+            slot.text[len++] = '\n';
+            slot.text[len] = '\0';
+            slot.length = len;
+            slot.file.ops = &g_rtc_ops;
+            slot.file.private_data = &slot;
+            slot.file.close_on_close = true;
+            return &slot.file;
+        }
+    }
+    return nullptr;
+}
+
 
 
 struct RegisteredDevice {
@@ -526,8 +561,11 @@ File* vfsOpen(const char* path, uint32_t) {
     if (stringEquals(path, "/doom.wad")) {
         return openWadFile();
     }
-    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio")) {
+    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio") || stringEquals(path, "/dev/rtc")) {
         return audioOpenDsp();
+    }
+    if (stringEquals(path, "/dev/rtc")) {
+        return openRtcFile();
     }
     if (stringEquals(path, "/dev/mixer")) {
         return createAudioFile();
@@ -742,7 +780,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     }
 
     const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
-    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full", "random", "urandom", "tty"};
+    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full", "random", "urandom", "tty", "rtc"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd", "os-release", "passwd", "group", "hostname", "shells"};
     const char* home_names[] = {"local", "guest"};
