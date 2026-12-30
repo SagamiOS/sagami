@@ -28,6 +28,8 @@ python /tmp/foo.py a b  script arguments land in sys.argv[1:]
 python -c "print(1+1)"  run a one-liner
 python --demo           run the built-in demo script
 python --gui-demo       run the built-in tkinter GUI demo
+python --apps           list the bundled tkinter apps
+python --app NAME       run a bundled app (see below)
 python --version
 ```
 
@@ -91,8 +93,10 @@ REPL. See `examples/hello.py` for a fuller sample script.
   exp/log/log2/log10/pow/hypot/radians/degrees/gcd/factorial/isqrt/
   trunc/isfinite/isinf/isnan/fmod/copysign/prod, pi/e/tau/inf/nan),
   `sys` (argv/version/platform/maxsize/exit/stdout.write), `os`
-  (getcwd/listdir/name/sep, `os.path` join/basename/dirname/exists/
-  isfile/isdir/splitext), `time` (time/monotonic/sleep), `random`
+  (getcwd/listdir/remove/unlink/mkdir/rename/name/sep, `os.path`
+  join/basename/dirname/exists/isfile/isdir/splitext), `time`
+  (time/monotonic/sleep, plus `localtime`/`gmtime`/`strftime` from
+  the RTC; `tm_wday`/`tm_yday` are not tracked), `random`
   (seed/random/randint/randrange/choice/shuffle/uniform), `string`
   constants, and `tkinter` (see below).
 - Errors look like Python: `NameError`, `TypeError`, `IndexError`,
@@ -163,6 +167,34 @@ Not supported, honestly:
   and many fine widget options are likewise accepted without
   visual effect.
 
+## Bundled tkinter apps
+
+Five practical programs in `apps/` are embedded into the shell at
+build time (`tools/appgen.cpp` turns the `.py` files into a header;
+the `.py` files are the single source of truth):
+
+```text
+python --apps           list them
+python --app notepad    Notepad: open/save/find/word count
+python --app calculator Calculator: keypad, history in /tmp
+python --app todo       Todo: tasks persisted in /tmp/todo.txt
+python --app clock      Clock: analog/digital RTC clock, stopwatch, timer
+python --app files      PyFiles: browse/preview/create/rename/delete
+```
+
+The shell shortcuts `notepad`, `calc`, `todo`, `clock`, and
+`pyfiles` do the same. Desktop icons above the taskbar and the
+right-click menu also launch them: the desktop queues a launch
+request that the shell runs at its next prompt (no keystrokes are
+injected into a running program), and while a client window is
+already open the icon brings that window forward instead, since
+DOOM and Python GUI programs share one client frame.
+
+Honest limits: there is no file dialog, so Notepad/PyFiles use a
+path/name entry; writes only succeed under `/tmp` (ramfs, cleared
+on reboot) and failures are shown, not hidden; text is ASCII only;
+the stopwatch/timer tick once a second.
+
 ## Not supported (yet)
 
 - Generators (`yield`), `async`/`await`, `match`, metaclasses
@@ -186,7 +218,7 @@ Not supported, honestly:
   `UnboundLocalError`.
 - Unicode: strings are byte strings; `chr()` is ASCII-only and
   string methods treat bytes as characters.
-- Memory: a session allocates from a fixed 1 MiB arena with no
+- Memory: a session allocates from a fixed 8 MiB arena with no
   garbage collection. It resets when the `python` command exits;
   programs that allocate without bound end with `MemoryError`
   instead of taking the shell down. Script files are read up to
@@ -211,6 +243,7 @@ py_tk_image.h     PhotoImage/BitmapImage (PPM/PGM/PBM/XBM)
 py_tk_render.h    tkinter drawing into the client frame
 py_tk_api.h       tkinter constructors and widget methods
 py_tk_events.h    tkinter pointer/key events, timers, dialogs
+apps/             bundled tkinter apps (embedded at build time)
 examples/         sample scripts
 tests/            host-side test (run-host-test.sh)
 ```

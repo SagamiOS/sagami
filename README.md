@@ -62,7 +62,10 @@ the kernel.
   files) running an original Python 3 subset interpreter with
   classes/inheritance/`super()` and a tkinter-compatible GUI API
   (`class App(tk.Tk)`, Toplevel, Menu, Scrollbar, PhotoImage;
-  `python --gui-demo`); see `userland/python/README.md`
+  `python --gui-demo`), plus five bundled tkinter apps (Notepad,
+  Calculator, Todo, Clock, PyFiles) launchable from the desktop
+  icons, the right-click menu, or `python --app NAME`;
+  see `userland/python/README.md`
 - Linux compatibility: statically linked Linux x86-64 ELF programs
   (ET_EXEC and PIE) run under a Linux syscall personality with
   argc/argv/envp/auxv; a glibc static-PIE hello (printf/malloc/
@@ -224,6 +227,8 @@ interactive REPL, `-c` one-liners, and running script files such as
 ```text
 python --demo
 python --gui-demo
+python --apps
+python --app notepad   # or just: notepad / calc / todo / clock / pyfiles
 echo print('hello') > /tmp/hello.py
 python /tmp/hello.py
 python -c "print(sum(range(101)))"
@@ -240,6 +245,20 @@ PhotoImage, pack/grid/place, messagebox, mainloop) open in the
 desktop client window with real pointer and keyboard input.
 Generators, `async`, and the wider standard library do not;
 `userland/python/README.md` documents the exact supported range.
+
+Five practical tkinter programs are bundled in
+`userland/python/apps/` and embedded into the shell: **Notepad**
+(open/save/find/word count), **Calculator** (keypad, history saved
+to `/tmp/calc-history.txt`), **Todo** (tasks persisted in
+`/tmp/todo.txt`), **Clock** (analog/digital RTC clock, stopwatch,
+timer), and **PyFiles** (browse/preview/create/rename/delete).
+Launch them from the desktop icons above the taskbar, from the
+right-click menu, with `python --app NAME`, or with the shell
+commands `notepad`, `calc`, `todo`, `clock`, `pyfiles`. A desktop
+launch queues behind a running program and runs at the next shell
+prompt; while a client window (DOOM or a Python GUI) is open, the
+icon brings that window forward instead. Saved data lives on the
+ramfs under `/tmp`, so it is cleared on reboot.
 
 ## Linux compatibility
 
