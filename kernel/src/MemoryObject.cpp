@@ -114,7 +114,7 @@ bool retainMemoryObjectFile(File& file) {
 
 bool mapMemoryObject(MemoryObject& object, uint32_t user_address) {
     for (uint32_t i = 0; i < object.page_count; ++i) {
-        if (!mapUserPage(user_address + i * kPageSize, object.pages[i], PageWritable)) {
+        if (!mapUserPage(user_address + i * kPageSize, object.pages[i], PageWritable | PageNoExecute)) {
             return false;
         }
     }

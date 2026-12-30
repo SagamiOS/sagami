@@ -131,10 +131,10 @@ _start:
     or   $0x00000002, %eax
     mov  %eax, %cr0
 
-    /* ---- Set EFER.LME (Long Mode Enable) ---- */
+    /* ---- Set EFER.LME (Long Mode Enable) and EFER.NXE (No-Execute) ---- */
     mov  $0xC0000080, %ecx
     rdmsr
-    or   $(1 << 8), %eax
+    or   $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
     /* ---- Enable paging → activates Long Mode ---- */

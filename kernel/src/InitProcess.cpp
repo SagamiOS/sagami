@@ -78,13 +78,22 @@ void runEmbeddedInitProcess() {
                 }
             }
 
-            mapUserPage(address, page, PageWritable);
+            // ELF program flags: PF_X=1, PF_W=2. Writable pages are
+            // mapped non-executable by mapUserPage (W^X).
+            uint64_t page_flags = PageNoExecute;
+            if ((segment.flags & 0x2u) != 0) {
+                page_flags |= PageWritable;
+            }
+            if ((segment.flags & 0x1u) != 0 && (segment.flags & 0x2u) == 0) {
+                page_flags = 0; // read + execute
+            }
+            mapUserPage(address, page, page_flags);
         }
     }
 
     const uintptr_t stack_page = allocatePage();
     clearPage(reinterpret_cast<uint8_t*>(stack_page));
-    mapUserPage(kUserStackPage, stack_page, PageWritable);
+    mapUserPage(kUserStackPage, stack_page, PageWritable | PageNoExecute);
 
     serialWrite("init: setup task\n");
     uintptr_t kernel_stack_base = allocatePage();

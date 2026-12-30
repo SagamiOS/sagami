@@ -45,8 +45,8 @@ void clearPage(uint8_t* page) {
     const uint32_t program_size = static_cast<uint32_t>(userTestEnd - userTestStart);
     copyBytes(reinterpret_cast<uint8_t*>(code_page), userTestStart, program_size);
 
-    mapUserPage(kUserProgramAddress, code_page, PageWritable);
-    mapUserPage(kUserStackPage, stack_page, PageWritable);
+    mapUserPage(kUserProgramAddress, code_page, 0); // read + execute
+    mapUserPage(kUserStackPage, stack_page, PageWritable | PageNoExecute);
     serialWrite("usermode: mapped\n");
 
     UserModeContext context {

@@ -2,15 +2,27 @@
 
 #include "sagami/kernel/PhysicalMemory.hpp"
 
-namespace sagami::kernel {
+extern "C" uint8_t __text_start[];
+extern "C" uint8_t __text_end[];
+extern "C" uint8_t __rodata_start[];
+extern "C" uint8_t __rodata_end[];
 
+namespace sagami::kernel {
 namespace {
 
 constexpr uint32_t kIdentityGigabytes = 64;
 constexpr uint32_t kUserExtraTables = 33;
+// The first 16 MiB (kernel image) is mapped with 4 KiB pages so text,
+// rodata and data can carry different permissions. The rest of the
+// identity map uses 2 MiB supervisor pages, writable and non-executable.
+constexpr uint32_t kKernelSplitMegabytes = 16;
+constexpr uint64_t kPageHuge = 0x80;
+constexpr uint64_t kAddressMask = 0x000FFFFFFFFFF000ull;
+
 alignas(4096) uint64_t g_pml4[512];
 alignas(4096) uint64_t g_pdpt[512];
 alignas(4096) uint64_t g_identity_pds[kIdentityGigabytes][512];
+alignas(4096) uint64_t g_kernel_pts[kKernelSplitMegabytes / 2][512];
 alignas(4096) uint64_t g_user_page_tables[kUserExtraTables][512];
 alignas(4096) uint64_t g_user_stack_page_table[512];
 
@@ -27,46 +39,57 @@ constexpr uint32_t kMaxDeviceMappings = 16;
 DeviceMapping g_device_mappings[kMaxDeviceMappings] {};
 uint32_t g_device_mapping_count = 0;
 
-void loadPageDirectory(uintptr_t address) {
-    asm volatile("mov %0, %%cr3" : : "r"(address));
+void invalidate(uintptr_t address) {
+    if (g_paging_enabled) {
+        asm volatile("invlpg (%0)" : : "r"(address) : "memory");
+    }
+}
+
+uint64_t kernelPageFlags(uintptr_t address) {
+    const uintptr_t text_start = reinterpret_cast<uintptr_t>(__text_start);
+    const uintptr_t text_end = reinterpret_cast<uintptr_t>(__text_end);
+    const uintptr_t rodata_start = reinterpret_cast<uintptr_t>(__rodata_start);
+    const uintptr_t rodata_end = reinterpret_cast<uintptr_t>(__rodata_end);
+    if (address >= text_start && address < text_end) {
+        return PagePresent; // read + execute, not writable
+    }
+    if (address >= rodata_start && address < rodata_end) {
+        return PagePresent | PageNoExecute; // read-only
+    }
+    return PagePresent | PageWritable | PageNoExecute;
+}
+
+void installIdentityRange(uintptr_t physical_address, uintptr_t size, uint64_t extra_flags) {
+    if (physical_address == 0 || size == 0) {
+        return;
+    }
+    const uint64_t start = physical_address & ~0x1FFFFFull;
+    const uint64_t end = physical_address + size;
+    for (uint64_t addr = start; addr < end; addr += 0x200000ull) {
+        const uint64_t gb = (addr >> 30) & 0x1FF;
+        const uint64_t pd_idx = (addr >> 21) & 0x1FF;
+        if (gb >= kIdentityGigabytes) {
+            continue;
+        }
+        uint64_t& entry = g_identity_pds[gb][pd_idx];
+        if ((entry & kPageHuge) != 0) {
+            entry |= extra_flags | PageNoExecute;
+            entry &= ~PageUser;
+            invalidate(addr);
+        }
+    }
 }
 
 void installFramebufferIdentityMapping() {
-    if (g_framebuffer_physical_address == 0 || g_framebuffer_size == 0) {
-        return;
-    }
-    const uint64_t start = g_framebuffer_physical_address;
-    const uint64_t end = start + g_framebuffer_size;
-    for (uint64_t addr = (start & ~0x1FFFFFull); addr < end; addr += 0x200000ull) {
-        const uint64_t gb = (addr >> 30) & 0x1FF;
-        const uint64_t pd_idx = (addr >> 21) & 0x1FF;
-        if (gb < kIdentityGigabytes) {
-            g_identity_pds[gb][pd_idx] |= PageWriteThrough;
-            if (g_paging_enabled) {
-                asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
-            }
-        }
-    }
+    installIdentityRange(g_framebuffer_physical_address, g_framebuffer_size,
+                         PageWriteThrough);
 }
 
 void installDeviceIdentityMappings() {
     for (uint32_t i = 0; i < g_device_mapping_count; ++i) {
-        const DeviceMapping& mapping = g_device_mappings[i];
-        if (mapping.physical_address == 0 || mapping.size == 0) {
-            continue;
-        }
-        const uint64_t start = mapping.physical_address;
-        const uint64_t end = start + mapping.size;
-        for (uint64_t addr = (start & ~0x1FFFFFull); addr < end; addr += 0x200000ull) {
-            const uint64_t gb = (addr >> 30) & 0x1FF;
-            const uint64_t pd_idx = (addr >> 21) & 0x1FF;
-            if (gb < kIdentityGigabytes) {
-                g_identity_pds[gb][pd_idx] |= PageWriteThrough | PageCacheDisable;
-                if (g_paging_enabled) {
-                    asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
-                }
-            }
-        }
+        installIdentityRange(g_device_mappings[i].physical_address,
+                             g_device_mappings[i].size,
+                             PageWriteThrough | PageCacheDisable);
     }
 }
 
@@ -75,6 +98,28 @@ void initializePat() {
     asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x277));
     low = (low & 0xFFFF00FFu) | 0x0100u;
     asm volatile("wrmsr" : : "a"(low), "d"(high), "c"(0x277));
+}
+
+bool cpuHasSmep() {
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
+    if (eax < 7) {
+        return false;
+    }
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    return (ebx & (1u << 7)) != 0;
+}
+
+uint64_t* userPageTableFor(uintptr_t virtual_address) {
+    const uintptr_t pdpt_idx = (virtual_address >> 30) & 0x1FF;
+    const uintptr_t pd_idx = (virtual_address >> 21) & 0x1FF;
+    if (pdpt_idx == 1 && pd_idx < kUserExtraTables) {
+        return g_user_page_tables[pd_idx];
+    }
+    if (pdpt_idx == 2 && pd_idx == 511) {
+        return g_user_stack_page_table;
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -110,29 +155,63 @@ void initializePaging() {
         for (uint32_t t = 0; t < kUserExtraTables; ++t) {
             g_user_page_tables[t][i] = 0;
         }
+        for (uint32_t t = 0; t < kKernelSplitMegabytes / 2; ++t) {
+            g_kernel_pts[t][i] = 0;
+        }
     }
 
+    // PML4[0] must carry the user bit for the user windows below it;
+    // the PDPT and leaf entries decide what user mode can actually reach.
     g_pml4[0] = reinterpret_cast<uintptr_t>(g_pdpt) | PagePresent | PageWritable | PageUser;
 
-    constexpr uint64_t PageHuge = 0x80;
     for (uint64_t gb = 0; gb < kIdentityGigabytes; ++gb) {
-        g_pdpt[gb] = reinterpret_cast<uintptr_t>(g_identity_pds[gb]) | PagePresent | PageWritable | PageUser;
+        const bool user_window = (gb == 1 || gb == 2);
+        g_pdpt[gb] = reinterpret_cast<uintptr_t>(g_identity_pds[gb]) | PagePresent |
+                     PageWritable | (user_window ? static_cast<uint64_t>(PageUser) : 0);
         const uint64_t gb_base = gb << 30;
         for (uint64_t entry = 0; entry < 512; ++entry) {
-            g_identity_pds[gb][entry] = (gb_base + (entry << 21)) | PagePresent | PageWritable | PageHuge;
+            g_identity_pds[gb][entry] = (gb_base + (entry << 21)) | PagePresent |
+                                        PageWritable | kPageHuge | PageNoExecute;
+        }
+    }
+
+    // Kernel image: 4 KiB pages with per-section permissions (W^X).
+    for (uint32_t table = 0; table < kKernelSplitMegabytes / 2; ++table) {
+        const uintptr_t table_base = static_cast<uintptr_t>(table) * 0x200000;
+        g_identity_pds[0][table] = reinterpret_cast<uintptr_t>(g_kernel_pts[table]) |
+                                   PagePresent | PageWritable;
+        for (uint32_t entry = 0; entry < 512; ++entry) {
+            const uintptr_t address = table_base + entry * kPageSize;
+            g_kernel_pts[table][entry] = address | kernelPageFlags(address);
         }
     }
 
     for (uint32_t i = 0; i < kUserExtraTables; ++i) {
-        g_identity_pds[1][i] = reinterpret_cast<uintptr_t>(g_user_page_tables[i]) | PagePresent | PageWritable | PageUser;
+        g_identity_pds[1][i] = reinterpret_cast<uintptr_t>(g_user_page_tables[i]) |
+                               PagePresent | PageWritable | PageUser;
     }
-    g_identity_pds[2][511] = reinterpret_cast<uintptr_t>(g_user_stack_page_table) | PagePresent | PageWritable | PageUser;
+    g_identity_pds[2][511] = reinterpret_cast<uintptr_t>(g_user_stack_page_table) |
+                             PagePresent | PageWritable | PageUser;
 
     installFramebufferIdentityMapping();
     installDeviceIdentityMappings();
 
-    loadPageDirectory(reinterpret_cast<uintptr_t>(g_pml4));
+    const uintptr_t pml4_address = reinterpret_cast<uintptr_t>(g_pml4);
+    asm volatile("mov %0, %%cr3" : : "r"(pml4_address) : "memory");
     g_paging_enabled = true;
+
+    // CR0.WP: supervisor writes honour read-only pages (text/rodata).
+    uintptr_t cr0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ull << 16);
+    asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+
+    if (cpuHasSmep()) {
+        uintptr_t cr4;
+        asm volatile("mov %%cr4, %0" : "=r"(cr4));
+        cr4 |= (1ull << 20); // SMEP: kernel must not execute user pages
+        asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    }
 }
 
 uintptr_t allocatePage() {
@@ -143,27 +222,59 @@ void freePage(uintptr_t physical_address) {
     freeFrames(physical_address, 1);
 }
 
-bool mapPage(uintptr_t virtual_address, uintptr_t physical_address, uint32_t flags) {
-    return mapUserPage(virtual_address, physical_address, flags);
-}
-
-bool mapUserPage(uintptr_t virtual_address, uintptr_t physical_address, uint32_t flags) {
-    uint64_t* table = nullptr;
-    const uintptr_t pdpt_idx = (virtual_address >> 30) & 0x1FF;
-    const uintptr_t pd_idx = (virtual_address >> 21) & 0x1FF;
-    const uintptr_t pt_idx = (virtual_address >> 12) & 0x1FF;
-
-    if (pdpt_idx == 1 && pd_idx < kUserExtraTables) {
-        table = g_user_page_tables[pd_idx];
-    } else if (pdpt_idx == 2 && pd_idx == 511) {
-        table = g_user_stack_page_table;
-    } else {
+bool mapUserPage(uintptr_t virtual_address, uintptr_t physical_address, uint64_t flags) {
+    uint64_t* table = userPageTableFor(virtual_address);
+    if (table == nullptr) {
         return false;
     }
-
-    table[pt_idx] = (physical_address & 0xFFFFFFFFFFFFF000ull) | PagePresent | PageUser | (flags & 0xFFFu);
-    asm volatile("invlpg (%0)" : : "r"(virtual_address) : "memory");
+    const uintptr_t pt_idx = (virtual_address >> 12) & 0x1FF;
+    uint64_t entry = (physical_address & kAddressMask) | PagePresent | PageUser |
+                     (flags & (PageWritable | PageWriteThrough | PageCacheDisable |
+                               PageNoExecute));
+    if ((entry & PageWritable) != 0) {
+        entry |= PageNoExecute; // W^X for user pages
+    }
+    table[pt_idx] = entry;
+    invalidate(virtual_address);
     return true;
+}
+
+bool unmapUserPage(uintptr_t virtual_address) {
+    uint64_t* table = userPageTableFor(virtual_address);
+    if (table == nullptr) {
+        return false;
+    }
+    table[(virtual_address >> 12) & 0x1FF] = 0;
+    invalidate(virtual_address);
+    return true;
+}
+
+bool isUserRangeMapped(uintptr_t virtual_address, uintptr_t length, bool writable) {
+    if (length == 0) {
+        return virtual_address >= kUserBase && virtual_address < kUserLimit;
+    }
+    if (virtual_address < kUserBase || virtual_address >= kUserLimit ||
+        length > kUserLimit - virtual_address) {
+        return false;
+    }
+    const uintptr_t first_page = virtual_address & ~(kPageSize - 1);
+    const uintptr_t last_page = (virtual_address + length - 1) & ~(kPageSize - 1);
+    for (uintptr_t page = first_page;; page += kPageSize) {
+        const uint64_t* table = userPageTableFor(page);
+        if (table == nullptr) {
+            return false;
+        }
+        const uint64_t entry = table[(page >> 12) & 0x1FF];
+        if ((entry & PagePresent) == 0 || (entry & PageUser) == 0) {
+            return false;
+        }
+        if (writable && (entry & PageWritable) == 0) {
+            return false;
+        }
+        if (page == last_page) {
+            return true;
+        }
+    }
 }
 
 } // namespace sagami::kernel
