@@ -207,3 +207,34 @@ Save / Cancel. The verification plan in
 `scripts/verify-win32-qemu.py` drives typing, clipboard,
 scrolling, Ctrl+S save, Ctrl+O reopen, and the save-changes
 prompt, taking a framebuffer screenshot at each stage.
+
+## Font scaling, selection and caret follow-up (2026-12-31)
+
+Font scaling is now consistent at any size: width measurement
+and drawing share the same per-character advance rounding, so
+caret and selection positions land on the drawn glyphs instead
+of drifting on long lines. `WM_SETFONT`/`WM_GETFONT` are real:
+the EDIT (and other controls) render at the set font's height,
+weight, italic and underline, with line height, selection
+highlight and caret size following it, and text clipped to the
+control interior. `CreateFont` keeps weight/italic/underline,
+bold is a second strike, `TextOutW`/`GetTextExtentPoint32W`
+convert UTF-16 to UTF-8 so kana measures and draws as glyphs,
+and `GetTextMetrics` reports measured widths and the font's
+weight/style.
+
+Selection and caret behaviour matches Windows more closely:
+clicking in an EDIT places the caret at the nearest character,
+dragging extends the selection, double-click selects the word,
+the single-line EDIT shows the selection and scrolls
+horizontally to keep the caret visible, a selection that
+includes the newline highlights past the line end, and the
+insertion caret blinks (530 ms, phase reset on input) at the
+active end of the selection. Arrow keys move by character
+(UTF-8 aware), Ctrl+Left/Right jump by word, Backspace/Delete
+remove a whole character, and caret movement scrolls the
+caret into view. `EM_POSFROMCHAR`, `EM_CHARFROMPOS` (real font
+metrics, nearest-character) and `EM_GETFIRSTVISIBLELINE` are
+implemented, as are the application caret APIs `CreateCaret`,
+`DestroyCaret`, `SetCaretPos`, `GetCaretPos`, `ShowCaret`,
+`HideCaret`, `GetCaretBlinkTime` and `SetCaretBlinkTime`.
