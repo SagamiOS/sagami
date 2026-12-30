@@ -532,3 +532,55 @@ loader fault above.
 Nothing in phases 2–6 is implemented yet, and a real Explorer.exe
 does not run today. The foundation above is what those phases
 build on.
+
+## Update: import-driven fill and first entry-point run
+
+The sections above describe the foundation phase. Since then the
+Notepad compatibility phase landed (a real Notepad.exe runs: menu,
+typing, save/load, clipboard, scrolling), and the Explorer import
+surface was filled in dependency order:
+
+- Common controls are real predefined window classes
+  (SysListView32, SysTreeView32, SysTabControl32, SysHeader32,
+  progress, trackbar, ToolbarWindow32, RebarWindow32) with core
+  `LVM_*`/`TVM_*`/`TCM_*`/`HDM_*`/`PBM_*`/`TBM_*`/`TB_*`/`RB_*`
+  messages. Limits: 24 items, no owner-data list view, no custom
+  draw, no ImageList pixels.
+- New layers: kernel32/api-set extras, USER32/GDI32/UxTheme/dwmapi
+  extras, CRT private (`_o_*`), msvcp_win (mutex/thread/locale/
+  streambuf minimal model), ntdll Rtl helpers, Shell32/Shlwapi/
+  Shcore/Propsys/Oleaut32 (including IShellItem/IShellItem2 backed
+  by the VFS, property stores, BSTR/VARIANT/SAFEARRAY with the
+  published oleaut32 ordinals), COM/security/SID/ACL, WinRT string
+  and error helpers, ETW/eventing, and dynamically resolved
+  condition variables. APIs without a backing implementation fail
+  honestly (for example the `Zw*`/`Nt*` services return
+  STATUS_NOT_SUPPORTED, icon extraction and IImageList return
+  E_NOTIMPL, layered-window compositing stores attributes only).
+- Measured with `tools/pe-imports.py` against a locally extracted
+  Explorer.exe (FileVersion 10.0.19041.6456; never bundled or
+  redistributed): 1,292 imports, **1,056 implemented, 236 missing**
+  (down from 424/868 at the start of this phase). The remaining
+  missing set is mostly ordinal-only imports from SHELL32/SHCORE/
+  USER32/dwmapi whose identities are not certain enough to guess,
+  plus delay-load DLLs (DUI70, dcomp, d3d11, d2d1, DWrite,
+  AppResolver, dsreg, wlanapi and similar). Notepad remains
+  301/301 implemented.
+- QEMU run of the real Explorer.exe: the PE loads, imports resolve
+  (236 stubs remain), the entry point and CRT/shell startup code
+  execute, and startup then faults with a page fault
+  (`vector=0xE error=0x5 cr2=0x6A`) shortly after calling the
+  unimplemented ordinal import
+  `api-ms-win-shell-shdirectory-l1-1-0.dll!#292`, before any
+  Explorer window appears. **A real Explorer.exe does not run as a
+  file manager yet**: no desktop/folder window, folder listing,
+  navigation or file operations have been observed. Identifying
+  that ordinal (and the other ordinal imports) from a trustworthy
+  export table is the next step, ahead of the delay-load DLLs.
+- Verification classification for this phase: PASS — full build
+  with `-Wall -Wextra -Werror`, common-controls test program in
+  QEMU (toolbar/tree/list/tab/progress rendered), Notepad import
+  surface unchanged at 301/301. FAIL — real Explorer.exe startup
+  (page fault above, no window). NOT TESTED — Explorer folder
+  listing/navigation/file operations, delay-load DLL behaviour,
+  real hardware.
