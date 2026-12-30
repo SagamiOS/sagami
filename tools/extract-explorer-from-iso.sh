@@ -15,7 +15,7 @@
 #
 # Needs: 7z (to read the ISO / install.wim) and wimlib-imagex
 # (to extract from install.wim). On Debian/Ubuntu:
-#   sudo apt install p7zip-full wimlib
+#   sudo apt install p7zip-full wimtools
 # If the ISO uses install.esd instead of install.wim, wimlib can
 # still read it. The image index defaults to 1; override with
 # WIM_INDEX=<n> (list them with: wimlib-imagex info install.wim).
@@ -42,8 +42,22 @@ if [ ! -f "$iso" ]; then
     exit 2
 fi
 
-# Refuse to write anywhere inside this repository.
+# Refuse to write anywhere inside this repository. Resolve the
+# output path before creating it, so a refused run does not even
+# leave an empty directory in the repository tree.
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+case "$out" in
+    /*) out_abs="$out" ;;
+    *) out_abs="$(pwd)/$out" ;;
+esac
+case "$out_abs" in
+    "$repo"|"$repo"/*)
+        echo "extract-explorer: refusing to write Microsoft binaries" >&2
+        echo "into the repository ($out_abs). Pick a directory" >&2
+        echo "outside it, e.g. /tmp/sagami-explorer." >&2
+        exit 2
+        ;;
+esac
 mkdir -p "$out"
 out_abs="$(cd "$out" && pwd)"
 case "$out_abs" in
@@ -60,7 +74,7 @@ command -v 7z >/dev/null 2>&1 || {
     exit 2
 }
 command -v wimlib-imagex >/dev/null 2>&1 || {
-    echo "extract-explorer: wimlib-imagex not found (apt install wimlib)" >&2
+    echo "extract-explorer: wimlib-imagex not found (apt install wimtools)" >&2
     exit 2
 }
 
