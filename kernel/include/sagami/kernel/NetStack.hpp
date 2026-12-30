@@ -88,4 +88,16 @@ bool arpLookup(Ipv4Address ip, uint8_t mac_out[6]);
 bool arpResolve(Ipv4Address ip, uint8_t mac_out[6], uint32_t timeout_ms);
 uint32_t formatArpCache(char* out, uint32_t capacity);
 
+struct PingResult {
+    bool reply = false;
+    uint32_t rtt_ms = 0;
+    uint16_t sequence = 0;
+    uint8_t ttl = 0;
+};
+
+// Sends one ICMP echo request and waits for the reply.
+// Returns 0, -101 (unreachable) or -110 (timeout).
+int32_t icmpPing(Ipv4Address destination, uint16_t sequence,
+                 uint32_t timeout_ms, PingResult& result);
+
 } // namespace sagami::kernel

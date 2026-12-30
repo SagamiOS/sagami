@@ -111,4 +111,8 @@ bool ipv4Send(Ipv4Address destination, uint8_t protocol,
 bool ipv4SendFrom(Ipv4Address source, Ipv4Address destination, uint8_t protocol,
                   const uint8_t* payload, uint32_t length);
 
+// Icmp.cpp
+void icmpHandle(Ipv4Address source, Ipv4Address destination, uint8_t ttl,
+                const uint8_t* payload, uint32_t length);
+
 } // namespace sagami::kernel::netdetail
