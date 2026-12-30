@@ -5,10 +5,13 @@ Platform layer + minimal libc shim that lets
 userland program. The doomgeneric sources themselves are **not** in
 this repository; they are fetched at build time (see Licensing).
 
-**Status: runs on SagamiOS in QEMU.** Verified with Freedoom Phase 1
-reaching gameplay (boot module WAD, `/doom.wad` VFS file, clock_ms
-syscall). Sound, key-release events and save persistence remain
-open (K3/K5/K6 below).
+**Status: runs on SagamiOS in QEMU** in a desktop window, with
+keyboard input, SFX and MUS music through `/dev/dsp`, and
+config/savegame persistence within the limits described below.
+Verified with Freedoom Phase 1 reaching gameplay (boot module WAD,
+`/doom.wad` VFS file, `clock_ms` syscall). The sound, mouse and
+persistence paths added after that run are host-tested and compile
+clean, but still need a QEMU run to confirm on the real kernel.
 
 ## Layout
 
@@ -18,15 +21,24 @@ userland/doom/
   Makefile                  standalone build -> build/userland/doom/doom.elf
   linker.ld                 ELF at 0x40000000, same base as other userland
   platform/
-    doomgeneric_sagami.c    DG_Init/DG_DrawFrame/DG_SleepMs/DG_GetTicksMs/
-                            DG_GetKey/DG_SetWindowTitle + main()
+    doomgeneric_sagami.c    DG_* functions + main(), WAD preload,
+                            persistence hook, frame pacing
+    input_sagami.c/.h       key/mouse translation state machine
+                            (pure logic, host-tested)
+    sound_sagami.c          DG_sound_module / DG_music_module,
+                            /dev/dsp output pacing
+    mixer_sagami.c/.h       SFX mixer (resample + pan, host-tested)
+    mus_sagami.c/.h         MUS parser + oscillator synth (host-tested)
   shim/
     include/                stdio/stdlib/string/ctype/math/errno/assert/
                             unistd/fcntl/strings/signal/sys/{stat,types,time}
-    libc.c                  malloc arena, string/ctype, math, misc stubs
-    stdio.c                 FILE layer, printf/scanf families
+                            + empty SDL_mixer.h stub (see Sound)
+    libc.c                  malloc arena, string/ctype, math, env,
+                            signal/atexit, misc
+    stdio.c                 FILE layer over preloaded + in-memory
+                            files, printf/scanf families, persist hook
     sagami_libc.h           platform <-> shim interface
-  tests/                    host-side shim smoke test
+  tests/                    host-side shim + platform tests
 ```
 
 ## Build
@@ -34,8 +46,8 @@ userland/doom/
 ```sh
 cd userland/doom
 ./fetch-doomgeneric.sh   # once; needs network and git
-make                     # -> build/userland/doom/doom.elf (~595 KiB file)
-./tests/run-host-test.sh # optional shim smoke test on the host
+make                     # -> build/userland/doom/doom.elf
+./tests/run-host-test.sh # shim + input/mixer/MUS host tests
 ```
 
 The top-level `Makefile` is wired up: `USER_PROGRAM=doom` delegates
@@ -44,9 +56,9 @@ objcopy-into-`.init_elf` rule. `DOOM_WAD=/path/to.wad` places the
 WAD in the ISO and adds a GRUB entry passing it as a module.
 
 Note the embedded-init mechanism means the DOOM ELF ends up inside
-the kernel binary. That is fine technically (the ELF file is ~595 KiB;
-the 40 MiB heap arena is `.bss`, so it costs no file size), but see
-the licensing note about distributing that combined binary.
+the kernel binary. That is fine technically (the 40 MiB heap arena
+is `.bss`, so it costs no file size), but see the licensing note
+about distributing that combined binary.
 
 ## Licensing
 
@@ -64,7 +76,8 @@ the licensing note about distributing that combined binary.
   require bumping the pin deliberately.
 - The code in this directory (platform layer + shim) is original and
   Apache-2.0 like the rest of the repository. It only calls
-  doomgeneric's public `DG_*` interface.
+  doomgeneric's public `DG_*` interface and its sound/music module
+  interface (`i_sound.h`).
 - **Distribution caveat:** a kernel/ISO image with the DOOM ELF
   embedded is a combined work containing GPL code. If such an image
   is ever distributed, GPL-2.0 obligations apply to it (source
@@ -81,7 +94,8 @@ the licensing note about distributing that combined binary.
 The program opens exactly one path: **`/doom.wad`**. Any IWAD works
 (shareware `doom1.wad`, `doom.wad`, `doom2.wad`, Freedoom's
 `freedoom1.wad`/`freedoom2.wad`, ...); rename or present it as
-`/doom.wad`. The intended delivery is a Multiboot2 module:
+`/doom.wad`. Delivery is a Multiboot2 module (the top-level build
+does this with `DOOM_WAD=...`):
 
 ```
 menuentry "SagamiOS (DOOM)" {
@@ -91,14 +105,10 @@ menuentry "SagamiOS (DOOM)" {
 }
 ```
 
-with the WAD file placed in the ISO by whoever builds it (or loaded
-from disk later, once a real filesystem path exists). The kernel side
-of this does not exist yet — see K1. At startup the platform layer
-stats `/doom.wad`, reads it fully into RAM in 4096-byte chunks, and
-registers it with the shim; DOOM's `fseek`/`fread` random access then
-hits memory, so no `lseek` syscall is needed for the WAD itself.
-Config and savegames go to an in-memory registry in the shim and can
-be read back within the session, but vanish at exit.
+At startup the platform layer stats `/doom.wad`, reads it fully
+into RAM in 4096-byte chunks, and registers it with the shim;
+DOOM's `fseek`/`fread` random access then hits memory, so no
+`lseek` syscall is needed for the WAD itself.
 
 ## Memory budget (66 MiB user window)
 
@@ -111,135 +121,123 @@ be read back within the session, but vanish at exit.
 | — `DG_ScreenBuffer` 640x400x4 | ~1 MiB |
 | Display backbuffer at `0x43000000` | 640x400x4 = ~1 MiB (native frame, windowed) |
 
-ELF image ends at ~0x428C8000; the backbuffer mapping starts at
-0x43000000 and the window ends at 0x44200000 (1 GiB+66 MiB). Frames
-are submitted with the window-frame display command and composited
-by the desktop inside the DOOM window; the frontbuffer is never
-mapped into user space.
-Stack is the usual 4 pages; DOOM's deepest call chains are the
-renderer and `P_LoadThings`-style setup — unmeasured, watch for a
-guard-page fault on first run.
+Frames are submitted with the window-frame display command and
+composited by the desktop inside the DOOM window; the frontbuffer
+is never mapped into user space. Stack is the usual 4 pages.
 
-## Controls (as mapped in the platform layer)
+## Controls
 
-Arrows move/turn, A/D strafe (seeded via in-memory `default.cfg`),
-Space use, Ctrl fire, Shift run, Alt strafe-modifier, comma/period
-strafe, Esc menu, Enter confirm, 1-7 weapons, Tab map, F2-F12
-save/load/quit etc. — the last four groups only once the kernel
-reports those keys (K3). Mouse is not wired up: doomgeneric's input
-path has no mouse hook, so turning is keyboard-only for now.
+Arrows move/turn, A/D strafe (seeded via `default.cfg` unless a
+restored config already binds strafe), Space use, comma/period
+strafe, Esc menu, Enter confirm, 1-7 weapons (shifted digits too).
+Tab, Shift (run), Ctrl (fire), Alt (strafe modifier), F1-F12,
+CapsLock and Home/End/PgUp/PgDn/Ins/Del are mapped and take effect
+as soon as the kernel reports those keys (see Kernel work left).
 
-## Kernel changes needed
+Input records are the kernel's 24-byte `UserInputEvent`
+(type/code/value/dx/dy/buttons). `value` 1 = press, 0 = release,
+2 = repeat are all handled; until the kernel reports releases, a
+release is synthesised 180 ms after the last press/repeat **per
+key**, and synthesis stops for a key once it produces a real
+release. Left/right modifiers and shifted/unshifted spellings of a
+key are reference-counted so they cannot stick or drop early.
 
-Nothing in `kernel/` or the top-level `Makefile` was changed for this
-port. In priority order:
+Mouse: pointer records become DOOM `ev_mouse` events (buttons
+1=left/fire, 2=right/strafe, 4=middle by default; motion scaled
+x4/x2, dy negated to DOOM's forward-positive convention). Wheel
+steps, if the kernel ever reports them in the pointer record's
+`value` field, become next/previous-weapon key taps. The desktop
+loop does not route pointer events to the focused client yet, so
+this is dormant until it does.
 
-### K1. Expose the boot module as `/doom.wad` (required to start)
+## Sound
 
-- Parse the Multiboot2 module tag (type 3: `mod_start`, `mod_end`,
-  command line) — `BootInfo.cpp`/`PhysicalMemory.cpp` already walk
-  tags, so this is one more case in each.
-- **Reserve the module's physical range** in
-  `initializePhysicalMemory` (`markReserved`, same pattern as the
-  framebuffer tag). Without this the pages are marked available and
-  will be handed out and overwritten.
-- Publish it in the VFS as `/doom.wad`: a read-only `File` whose
-  `read` copies from `mod_start + offset`, tracking a per-open
-  offset. `vfsStat` must report the real size (the platform layer
-  sizes its preload buffer from `sagami_stat`). Note the current
-  `File` struct has no offset field and device files are shared
-  singletons; the module file needs per-open state (a small pool of
-  open instances, like `VirtualFileSlot`, or an offset in `File`).
-- Also add `doom.wad` to the root directory listing for consistency.
+Built with `-DFEATURE_SOUND`; `platform/sound_sagami.c` provides
+the `DG_sound_module`/`DG_music_module` that `i_sound.c` then
+expects, so upstream sources stay unmodified (the empty
+`shim/include/SDL_mixer.h` satisfies its include; no SDL is used).
 
-### K2. Millisecond clock + real sleep (required for correct pacing)
+- Output is s16 stereo 48 kHz to `/dev/dsp`, written in chunks of
+  at most 4096 bytes (the syscall cap). `sagami_poll()` on the dsp
+  fd reports writable bytes in the kernel's 16 KiB ring and paces
+  generation; when nothing is playing, nothing is written and the
+  ring drains. Audio is also pumped from `DG_SleepMs` so it does
+  not depend on the tic rate alone. If `/dev/dsp` cannot be opened,
+  initialisation reports failure and DOOM runs silent.
+- SFX: DMX lumps (u16 format 3, rate, length, unsigned 8-bit
+  samples) are resampled linearly to 48 kHz and mixed on 16
+  channels with volume and stereo separation.
+- Music: MUS lumps are parsed and synthesised with simple
+  oscillator voices (waveform by instrument family, noise bursts
+  for percussion; volume/pan/expression/pitch-bend/sustain
+  honoured). This is deliberately not an OPL emulation — melody
+  and rhythm are right, timbre is approximate. Non-MUS music lumps
+  are rejected at registration with a console message.
 
-Today userland can only read whole seconds (`system_info`) and
-`sysSleep` ignores its argument and returns immediately. The
-platform layer falls back to calibrating `rdtsc` against the
-one-second uptime boundary (blocks ~1-2 s at startup, assumes an
-invariant TSC) and busy-waits in `DG_SleepMs`. Proposed instead:
+## Persistence
 
-- New syscall **23 `clock_ms`**: returns monotonic milliseconds
-  (`timerTicks() * 1000 / 120` at the current 120 Hz tick; ~8.3 ms
-  resolution is enough for DOOM's 35 Hz tics). The platform layer
-  already probes syscall 23 and prefers it when it succeeds.
-- Make syscall 18 `sleep` actually sleep (block the task until the
-  deadline; at minimum `hlt`-wait in the kernel). `DG_SleepMs`
-  already calls it before busy-waiting the remainder.
+`default.cfg`, `chocolate-doom.cfg` and `doomsav0.dsg` …
+`doomsav5.dsg` are written through the shim's in-memory registry;
+on close/flush (and at exit) the platform hook stores them to the
+ramfs as `/tmp/doom-<name>` when they fit its 4096-byte per-file
+cap, and loads them back at startup. Config fits; savegames
+usually exceed 4 KiB and are then kept in memory only, with a
+console message saying so — nothing pretends to have saved.
+Ramfs contents survive a DOOM restart, not a reboot.
 
-### K3. Key release + modifier/function keys (required for playability)
+A copy placed on the FAT32 disk as `/disk/<name>` is also loaded
+at startup (read-only there). The kernel caps `/disk` reads at
+2047 bytes; a short read against the statted size is detected,
+reported, and the file ignored rather than silently truncated.
+Durable savegames need kernel work (below).
 
-`/dev/input/event0` currently reports presses only: `Ps2Keyboard`
-drops releases, Shift/Ctrl/Alt/CapsLock are internal state, and
-Tab/F1-F12/Home/End/PgUp/PgDn/Ins/Del have no `Key` values at all.
-DOOM needs key-up events (movement/fire stop) and the modifiers.
-The platform layer synthesises a release 180 ms after the last
-press/repeat as a stopgap (PS/2 typematic repeat keeps held keys
-alive), and disables that automatically once real releases appear.
-Proper fix:
+## Kernel work left
 
-- `Ps2Keyboard::handleByte` returns release events too (or a
-  press/release flag alongside `Key`), and Shift/Ctrl/Alt/Tab/F-keys
-  become `Key` values. **Append** to the enum so existing ordinals
-  do not move; the platform layer already maps the proposed
-  append-only values 105-130 (Tab, L/R Shift, L/R Ctrl, L/R Alt,
-  F1-F12, CapsLock, Home, End, PgUp, PgDn, Ins, Del) — adjust the
-  table in `doomgeneric_sagami.c` if different values are chosen.
-- `InputDevice.cpp` fills `value` with 1=press / 0=release instead
-  of always 1.
-- Longer term, a shared userland header for the event struct and key
-  codes would remove the hand-mirrored table.
+Done since the first port: boot module as `/doom.wad`, `clock_ms`
+(syscall 23), real `sleep`, windowed frame submission, `/dev/dsp`,
+writable ramfs at `/tmp`. Still open, in priority order:
 
-### K4. `lseek` syscall (not required for DOOM, useful generally)
-
-The WAD is preloaded, so DOOM does not need it. A general
-`lseek(fd, offset, whence)` (proposed number 24) plus per-open
-offsets in `File`/`FileOps` would let future ports avoid preloading
-and would make `/disk` (FAT32) files usable beyond the current
-2048-byte virtual-file cap. Relatedly, the 4096-byte read/write cap
-(`kMaxIoLength`) only costs preload time here (a 28 MiB WAD is
-~7168 syscalls); raising it or looping in-kernel is a performance
-nicety, not a blocker. Audio writes will want the same treatment.
-
-### K5. Sound (deferred)
-
-Built with upstream defaults, `FEATURE_SOUND` is off and DOOM is
-silent. Turning it on means reviewing `i_sound.c`'s backend
-expectations and writing a mixer that feeds `/dev/dsp`
-(s16 stereo 48 kHz, 4096-byte write cap = ~21 ms per write).
-Music (MIDI/OPL emulation) is a much larger step; SFX-only is the
-realistic first target. Not started.
-
-### K6. Persistence (deferred)
-
-Savegames/config live in shim memory only. Persisting them needs a
-writable filesystem path in the VFS (FAT32 write support or similar)
-plus `open` flags actually being honoured (`vfsOpen` ignores flags
-today).
+1. **Key release + modifier/function keys.** `/dev/input/event0`
+   reports presses only (`value` always 1); Shift/Ctrl/Alt/Tab/
+   F1-F12/Home/End/PgUp/PgDn/Ins/Del have no `Key` values.
+   `Ps2Keyboard` should return releases (or a press/release flag),
+   those keys should be appended to the enum (userland already
+   maps the proposed append-only values 105-130: Tab, L/R Shift,
+   L/R Ctrl, L/R Alt, F1-F12, CapsLock, Home, End, PgUp, PgDn,
+   Ins, Del), and `InputDevice.cpp` should fill `value` with
+   1=press / 0=release (2=repeat also understood). The synthetic
+   release then disables itself per key.
+2. **Mouse routing.** `DesktopLoop` handles pointer events itself
+   and never queues them to the focused client. When the client
+   window is focused (and ideally pointer-captured), pointer
+   records should also go to `userInputQueue()`, with the wheel
+   delta in `value` if available.
+3. **Durable storage for saves.** FAT32 write support, or a larger
+   ramfs file cap, would let savegames persist. A general
+   `lseek` syscall would also help future ports avoid preloading.
 
 ## Verified / not verified
 
 Verified on the host:
 
-- `fetch-doomgeneric.sh` fetches the pinned commit.
-- Full compile + link of doomgeneric (87 files) + platform + shim
-  with the freestanding userland flags: `doom.elf`, text 430804,
-  data 80536, bss 42218272 bytes; RW segment 0x2857320 bytes
-  (under the loader's 64 MiB segment cap, ends below the backbuffer
-  address). 114 warnings total: 110 in upstream doomgeneric sources,
-  4 pre-existing int/pointer casts in `userland/lib/sagami_graphics.h`,
-  none in the new platform/shim code.
-- Shim host test (`tests/run-host-test.sh`): printf formats DOOM
-  uses, sscanf/fscanf config shapes, preload `fseek`/`fread`,
-  memfile write/read-back, malloc churn + 39 MiB allocation,
-  sin/tan/atan accuracy. All pass.
+- Full compile + link of doomgeneric + platform + shim with
+  `FEATURE_SOUND`: `doom.elf` text ~452 KiB, data ~81 KiB,
+  bss ~42 MiB (40 MiB arena). No warnings in this directory's
+  code; upstream doomgeneric and `userland/lib/sagami_graphics.h`
+  warnings are pre-existing.
+- Host tests (`tests/run-host-test.sh`): shim printf/scanf,
+  preload and memfile round-trips, malloc, math (incl.
+  log/exp/pow), env/signal/strerror, virtual dirs, persist hook;
+  input press/release/repeat/synthetic-release/refcount/mouse;
+  mixer pan/resample/deactivation; MUS note render, release tail,
+  score end and looping. All pass.
+- Earlier QEMU run: windowed gameplay with Freedoom Phase 1,
+  keyboard input, boot-module WAD.
 
 Not verified:
 
-- Running on SagamiOS at all (blocked on K1; also needs the
-  top-level build integration above).
-- Display flip path with a real framebuffer, input feel with
-  synthetic releases, TSC calibration on real hardware/QEMU,
-  4-page stack headroom, frame rate.
-- Any WAD actually loading; Freedoom vs commercial IWAD behaviour.
+- Sound/music, mouse, and persistence on the real kernel (needs a
+  QEMU run; mouse additionally needs kernel item 2, real key
+  release needs item 1).
+- Audible quality/latency of the `/dev/dsp` path, stack headroom
+  on the 4-page stack with the synth running, frame rate.
