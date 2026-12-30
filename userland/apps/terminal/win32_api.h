@@ -704,9 +704,9 @@ static W32_API int w32_GetSystemMetrics(int index) {
     switch (index) {
     case 0: return 1024;  // SM_CXSCREEN
     case 1: return 768;   // SM_CYSCREEN
-    case 4: return 30;    // SM_CYCAPTION
+    case 4: return W32_CAPTION; // SM_CYCAPTION
     case 5: case 6: return 1;   // SM_CXBORDER/YBORDER
-    case 7: case 8: return 8;   // SM_CXDLGFRAME
+    case 7: case 8: return W32_BORDER; // SM_CXDLGFRAME
     case 11: return 32;   // SM_CXICON
     case 12: return 32;   // SM_CYICON
     case 13: return 32;   // SM_CXCURSOR
@@ -716,9 +716,9 @@ static W32_API int w32_GetSystemMetrics(int index) {
     case 17: return 740;  // SM_CYFULLSCREEN
     case 21: return 17;   // SM_CXVSCROLL
     case 2: return 17;    // SM_CYHSCROLL
-    case 30: return 29;   // SM_CXSIZE
-    case 31: return 19;   // SM_CYSIZE
-    case 32: case 33: return 8; // SM_CXFRAME/YFRAME
+    case 30: return 42;   // SM_CXSIZE
+    case 31: return 24;   // SM_CYSIZE
+    case 32: case 33: return W32_BORDER; // SM_CXFRAME/YFRAME
     case 43: return 0;    // SM_CMOUSEBUTTONS handled below
     case 67: return 0;    // SM_CLEANBOOT
     case 73: return 0;    // SM_MOUSEPRESENT handled below
@@ -1718,25 +1718,26 @@ static int w32_message_box(const char* text, const char* caption,
         // the dialog over it. The owner is repainted afterwards.
         struct W32Canvas c = w32_frame_canvas();
         // Shadow.
-        w32_rounded_fill(&c, dlg_x + 4, dlg_y + 5, dlg_w, dlg_h, 9,
+        w32_rounded_fill(&c, dlg_x + 4, dlg_y + 5, dlg_w, dlg_h, 6,
                          w32_rgba(0, 0, 0, 55));
         // Glass frame (same recipe as the main window, smaller).
         for (int j = 0; j < dlg_h; ++j) {
             for (int i = 0; i < dlg_w; ++i) {
-                if (!w32_rounded_inside(i, j, dlg_w, dlg_h, 9)) continue;
+                if (!w32_rounded_inside(i, j, dlg_w, dlg_h, 6)) continue;
                 w32_u32 col;
                 if (j < W32_CAPTION) {
+                    // Same sampled Aero glass as the main window.
                     int t = j * 255 / W32_CAPTION;
-                    col = w32_rgba(205 - t * 55 / 255, 230 - t * 35 / 255,
-                                   250 - t * 18 / 255, 215);
+                    col = w32_rgba(162 + t * 39 / 255, 184 + t * 30 / 255,
+                                   209 + t * 21 / 255, 255);
                 } else {
-                    col = w32_rgba(150, 195, 232, 215);
+                    col = w32_rgba(202, 216, 233, 255);
                 }
                 w32_canvas_put(&c, dlg_x + i, dlg_y + j, col);
             }
         }
-        w32_rounded_border(&c, dlg_x, dlg_y, dlg_w, dlg_h, 9,
-                           w32_rgba(52, 84, 120, 255));
+        w32_rounded_border(&c, dlg_x, dlg_y, dlg_w, dlg_h, 6,
+                           w32_rgba(32, 42, 54, 255));
         // Client.
         w32_fill_rect(&c, dlg_x + W32_BORDER, dlg_y + W32_CAPTION,
                       dlg_w - W32_BORDER * 2,
@@ -1747,11 +1748,11 @@ static int w32_message_box(const char* text, const char* caption,
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
                 if (!dx && !dy) continue;
-                w32_draw_text(&c, dlg_x + 12 + dx, dlg_y + 7 + dy, cap, -1,
-                              w32_rgba(255, 255, 255, 120), 15);
+                w32_draw_text(&c, dlg_x + 14 + dx, dlg_y + 12 + dy, cap, -1,
+                              w32_rgba(255, 255, 255, 45), 15);
             }
-        w32_draw_text(&c, dlg_x + 12, dlg_y + 7, cap, -1,
-                      w32_rgb(16, 32, 54), 15);
+        w32_draw_text(&c, dlg_x + 14, dlg_y + 12, cap, -1,
+                      w32_rgb(0, 0, 0), 15);
         // Close button only.
         {
             int saved_hover = w32_hover_caption;
@@ -1760,19 +1761,33 @@ static int w32_message_box(const char* text, const char* caption,
             w32_press_caption = -1;
             // Draw at dialog position by temporarily offsetting:
             // caption button rect uses frame width, so draw manually.
-            int bx = dlg_x + dlg_w - W32_BORDER - 45;
-            int by = dlg_y;
-            w32_u32 top = hover_cap == 2 ? w32_rgba(240, 120, 100, 235)
-                                         : w32_rgba(220, 90, 75, 225);
-            w32_u32 bottom = hover_cap == 2 ? w32_rgba(215, 70, 55, 235)
-                                            : w32_rgba(185, 55, 45, 225);
-            w32_gradient_v(&c, bx, by, 45, 19, top, bottom);
-            w32_frame_rect(&c, bx, by, 45, 19, w32_rgba(120, 35, 30, 255));
-            int cx = bx + 22, cy = by + 9;
-            w32_line(&c, cx - 4, cy - 4, cx + 4, cy + 4,
-                     w32_rgb(255, 255, 255), 2);
-            w32_line(&c, cx + 4, cy - 4, cx - 4, cy + 4,
-                     w32_rgb(255, 255, 255), 2);
+            int bx = dlg_x + dlg_w - 12 - 42;
+            int by = dlg_y + 9;
+            for (int j = 0; j < 24; ++j) {
+                w32_u32 col = w32_caption_button_row(
+                    2, hover_cap == 2, 0, 1, j, 24);
+                for (int i = 0; i < 42; ++i) {
+                    if (!w32_rounded_inside(i, j, 42, 24, 3)) continue;
+                    int edge = !w32_rounded_inside(i - 1, j, 42, 24, 3) ||
+                               !w32_rounded_inside(i + 1, j, 42, 24, 3) ||
+                               !w32_rounded_inside(i, j - 1, 42, 24, 3) ||
+                               !w32_rounded_inside(i, j + 1, 42, 24, 3);
+                    w32_canvas_put(&c, bx + i, by + j,
+                                   edge ? w32_rgba(110, 60, 52, 255) : col);
+                }
+            }
+            int cx = bx + 21, cy = by + 12;
+            static const int offs[5][2] = {
+                {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {0, 0}};
+            for (int pass = 0; pass < 5; ++pass) {
+                w32_u32 col = pass == 4 ? w32_rgb(255, 255, 255)
+                                        : w32_rgba(52, 64, 80, 220);
+                int ox = offs[pass][0], oy = offs[pass][1];
+                w32_line(&c, cx - 6 + ox, cy - 6 + oy, cx + 6 + ox,
+                         cy + 6 + oy, col, 3);
+                w32_line(&c, cx + 6 + ox, cy - 6 + oy, cx - 6 + ox,
+                         cy + 6 + oy, col, 3);
+            }
             w32_hover_caption = saved_hover;
             w32_press_caption = saved_press;
         }
@@ -1866,9 +1881,9 @@ static int w32_message_box(const char* text, const char* caption,
                 w32_mouse_y = fy;
                 w32_mouse_buttons = (int)event.buttons;
                 hover_cap = -1;
-                int close_x = dlg_x + dlg_w - W32_BORDER - 45;
-                if (fx >= close_x && fx < close_x + 45 && fy >= dlg_y &&
-                    fy < dlg_y + 19) {
+                int close_x = dlg_x + dlg_w - 12 - 42;
+                if (fx >= close_x && fx < close_x + 42 &&
+                    fy >= dlg_y + 9 && fy < dlg_y + 9 + 24) {
                     hover_cap = 2;
                 }
                 hover_btn = -1;
