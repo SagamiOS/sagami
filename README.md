@@ -257,7 +257,12 @@ desktop client window with real pointer and keyboard input.
 works: QApplication/QMainWindow, the common widgets, box/grid/
 form layouts, signals/slots with `pyqtSignal`, menus, timers and
 the standard dialogs, as a Python-level compatibility layer on
-top of the tkinter layer. It is not Qt/PyQt itself and does not
+top of the tkinter layer. Buttons draw the light Fusion-style
+bevel real PyQt uses (gradient face, hover lightening, sunken
+pressed/checked state, blue default-button border, grey disabled
+label; flat tool buttons gain a face on hover), while tkinter
+buttons get the same bevel in the dark desktop theme. It is not
+Qt/PyQt itself and does not
 cover QtNetwork/QtSql/model-view/.ui files; the exact range is
 documented in `userland/python/README.md`.
 Generators, `async`, and the wider standard library do not;

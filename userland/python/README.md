@@ -210,7 +210,14 @@ written:
   `setGeometry`, `setWindowTitle`, `setStyleSheet` (color and
   background-color), `setToolTip`, and subclassing with
   `mousePressEvent`/`keyPressEvent`/`paintEvent`/`closeEvent`
-  overrides.
+  overrides. `QPushButton`/`QToolButton` draw the Fusion-style
+  button face (measured from real PyQt6: light gradient, hover,
+  sunken pressed/checked via `setDown`/`setChecked`, blue
+  `setDefault` border, disabled greying, dotted focus rectangle,
+  flat tool buttons); dragging the pointer off a pressed button
+  pops it back up and releasing outside cancels, as in Qt.
+  tkinter `Button` uses the same bevel in the dark theme, with
+  the classic 1px label shift when sunk.
 - Layouts: `QVBoxLayout`, `QHBoxLayout`, `QBoxLayout`,
   `QGridLayout` (row/column spans and stretch), `QFormLayout`
   (`addRow`), nested `addLayout`, `addStretch`/`addSpacing`,
