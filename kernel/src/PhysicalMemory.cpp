@@ -159,6 +159,11 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
         markReserved(info_addr, info_addr + info->total_size);
     }
     forEachTag(info, [](uintptr_t, const Multiboot2Tag* tag) {
+        if (tag->type == kMultiboot2TagTypeModule &&
+            tag->size >= sizeof(Multiboot2ModuleTag)) {
+            const auto* module = reinterpret_cast<const Multiboot2ModuleTag*>(tag);
+            markReserved(module->mod_start, module->mod_end);
+        }
         if (tag->type == kMultiboot2TagTypeFramebuffer &&
             tag->size >= sizeof(Multiboot2FramebufferTag)) {
             const auto* fb = reinterpret_cast<const Multiboot2FramebufferTag*>(tag);

@@ -228,8 +228,21 @@ uintptr_t sysProcessInfo(SyscallRegisters& registers) {
 }
 
 uintptr_t sysSleep(SyscallRegisters& registers) {
-    (void)registers;
+    // Timer runs at 120 Hz. Syscalls enter with IF masked by SFMASK;
+    // enable interrupts while waiting so the timer can advance, then
+    // restore the masked state the return path expects.
+    const uint64_t ticks = (registers.rbx * 120u + 999u) / 1000u;
+    const uint64_t deadline = timerTicks() + ticks;
+    asm volatile("sti");
+    while (timerTicks() < deadline) {
+        asm volatile("hlt");
+    }
+    asm volatile("cli");
     return 0;
+}
+
+uintptr_t sysClockMs(SyscallRegisters&) {
+    return static_cast<uintptr_t>(timerTicks() * 1000u / 120u);
 }
 
 uintptr_t sysKill(SyscallRegisters& registers) {
@@ -317,7 +330,7 @@ uintptr_t sysShutdown(SyscallRegisters&) {
 
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
-Handler g_handlers[23] {};
+Handler g_handlers[24] {};
 
 struct PerCpu {
     uint64_t kernel_rsp = 0;
@@ -387,11 +400,12 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::WaitPid)] = sysWaitPid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {
     const uint32_t number = static_cast<uint32_t>(registers.rax);
-    if (number >= 23 || g_handlers[number] == nullptr) {
+    if (number >= 24 || g_handlers[number] == nullptr) {
         return static_cast<uintptr_t>(-38);
     }
 

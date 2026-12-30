@@ -2,6 +2,7 @@
 
 #include "sagami/kernel/Acpi.hpp"
 #include "sagami/kernel/Audio.hpp"
+#include "sagami/kernel/BootModule.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DisplayDevice.hpp"
 #include "sagami/kernel/Hardware.hpp"
@@ -163,6 +164,69 @@ const FileOps g_virtual_file_ops {
     .close = virtualFileClose,
 };
 
+struct WadFileSlot {
+    File file;
+    uint32_t offset = 0;
+    bool used = false;
+};
+constexpr uint32_t kMaxWadFileSlots = 4;
+WadFileSlot g_wad_files[kMaxWadFileSlots];
+
+int32_t wadFileRead(File& file, char* buffer, uint32_t length) {
+    auto* slot = static_cast<WadFileSlot*>(file.private_data);
+    uintptr_t start = 0;
+    uint32_t size = 0;
+    if (slot == nullptr || buffer == nullptr || !bootModuleWad(start, size)) {
+        return -14;
+    }
+    if (slot->offset >= size) {
+        return 0;
+    }
+    uint32_t count = length;
+    if (count > size - slot->offset) {
+        count = size - slot->offset;
+    }
+    const auto* source = reinterpret_cast<const char*>(start + slot->offset);
+    for (uint32_t i = 0; i < count; ++i) {
+        buffer[i] = source[i];
+    }
+    slot->offset += count;
+    return static_cast<int32_t>(count);
+}
+
+int32_t wadFileClose(File& file) {
+    auto* slot = static_cast<WadFileSlot*>(file.private_data);
+    if (slot != nullptr) {
+        slot->used = false;
+        slot->offset = 0;
+    }
+    return 0;
+}
+
+const FileOps g_wad_file_ops {
+    .read = wadFileRead,
+    .close = wadFileClose,
+};
+
+File* openWadFile() {
+    uintptr_t start = 0;
+    uint32_t size = 0;
+    if (!bootModuleWad(start, size)) {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < kMaxWadFileSlots; ++i) {
+        if (!g_wad_files[i].used) {
+            g_wad_files[i] = {};
+            g_wad_files[i].used = true;
+            g_wad_files[i].file.ops = &g_wad_file_ops;
+            g_wad_files[i].file.private_data = &g_wad_files[i];
+            g_wad_files[i].file.close_on_close = true;
+            return &g_wad_files[i].file;
+        }
+    }
+    return nullptr;
+}
+
 VirtualFileSlot* allocateVirtualFileSlot() {
     for (uint32_t i = 0; i < kMaxVirtualFileSlots; ++i) {
         if (!g_virtual_files[i].used) {
@@ -297,6 +361,9 @@ File* vfsOpen(const char* path, uint32_t) {
         return nullptr;
     }
 
+    if (stringEquals(path, "/doom.wad")) {
+        return openWadFile();
+    }
     if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio")) {
         return audioOpenDsp();
     }
@@ -419,6 +486,17 @@ bool vfsStat(const char* path, VfsStat& out) {
         return true;
     }
 
+    if (stringEquals(path, "/doom.wad")) {
+        uintptr_t start = 0;
+        uint32_t size = 0;
+        if (!bootModuleWad(start, size)) {
+            return false;
+        }
+        out.type = VfsNodeType::File;
+        out.size = size;
+        out.mode = 0444;
+        return true;
+    }
     if (stringEquals(path, "/etc/motd")) {
         out.type = VfsNodeType::File;
         out.size = 45;
@@ -454,7 +532,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
         return false;
     }
 
-    const char* root_names[] = {"dev", "etc", "home", "iso", "proc"};
+    const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
     const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};

@@ -27,6 +27,7 @@ enum class SyscallNumber : uint32_t {
     WaitPid = 20,
     Stat = 21,
     ReadDir = 22,
+    ClockMs = 23,
 };
 
 struct KernelSystemInfo {
