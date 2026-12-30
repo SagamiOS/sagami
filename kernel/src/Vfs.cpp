@@ -529,6 +529,9 @@ File* vfsOpen(const char* path, uint32_t) {
     if (stringEquals(path, "/etc/group")) {
         return createStaticVirtualFile("root:x:0:\nwheel:x:10:root\nguest:x:1000:\n");
     }
+    if (stringEquals(path, "/etc/hostname")) {
+        return createStaticVirtualFile("sagamios\n");
+    }
     if (stringEquals(path, "/etc/motd")) {
         return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
     }
@@ -692,7 +695,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
     const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full", "random", "urandom", "tty"};
     const char* dev_input_names[] = {"event0"};
-    const char* etc_names[] = {"motd", "os-release", "passwd", "group"};
+    const char* etc_names[] = {"motd", "os-release", "passwd", "group", "hostname"};
     const char* home_names[] = {"local", "guest"};
     const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo", "cmdline", "mounts", "filesystems"};
     const char* iso_names[] = {"boot"};
