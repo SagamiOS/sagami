@@ -1,3 +1,5 @@
+#include "sagami/kernel/UserProcess.hpp"
+#include "sagami/kernel/RamFs.hpp"
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/DesktopInternal.hpp"
 #include "sagami/kernel/Font.hpp"
@@ -491,6 +493,16 @@ void Desktop::drawTaskManager(Framebuffer& framebuffer, const WindowModel& windo
     formatUptime(upt_buf, uptime);
     font.drawText(framebuffer, window.frame.x + 24, start_y + 36, "Uptime   : ", {240, 240, 240, 255});
     font.drawText(framebuffer, window.frame.x + 130, start_y + 36, upt_buf, {255, 220, 100, 255});
+
+    formatMemorySize(buf, total > used ? total - used : 0);
+    font.drawText(framebuffer, window.frame.x + 24, start_y + 54, "Free Mem : ", {240, 240, 240, 255});
+    font.drawText(framebuffer, window.frame.x + 130, start_y + 54, buf, {160, 220, 255, 255});
+    formatDec(buf, processCount());
+    font.drawText(framebuffer, window.frame.x + 24, start_y + 72, "Processes: ", {240, 240, 240, 255});
+    font.drawText(framebuffer, window.frame.x + 130, start_y + 72, buf, {255, 180, 220, 255});
+    formatDec(buf, ramfsNodeCount());
+    font.drawText(framebuffer, window.frame.x + 24, start_y + 90, "Tmp nodes: ", {240, 240, 240, 255});
+    font.drawText(framebuffer, window.frame.x + 130, start_y + 90, buf, {180, 255, 200, 255});
 
     const int32_t graph_x = window.frame.x + 240;
     const int32_t graph_y = window.frame.y + 46;
