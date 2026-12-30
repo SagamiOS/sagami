@@ -105,3 +105,21 @@ static void command_head(const char* args) {
         if (buffer[i] == '\n') ++lines;
     }
 }
+
+static void command_tail(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: tail path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("tail: no such file\n"); return; }
+    int lines = 0;
+    int start = length;
+    while (start > 0 && lines <= 10) {
+        --start;
+        if (buffer[start] == '\n') ++lines;
+    }
+    if (lines > 10) ++start;
+    printn(buffer + start, length - start);
+}
