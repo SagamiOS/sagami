@@ -146,3 +146,7 @@ static inline int sagami_access(const char* path, int mode) {
 static inline int sagami_getuid(void) {
     return (int)sagami_syscall3(30, 0, 0, 0);
 }
+
+static inline int sagami_getgid(void) {
+    return (int)sagami_syscall3(31, 0, 0, 0);
+}
