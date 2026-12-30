@@ -79,8 +79,11 @@ the kernel.
   PE loader plus user32/gdi32/kernel32 compatibility layer in the
   terminal (`win32` runs a bundled sample .exe, `win32 path.exe`
   runs one from the filesystem); the program's own window is drawn
-  with a Windows 7 Aero frame. 32-bit/.NET programs, SEH, deep CRT
-  startup and resource dialogs are not supported yet; see
+  with a Windows 7 Aero frame. A real Windows Notepad.exe (your
+  own licensed copy, never bundled) starts, shows its menu bar
+  and accepts typed text in QEMU; see
+  `docs/notepad-compatibility.md`. 32-bit/.NET programs and SEH
+  unwinding are not supported yet; see
   `docs/win32-compatibility.md`
 - Linux compatibility: statically linked Linux x86-64 ELF programs
   (ET_EXEC and PIE) run under a Linux syscall personality with

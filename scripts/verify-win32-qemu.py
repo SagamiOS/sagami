@@ -62,12 +62,22 @@ TESTS_DIR = os.path.join(REPO, "userland", "win32", "tests")
 # composited inside it. Plans are added as tests are verified;
 # tests without a plan are opened/captured/closed only.
 PLANS = {
+    # Real Notepad (external --exe, never bundled): click into the
+    # edit area, type, capture. It stays open, so the run ends as
+    # NO-EXIT with the typed screenshot as the evidence.
+    "notepad": [("wait", 2.0), ("click", 215, 154), ("wait", 1.0),
+                ("shot", "menu"), ("click", 215, 154), ("wait", 0.5),
+                ("keys", "hello sagami"), ("key", "ret"),
+                ("keys", "notepad works"), ("wait", 1.0),
+                ("regs",), ("wait", 1.0), ("regs",),
+                ("shot", "typed")],
     # Self-driving tests: they pass on their own, then Escape closes.
     "hello": [("wait", 2.0)],
     "gdi_drawing": [("wait", 2.0)],
     "timer": [("wait", 4.0)],  # 10 ticks at 250 ms
     "shell_test": [("wait", 2.0)],
     "gui_gdi_com_test": [("wait", 3.0)],  # timer + BM_CLICK inside
+    "notepad_api_test": [("wait", 2.0)],  # self-driving checks
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
@@ -470,6 +480,9 @@ def run_job(boot, name, out_dir, run_timeout):
                 mon.click(action[1], action[2])
             elif kind == "rclick":
                 mon.click(action[1], action[2], right=True)
+            elif kind == "regs":
+                with open(os.path.join(out_dir, "regs.txt"), "a") as f:
+                    f.write(mon.cmd("info registers") + "\n---\n")
             elif kind == "shot":
                 mon.cmd("screendump %s" % os.path.join(
                     out_dir, "%s-%s.ppm" % (name, action[1])))
