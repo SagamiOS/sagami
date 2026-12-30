@@ -5,6 +5,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/MaterialIcon.hpp"
 #include "sagami/kernel/WindowChrome.hpp"
+#include "sagami/kernel/DesktopUi.hpp"
 
 #include <stdint.h>
 
@@ -18,11 +19,11 @@ inline constexpr int32_t kButtonGap = chrome::kButtonGap;
 inline constexpr int32_t kMinWindowWidth = 180;
 inline constexpr int32_t kMinWindowHeight = 120;
 inline constexpr int32_t kTerminalPadding = 10;
-inline constexpr int32_t kTerminalTextTop = 40;
+
 inline constexpr int32_t kScrollbarSize = 12;
 inline constexpr int32_t kContextMenuWidth = 180;
 inline constexpr int32_t kContextMenuItemHeight = 26;
-inline constexpr int32_t kContextMenuItems = 4;
+inline constexpr int32_t kContextMenuItems = 8;
 inline constexpr int32_t kSettingsSidebarWidth = 116;
 inline constexpr int32_t kSnapThreshold = 18;
 inline constexpr int32_t kCursorRightLimitPadding = 20;
@@ -35,62 +36,114 @@ inline constexpr int32_t kTaskbarButtonGap = chrome::kTaskbarButtonGap;
 
 inline constexpr uint32_t kWindowOpenAnimationTicks = 14;
 
-enum class SuiteTab : uint8_t {
-    About,
-    Monitor,
-    Paint,
-    Minesweeper
-};
-
+// Per-app state for the bundled suite. One instance (g_suite) lives
+// in Desktop.cpp; windows are singletons so state survives closing.
 struct PaintState {
-    static constexpr int32_t width = 32;
-    static constexpr int32_t height = 16;
+    static constexpr int32_t width = 96;
+    static constexpr int32_t height = 64;
+    static constexpr int32_t palette_count = 12;
     uint8_t canvas[width * height] {};
-    uint8_t selected_color = 1;
+    uint8_t selected_color = 1; // palette index; 0 is paper/eraser
+    uint8_t tool = 0;           // 0 pen, 1 eraser, 2 fill, 3 line
+    uint8_t brush = 1;          // 1..3 cells
+    bool dirty = false;
+    bool drawing = false;
+    int32_t anchor_x = -1;      // line tool start / last pen cell
+    int32_t anchor_y = -1;
+    int32_t hover_x = -1;
+    int32_t hover_y = -1;
+    uint8_t undo_canvas[width * height] {};
+    bool undo_valid = false;
+    uint8_t status = 0;         // 0 ready, 1 saved, 2 failed, 3 cleared, 4 loaded
+    uint32_t saved_bytes = 0;
 };
 
 struct MinesState {
-    static constexpr int32_t cols = 8;
-    static constexpr int32_t rows = 8;
-    static constexpr int32_t mine_count = 10;
-    uint8_t grid[rows * cols] {};
+    static constexpr int32_t max_cols = 24;
+    static constexpr int32_t max_rows = 16;
+    int32_t cols = 9;
+    int32_t rows = 9;
+    int32_t mine_count = 10;
+    uint8_t difficulty = 0;     // 0 easy, 1 normal, 2 hard
+    uint8_t grid[max_rows * max_cols] {};
     bool game_over = false;
     bool won = false;
-    bool initialized = false;
+    bool initialized = false;   // mines placed (first reveal)
     uint32_t started_tick = 0;
     uint32_t finished_tick = 0;
+    uint32_t best_seconds[3] {}; // 0 = no win yet
 };
 
 struct MonitorState {
-    static constexpr int32_t history_len = 30;
+    static constexpr int32_t history_len = 48;
     uint8_t history[history_len] {};
     uint32_t last_tick = 0;
+    uint32_t selected_pid = 0;
+    uint8_t status = 0;         // 0 none, 1 killed, 2 refused
+    uint32_t status_pid = 0;
+};
+
+struct FilesState {
+    int32_t selected = -1;
+    int32_t last_click_index = -1;
+    uint32_t last_click_tick = 0;
+};
+
+struct AboutState {
+    uint8_t tab = 0;            // 0 overview, 1 system, 2 storage
 };
 
 struct SuiteState {
-    SuiteTab active_tab = SuiteTab::About;
     PaintState paint {};
     MinesState mines {};
     MonitorState monitor {};
-    bool initialized = false;
+    FilesState files {};
+    AboutState about {};
+    bool monitor_initialized = false;
 };
 
 extern SuiteState g_suite;
 
 inline void revealCell(int x, int y) {
-    if (x < 0 || x >= 8 || y < 0 || y >= 8) return;
-    int idx = y * 8 + x;
-    if (g_suite.mines.grid[idx] & 2) return;
-    if (g_suite.mines.grid[idx] & 4) return;
-    g_suite.mines.grid[idx] |= 2;
-    int adj = (g_suite.mines.grid[idx] >> 3) & 0x0F;
-    if (adj == 0 && !(g_suite.mines.grid[idx] & 1)) {
+    MinesState& mines = g_suite.mines;
+    if (x < 0 || x >= mines.cols || y < 0 || y >= mines.rows) return;
+    const int idx = y * mines.cols + x;
+    if (mines.grid[idx] & 2) return;
+    if (mines.grid[idx] & 4) return;
+    mines.grid[idx] |= 2;
+    const int adj = (mines.grid[idx] >> 3) & 0x0F;
+    if (adj == 0 && !(mines.grid[idx] & 1)) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
-                revealCell(x + dx, y + dy);
+                if (dx != 0 || dy != 0) revealCell(x + dx, y + dy);
             }
         }
     }
+}
+
+inline void resetMines() {
+    MinesState& mines = g_suite.mines;
+    for (int i = 0; i < MinesState::max_rows * MinesState::max_cols; ++i) {
+        mines.grid[i] = 0;
+    }
+    mines.game_over = false;
+    mines.won = false;
+    mines.initialized = false;
+    mines.started_tick = 0;
+    mines.finished_tick = 0;
+}
+
+inline void setMinesDifficulty(uint8_t difficulty) {
+    MinesState& mines = g_suite.mines;
+    mines.difficulty = difficulty;
+    if (difficulty == 1) {
+        mines.cols = 16; mines.rows = 16; mines.mine_count = 40;
+    } else if (difficulty == 2) {
+        mines.cols = 24; mines.rows = 16; mines.mine_count = 99;
+    } else {
+        mines.cols = 9; mines.rows = 9; mines.mine_count = 10;
+    }
+    resetMines();
 }
 
 
@@ -184,6 +237,30 @@ inline bool rectsIntersect(Rect a, Rect b) {
 inline bool menuHit(int32_t cursor_x, int32_t cursor_y, chrome::TopbarItem item) {
     return containsPoint({item.x, kTopbarMenuY, item.width, kTopbarMenuHeight},
                          cursor_x, cursor_y);
+}
+
+
+// Desktop icons and the context menu list every bundled app; drawing
+// (DesktopRender) and clicking (Desktop) share this table.
+struct AppEntry {
+    WindowKind kind;
+    const char* label;
+    Rgba tile;
+};
+inline constexpr AppEntry kAppEntries[8] {
+    {WindowKind::Terminal, "Terminal", {38, 44, 56, 255}},
+    {WindowKind::Files, "Files", {184, 128, 32, 255}},
+    {WindowKind::Settings, "Settings", {84, 96, 116, 255}},
+    {WindowKind::About, "About", {40, 110, 200, 255}},
+    {WindowKind::TaskManager, "Monitor", {51, 80, 110, 255}},
+    {WindowKind::Paint, "Paint", {160, 52, 52, 255}},
+    {WindowKind::Minesweeper, "Mines", {46, 125, 91, 255}},
+    {WindowKind::Doom, "DOOM", {120, 32, 32, 255}},
+};
+inline Rect desktopIconRect(int32_t index) {
+    const int32_t col = index / 4;
+    const int32_t row = index % 4;
+    return {28 + col * 88, 44 + row * 88, 80, 76};
 }
 
 // Material icon for each window kind, shared by the titlebar,

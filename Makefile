@@ -96,7 +96,12 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/BootInfo.cpp \
 	kernel/src/BootModule.cpp \
 	kernel/src/Desktop.cpp \
-	kernel/src/DesktopApps.cpp \
+	kernel/src/DesktopAbout.cpp \
+	kernel/src/DesktopFiles.cpp \
+	kernel/src/DesktopMinesweeper.cpp \
+	kernel/src/DesktopMonitor.cpp \
+	kernel/src/DesktopPaint.cpp \
+	kernel/src/DesktopSettings.cpp \
 	kernel/src/DesktopInput.cpp \
 	kernel/src/DesktopLoop.cpp \
 	kernel/src/DesktopRender.cpp \

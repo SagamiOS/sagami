@@ -138,6 +138,9 @@ private:
     bool updateTerminalScrollFromCursor(const WindowModel& window);
     bool updateTerminalBlockFromCursor(const WindowModel& window);
     bool activateFilesControl(const WindowModel& window);
+    bool openFilesSelection();
+    bool goFilesParent();
+    bool activateTerminalControl(const WindowModel& window);
     bool activateSettingsControl(const WindowModel& window);
     bool activateAboutControl(const WindowModel& window);
     bool updateAboutDrag(const WindowModel& window);
@@ -145,6 +148,7 @@ private:
     bool activatePaintControl(const WindowModel& window);
     bool updatePaintDrag(const WindowModel& window);
     bool activateMinesweeperControl(const WindowModel& window);
+    bool handleAppKey(Key key);
     bool activateTaskbarItem();
     [[nodiscard]] CursorKind cursorKind() const;
     [[nodiscard]] CursorKind cursorKindForTarget(HitTarget target) const;
@@ -202,7 +206,10 @@ private:
     bool cursor_smoothing_enabled_ = false;
     bool cursor_moved_since_last_frame_ = false;
     bool terminal_history_enabled_ = true;
-    uint8_t file_browser_location_ = 0;
+    char file_browser_path_[64] = "/";
+    char file_preview_name_[64] {};
+    char file_preview_[384] {};
+    uint8_t file_status_ = 0; // 0 ready, 1 created, 2 deleted, 3 failed, 4 preview
     uint8_t settings_page_ = 0; // 0 General, 1 Display, 2 Input
     uint32_t animation_tick_ = 0;
     bool window_animation_damage_pending_ = false;
