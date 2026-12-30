@@ -25,6 +25,15 @@ the kernel.
 - DejaVu Sans Mono bitmap font data generated from FreeType
 - Userland ELF loading with a small shell
 - Basic virtual filesystem and device entries
+- Writable ramfs at `/tmp` (create/write/truncate/rename/unlink, lost
+  on reboot), `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom`, `/dev/tty`, `/dev/rtc`, and `/proc` + `/etc` files
+  (cpuinfo, uptime, mounts, loadavg, interrupts, os-release, ...)
+- Syscalls: mkdir/unlink/rename/getpid/dup/access/getuid/getgid/
+  yield/getrandom/umask/lseek/pipe on top of the original set
+- Shell commands: touch/mkdir/rm/mv/cp/head/tail/wc/grep/seq/rev/
+  basename/dirname/df/id/arch/nproc/hexdump/cal/env/hostname and
+  `echo text > /tmp/file` redirection
 - RTC-backed date/time display
 - SMP application-processor startup (APs park; scheduler is BSP-only)
 - SMEP/SMAP with stac/clac user-copy windows where the CPU supports them
