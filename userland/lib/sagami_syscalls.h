@@ -166,3 +166,7 @@ static inline int sagami_umask(int mask) {
 static inline int sagami_lseek(int fd, int offset, int whence) {
     return (int)sagami_syscall3(35, fd, offset, whence);
 }
+
+static inline int sagami_pipe(int fds[2]) {
+    return (int)sagami_syscall3(36, (long)fds, 0, 0);
+}

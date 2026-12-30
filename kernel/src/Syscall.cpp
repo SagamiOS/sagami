@@ -437,6 +437,19 @@ uintptr_t sysLseek(SyscallRegisters& registers) {
         *file, static_cast<int32_t>(registers.r10), static_cast<uint32_t>(registers.rdx)));
 }
 
+
+uintptr_t sysPipe(SyscallRegisters& registers) {
+    File* read_end = nullptr;
+    File* write_end = nullptr;
+    if (!createPipe(read_end, write_end)) return static_cast<uintptr_t>(-24);
+    const int32_t read_fd = kernelFdTable().install(read_end);
+    const int32_t write_fd = kernelFdTable().install(write_end);
+    if (read_fd < 0 || write_fd < 0) return static_cast<uintptr_t>(-24);
+    const int32_t out[2] {read_fd, write_fd};
+    if (!copyToUser(registers.rbx, out, sizeof(out))) return static_cast<uintptr_t>(-14);
+    return 0;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -510,6 +523,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Pipe)] = sysPipe;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Lseek)] = sysLseek;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Umask)] = sysUmask;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetRandom)] = sysGetRandom;
