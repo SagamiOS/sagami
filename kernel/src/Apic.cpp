@@ -1,0 +1,221 @@
+#include "sagami/kernel/Apic.hpp"
+
+#include "sagami/kernel/Acpi.hpp"
+#include "sagami/kernel/Io.hpp"
+#include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/Pic.hpp"
+#include "sagami/kernel/Serial.hpp"
+
+namespace sagami::kernel {
+namespace {
+
+constexpr uint32_t kLapicId = 0x20;
+constexpr uint32_t kLapicEoi = 0xB0;
+constexpr uint32_t kLapicSpurious = 0xF0;
+constexpr uint32_t kLapicTimerLvt = 0x320;
+constexpr uint32_t kLapicTimerInitial = 0x380;
+constexpr uint32_t kLapicTimerCurrent = 0x390;
+constexpr uint32_t kLapicTimerDivide = 0x3E0;
+constexpr uint8_t kSpuriousVector = 0xFF;
+constexpr uint8_t kTimerVector = 32;
+
+uintptr_t g_lapic = 0;
+uintptr_t g_ioapic = 0;
+uint32_t g_ioapic_gsi_base = 0;
+uint32_t g_ioapic_entries = 0;
+uintptr_t g_hpet = 0;
+uint64_t g_hpet_period_fs = 0;
+bool g_apic_active = false;
+
+volatile uint32_t& lapicReg(uint32_t offset) {
+    return *reinterpret_cast<volatile uint32_t*>(g_lapic + offset);
+}
+
+uint32_t ioapicRead(uint32_t reg) {
+    *reinterpret_cast<volatile uint32_t*>(g_ioapic) = reg;
+    return *reinterpret_cast<volatile uint32_t*>(g_ioapic + 0x10);
+}
+
+void ioapicWrite(uint32_t reg, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t*>(g_ioapic) = reg;
+    *reinterpret_cast<volatile uint32_t*>(g_ioapic + 0x10) = value;
+}
+
+uint64_t readMsr(uint32_t msr) {
+    uint32_t low, high;
+    asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+void writeMsr(uint32_t msr, uint64_t value) {
+    asm volatile("wrmsr" : : "c"(msr), "a"(static_cast<uint32_t>(value)),
+                 "d"(static_cast<uint32_t>(value >> 32)));
+}
+
+bool cpuHasApic() {
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
+    return (edx & (1u << 9)) != 0;
+}
+
+void maskAllPicIrqs() {
+    out8(0x21, 0xFF);
+    out8(0xA1, 0xFF);
+}
+
+bool initializeHpet() {
+    g_hpet = acpiHpetAddress();
+    if (g_hpet == 0) {
+        return false;
+    }
+    addDeviceIdentityMapping(g_hpet, 1024);
+    const uint64_t capabilities = *reinterpret_cast<volatile uint64_t*>(g_hpet);
+    g_hpet_period_fs = capabilities >> 32;
+    if (g_hpet_period_fs == 0) {
+        g_hpet = 0;
+        return false;
+    }
+    auto& config = *reinterpret_cast<volatile uint64_t*>(g_hpet + 0x10);
+    config |= 1; // enable main counter
+    return true;
+}
+
+} // namespace
+
+bool initializeInterruptController() {
+    remapPic();
+    const AcpiMadtInfo& madt = acpiMadtInfo();
+    initializeHpet();
+
+    if (!madt.present || madt.lapic_address == 0 || madt.ioapic_address == 0 ||
+        !cpuHasApic()) {
+        serialWrite("apic: unavailable, using PIC\n");
+        return false;
+    }
+
+    g_lapic = madt.lapic_address;
+    g_ioapic = madt.ioapic_address;
+    g_ioapic_gsi_base = madt.ioapic_gsi_base;
+    addDeviceIdentityMapping(g_lapic, 4096);
+    addDeviceIdentityMapping(g_ioapic, 4096);
+
+    const uint64_t apic_base = readMsr(0x1B);
+    writeMsr(0x1B, (apic_base & ~0xFFFFF000ull) | (g_lapic & 0xFFFFF000ull) |
+                       (1ull << 11)); // global enable
+
+    lapicReg(kLapicSpurious) = 0x100 | kSpuriousVector;
+    lapicReg(0x80) = 0; // task priority: accept all
+    lapicReg(kLapicTimerLvt) = 0x10000; // masked until calibrated
+
+    const uint32_t version = ioapicRead(1);
+    g_ioapic_entries = ((version >> 16) & 0xFF) + 1;
+    for (uint32_t i = 0; i < g_ioapic_entries; ++i) {
+        ioapicWrite(0x10 + i * 2, 0x10000); // masked
+        ioapicWrite(0x10 + i * 2 + 1, 0);
+    }
+
+    maskAllPicIrqs();
+    g_apic_active = true;
+    serialWrite("apic: local APIC id=");
+    serialWriteHex(lapicReg(kLapicId) >> 24);
+    serialWrite(" ioapic entries=");
+    serialWriteHex(g_ioapic_entries);
+    serialWrite(" cpus=");
+    serialWriteHex(madt.cpu_count);
+    serialWrite("\n");
+    return true;
+}
+
+bool apicActive() {
+    return g_apic_active;
+}
+
+void enableIrq(uint8_t irq) {
+    if (!g_apic_active) {
+        if (irq >= 8) {
+            setIrqMask(2, false); // cascade
+        }
+        setIrqMask(irq, false);
+        return;
+    }
+
+    const AcpiMadtInfo& madt = acpiMadtInfo();
+    uint32_t gsi = irq;
+    uint16_t flags = 0;
+    if (irq < 16 && madt.overrides[irq].present) {
+        gsi = madt.overrides[irq].gsi;
+        flags = madt.overrides[irq].flags;
+    }
+    if (gsi < g_ioapic_gsi_base || gsi - g_ioapic_gsi_base >= g_ioapic_entries) {
+        serialWrite("apic: irq outside IOAPIC range\n");
+        return;
+    }
+    const uint32_t index = gsi - g_ioapic_gsi_base;
+    uint32_t low = 32u + irq; // vector
+    if ((flags & 0x3) == 0x3) {
+        low |= 1u << 13; // active low
+    }
+    if (((flags >> 2) & 0x3) == 0x3) {
+        low |= 1u << 15; // level triggered
+    }
+    const uint32_t destination = (lapicReg(kLapicId) >> 24) << 24;
+    ioapicWrite(0x10 + index * 2 + 1, destination);
+    ioapicWrite(0x10 + index * 2, low);
+}
+
+void endOfInterrupt(uint8_t irq) {
+    if (g_apic_active) {
+        lapicReg(kLapicEoi) = 0;
+        return;
+    }
+    if (irq >= 8) {
+        out8(0xA0, 0x20);
+    }
+    out8(0x20, 0x20);
+}
+
+uint64_t hpetCounter() {
+    if (g_hpet == 0) {
+        return 0;
+    }
+    return *reinterpret_cast<volatile uint64_t*>(g_hpet + 0xF0);
+}
+
+bool startLapicTimer(uint32_t frequency_hz) {
+    if (!g_apic_active || g_hpet == 0 || g_hpet_period_fs == 0 || frequency_hz == 0) {
+        return false;
+    }
+
+    lapicReg(kLapicTimerDivide) = 0x3; // divide by 16
+    lapicReg(kLapicTimerLvt) = 0x10000 | kTimerVector; // masked, one-shot
+    lapicReg(kLapicTimerInitial) = 0xFFFFFFFFu;
+
+    // Calibrate over 10 ms of HPET time.
+    const uint64_t ticks_10ms = 10000000000000ull / g_hpet_period_fs;
+    const uint64_t start = hpetCounter();
+    uint64_t spins = 0;
+    while (hpetCounter() - start < ticks_10ms) {
+        if (++spins > 200000000ull) {
+            serialWrite("apic: HPET calibration timed out\n");
+            return false;
+        }
+    }
+    const uint32_t elapsed = 0xFFFFFFFFu - lapicReg(kLapicTimerCurrent);
+    if (elapsed == 0) {
+        return false;
+    }
+    const uint32_t counts_per_tick =
+        static_cast<uint32_t>((static_cast<uint64_t>(elapsed) * 100) / frequency_hz);
+    if (counts_per_tick == 0) {
+        return false;
+    }
+
+    lapicReg(kLapicTimerLvt) = 0x20000 | kTimerVector; // periodic, unmasked
+    lapicReg(kLapicTimerInitial) = counts_per_tick;
+    serialWrite("apic: LAPIC timer counts/tick=");
+    serialWriteHex(counts_per_tick);
+    serialWrite("\n");
+    return true;
+}
+
+} // namespace sagami::kernel

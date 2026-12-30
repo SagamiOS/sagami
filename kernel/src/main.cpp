@@ -1,4 +1,5 @@
 #include "sagami/kernel/Acpi.hpp"
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Bga.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DisplayDevice.hpp"
@@ -196,6 +197,7 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
 
         initializePhysicalMemory(info);
         initializeAcpiPower(info);
+        initializeInterruptController();
         initializeVideoDriver(info);
         initializeHardwareDevices();
         initializeNetwork();
@@ -250,7 +252,6 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                     framebuffer.presentFrom(drag_buffer);
                     Rect displayed_cursor_rect = desktop.cursorDamageRect();
 
-                    remapPic();
                     initializeIdt();
                     initializeSyscalls();
                     initializeVfs();
@@ -265,10 +266,11 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                     setIrqHandler(0, timerIrqHandler);
                     setIrqHandler(1, keyboardIrqHandler);
                     setIrqHandler(12, mouseIrqHandler);
-                    setIrqMask(0, false);
-                    setIrqMask(1, false);
-                    setIrqMask(2, false);
-                    setIrqMask(12, false);
+                    enableIrq(1);
+                    enableIrq(12);
+                    if (!startLapicTimer(kTimerHz)) {
+                        enableIrq(0); // PIT timer fallback
+                    }
 
 #ifdef SAGAMI_RUN_USERMODE_TEST
                     serialWrite("starting usermode test\n");

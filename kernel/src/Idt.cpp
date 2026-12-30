@@ -1,5 +1,6 @@
 #include "sagami/kernel/Idt.hpp"
 
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Interrupt.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Scheduler.hpp"
@@ -42,6 +43,7 @@ DECLARE_ISR(20); DECLARE_ISR(21); DECLARE_ISR(22); DECLARE_ISR(23);
 DECLARE_ISR(24); DECLARE_ISR(25); DECLARE_ISR(26); DECLARE_ISR(27);
 DECLARE_ISR(28); DECLARE_ISR(29); DECLARE_ISR(30); DECLARE_ISR(31);
 DECLARE_ISR(128);
+DECLARE_ISR(255);
 
 #define DECLARE_IRQ(n) extern "C" void irq##n()
 DECLARE_IRQ(0); DECLARE_IRQ(1); DECLARE_IRQ(2); DECLARE_IRQ(3);
@@ -62,12 +64,6 @@ void setGate(uint8_t index, void (*handler)(), uint8_t flags = 0x8E, uint8_t ist
     };
 }
 
-void sendEoi(uint8_t irq) {
-    if (irq >= 8) {
-        out8(0xA0, 0x20);
-    }
-    out8(0x20, 0x20);
-}
 
 uintptr_t resumeFrame(InterruptFrame* frame) {
     InterruptFrame* next = reinterpret_cast<InterruptFrame*>(schedule(frame));
@@ -107,6 +103,7 @@ void initializeIdt() {
         setGate(32 + i, irqs[i]);
     }
     setGate(0x80, isr128, 0xEE);
+    setGate(0xFF, isr255);
 
     IdtPointer pointer {
         .limit = static_cast<uint16_t>(sizeof(g_idt) - 1),
@@ -142,8 +139,12 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
         if (g_irq_handlers[irq] != nullptr) {
             g_irq_handlers[irq]();
         }
-        sendEoi(irq);
+        endOfInterrupt(irq);
         return resumeFrame(frame);
+    }
+
+    if (frame->vector == 0xFF) {
+        return resumeFrame(frame); // APIC spurious interrupt: no EOI
     }
 
     if (frame->vector < 32) {

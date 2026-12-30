@@ -88,6 +88,7 @@ OBJS := \
 	$(BUILD_DIR)/user_mode.o \
 	$(BUILD_DIR)/user_test.o \
 	$(BUILD_DIR)/Acpi.o \
+	$(BUILD_DIR)/Apic.o \
 	$(BUILD_DIR)/Audio.o \
 	$(BUILD_DIR)/Bga.o \
 	$(BUILD_DIR)/main.o \
@@ -199,6 +200,9 @@ $(BUILD_DIR)/user_test.o: kernel/arch/x86/user_test.S | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Acpi.o: kernel/src/Acpi.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/Apic.o: kernel/src/Apic.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Audio.o: kernel/modules/Audio.cpp | $(BUILD_DIR)

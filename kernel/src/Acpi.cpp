@@ -57,6 +57,8 @@ uint16_t g_pm1b_control_block = 0;
 uint16_t g_sleep_type_a = 0;
 uint16_t g_sleep_type_b = 0;
 bool g_power_ready = false;
+AcpiMadtInfo g_madt;
+uintptr_t g_hpet_address = 0;
 
 bool signatureEquals(const char* signature, const char* expected, uint32_t length) {
     for (uint32_t i = 0; i < length; ++i) {
@@ -189,6 +191,85 @@ bool setupFromFadt(const Fadt* fadt) {
     return true;
 }
 
+void parseMadt(const SdtHeader* header) {
+    if (!validSdt(header, "APIC") || header->length < sizeof(SdtHeader) + 8) {
+        return;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+    g_madt = {};
+    g_madt.present = true;
+    g_madt.lapic_address = *reinterpret_cast<const uint32_t*>(bytes + sizeof(SdtHeader));
+
+    uint32_t offset = sizeof(SdtHeader) + 8;
+    while (offset + 2 <= header->length) {
+        const uint8_t type = bytes[offset];
+        const uint8_t length = bytes[offset + 1];
+        if (length < 2 || offset + length > header->length) {
+            break;
+        }
+        const uint8_t* entry = bytes + offset;
+        if (type == 0 && length >= 8) {
+            // Processor local APIC; flags bit 0 = enabled.
+            if ((*reinterpret_cast<const uint32_t*>(entry + 4) & 1u) != 0) {
+                ++g_madt.cpu_count;
+            }
+        } else if (type == 1 && length >= 12 && g_madt.ioapic_address == 0) {
+            g_madt.ioapic_address = *reinterpret_cast<const uint32_t*>(entry + 4);
+            g_madt.ioapic_gsi_base = *reinterpret_cast<const uint32_t*>(entry + 8);
+        } else if (type == 2 && length >= 10) {
+            const uint8_t source_irq = entry[3];
+            if (source_irq < 16) {
+                AcpiInterruptOverride& override = g_madt.overrides[source_irq];
+                override.source_irq = source_irq;
+                override.gsi = *reinterpret_cast<const uint32_t*>(entry + 4);
+                override.flags = *reinterpret_cast<const uint16_t*>(entry + 8);
+                override.present = true;
+            }
+        } else if (type == 5 && length >= 12) {
+            g_madt.lapic_address =
+                static_cast<uintptr_t>(*reinterpret_cast<const uint64_t*>(entry + 4));
+        }
+        offset += length;
+    }
+    serialWrite("acpi: MADT cpus=");
+    serialWriteHex(g_madt.cpu_count);
+    serialWrite(" lapic=");
+    serialWriteHex(g_madt.lapic_address);
+    serialWrite(" ioapic=");
+    serialWriteHex(g_madt.ioapic_address);
+    serialWrite("\n");
+}
+
+void parseHpet(const SdtHeader* header) {
+    // HPET table: header, event timer block id, generic address
+    // structure (12 bytes, address at +4), then numbering fields.
+    if (!validSdt(header, "HPET") || header->length < sizeof(SdtHeader) + 4 + 12) {
+        return;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+    if (bytes[sizeof(SdtHeader) + 4] != 0) {
+        return; // address space must be system memory
+    }
+    g_hpet_address = static_cast<uintptr_t>(
+        *reinterpret_cast<const uint64_t*>(bytes + sizeof(SdtHeader) + 8));
+    serialWrite("acpi: HPET at ");
+    serialWriteHex(g_hpet_address);
+    serialWrite("\n");
+}
+
+void visitTable(const SdtHeader* header) {
+    if (header == nullptr || header->length < sizeof(SdtHeader)) {
+        return;
+    }
+    if (validSdt(header, "FACP")) {
+        setupFromFadt(reinterpret_cast<const Fadt*>(header));
+    } else if (validSdt(header, "APIC")) {
+        parseMadt(header);
+    } else if (validSdt(header, "HPET")) {
+        parseHpet(header);
+    }
+}
+
 bool setupFromRsdt(const SdtHeader* rsdt) {
     if (!validSdt(rsdt, "RSDT")) {
         return false;
@@ -197,13 +278,9 @@ bool setupFromRsdt(const SdtHeader* rsdt) {
     const uint32_t entries = (rsdt->length - sizeof(SdtHeader)) / sizeof(uint32_t);
     const auto* entry = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(rsdt) + sizeof(SdtHeader));
     for (uint32_t i = 0; i < entries; ++i) {
-        const auto* header = reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i]));
-        if (validSdt(header, "FACP")) {
-            return setupFromFadt(reinterpret_cast<const Fadt*>(header));
-        }
+        visitTable(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i])));
     }
-
-    return false;
+    return g_power_ready;
 }
 
 bool setupFromXsdt(const SdtHeader* xsdt) {
@@ -214,13 +291,9 @@ bool setupFromXsdt(const SdtHeader* xsdt) {
     const uint32_t entries = (xsdt->length - sizeof(SdtHeader)) / sizeof(uint64_t);
     const auto* entry = reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(xsdt) + sizeof(SdtHeader));
     for (uint32_t i = 0; i < entries; ++i) {
-        const auto* header = reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i]));
-        if (validSdt(header, "FACP")) {
-            return setupFromFadt(reinterpret_cast<const Fadt*>(header));
-        }
+        visitTable(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(entry[i])));
     }
-
-    return false;
+    return g_power_ready;
 }
 
 bool setupFromRsdp(const Rsdp* rsdp) {
@@ -247,6 +320,8 @@ bool setupFromRsdp(const Rsdp* rsdp) {
 
 void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
     g_power_ready = false;
+    g_madt = {};
+    g_hpet_address = 0;
     if (multiboot_info == nullptr) {
         return;
     }
@@ -268,6 +343,14 @@ void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
     }
 
     serialWrite("acpi: power control unavailable\n");
+}
+
+const AcpiMadtInfo& acpiMadtInfo() {
+    return g_madt;
+}
+
+uintptr_t acpiHpetAddress() {
+    return g_hpet_address;
 }
 
 bool acpiPowerReady() {
