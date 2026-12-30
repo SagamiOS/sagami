@@ -10,6 +10,7 @@
 #include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Pit.hpp"
+#include "sagami/kernel/RamFs.hpp"
 #include "sagami/kernel/Rtc.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/UserProcess.hpp"
@@ -553,7 +554,7 @@ void registerDevice(const char* path, File* device_file) {
     g_devices[g_device_count++] = {path, device_file};
 }
 
-File* vfsOpen(const char* path, uint32_t) {
+File* vfsOpen(const char* path, uint32_t flags) {
     if (path == nullptr) {
         return nullptr;
     }
@@ -650,6 +651,9 @@ File* vfsOpen(const char* path, uint32_t) {
         return createStaticVirtualFile("ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked\n");
     }
 
+    if (stringEquals(path, "/tmp") || startsWith(path, "/tmp/")) {
+        return ramfsOpen(path, flags);
+    }
     if (startsWith(path, "/disk")) {
         const char* subpath = path + 5;
         if (subpath[0] == '\0') {
@@ -694,6 +698,9 @@ bool vfsStat(const char* path, VfsStat& out) {
         return true;
     }
 
+    if (stringEquals(path, "/tmp") || startsWith(path, "/tmp/")) {
+        return ramfsStat(path, out);
+    }
     if (startsWith(path, "/disk")) {
         const char* subpath = path + 5;
         if (subpath[0] == '\0') {
@@ -779,7 +786,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
         return false;
     }
 
-    const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
+    const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "tmp", "disk", "doom.wad"};
     const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full", "random", "urandom", "tty", "rtc"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd", "os-release", "passwd", "group", "hostname", "shells"};
@@ -789,6 +796,9 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     const char* iso_boot_names[] = {"grub", "sagami-os.elf"};
     const char* iso_boot_grub_names[] = {"grub.cfg"};
 
+    if (stringEquals(path, "/tmp") || startsWith(path, "/tmp/")) {
+        return ramfsReadDir(path, index, out);
+    }
     const char** names = nullptr;
     uint32_t count = 0;
     VfsNodeType default_type = VfsNodeType::File;

@@ -121,6 +121,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/PhysicalMemory.cpp \
 	kernel/src/Pic.cpp \
 	kernel/src/Pit.cpp \
+	kernel/src/RamFs.cpp \
 	kernel/src/Rtc.cpp \
 	kernel/src/Scheduler.cpp \
 	kernel/src/Serial.cpp \
