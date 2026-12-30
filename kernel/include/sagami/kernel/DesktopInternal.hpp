@@ -57,6 +57,8 @@ struct MinesState {
     bool game_over = false;
     bool won = false;
     bool initialized = false;
+    uint32_t started_tick = 0;
+    uint32_t finished_tick = 0;
 };
 
 struct MonitorState {
