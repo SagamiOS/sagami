@@ -8,11 +8,12 @@
  * Address layout inside the 66 MiB user window (1 GiB..1 GiB+66 MiB):
  *   0x40000000  ELF image (text/rodata/data/bss incl. the 40 MiB heap
  *               arena from shim/libc.c), roughly 41 MiB
- *   0x43000000  display backbuffer memfd mapping (pitch*height bytes;
- *               3 MiB at 1024x768, 14.7 MiB at 2560x1440)
- * The frontbuffer is never mapped into user space: frames are drawn
- * into the backbuffer and handed to the kernel with the page-flip
- * display command, which copies it to the real framebuffer.
+ *   0x43000000  display backbuffer memfd mapping (640x400x4 bytes)
+ * The frontbuffer is never mapped into user space: each frame is
+ * drawn into the backbuffer at DOOM's native resolution and handed
+ * to the kernel with the window-frame display command, so the
+ * desktop composites it inside the DOOM window (windowed mode)
+ * instead of DOOM taking over the whole screen.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -125,23 +126,25 @@ static int open_display(void) {
         (int)sizeof(mode)) {
         return -1;
     }
-    g_gfx.width = mode.width;
-    g_gfx.height = mode.height;
-    g_gfx.pitch = mode.pitch;
-    g_gfx.bpp = mode.bpp;
-    g_gfx.framebuffer_size = mode.framebuffer_size;
     if (mode.bpp != 32) {
         printf("doom: display bpp %u not supported (need 32)\n", mode.bpp);
         return -1;
     }
-    g_gfx.backbuffer_fd = sagami_memfd_create((int)mode.framebuffer_size);
+    /* Windowed mode: the backbuffer is DOOM's native frame, tightly
+     * packed, and the desktop scales it into the window. */
+    g_gfx.width = DOOMGENERIC_RESX;
+    g_gfx.height = DOOMGENERIC_RESY;
+    g_gfx.pitch = DOOMGENERIC_RESX * 4u;
+    g_gfx.bpp = 32;
+    g_gfx.framebuffer_size = g_gfx.pitch * g_gfx.height;
+    g_gfx.backbuffer_fd = sagami_memfd_create((int)g_gfx.framebuffer_size);
     if (g_gfx.backbuffer_fd < 0 ||
         sagami_ftruncate(g_gfx.backbuffer_fd,
-                         (int)mode.framebuffer_size) < 0) {
+                         (int)g_gfx.framebuffer_size) < 0) {
         return -1;
     }
     long mapped = sagami_mmap(BACKBUFFER_ADDRESS,
-                              (int)mode.framebuffer_size,
+                              (int)g_gfx.framebuffer_size,
                               g_gfx.backbuffer_fd);
     if (mapped < 0) {
         printf("doom: backbuffer mmap failed (%ld)\n", mapped);
@@ -163,44 +166,15 @@ void DG_DrawFrame(void) {
     if (!g_display_ok) {
         return;
     }
-    /* DG_ScreenBuffer is DOOMGENERIC_RESX x DOOMGENERIC_RESY pixels of
-     * 0x00RRGGBB (doomgeneric's default rgba8888 offsets). Scale by an
-     * integer factor when it fits, nearest-neighbour otherwise, and
-     * centre with black borders. */
-    int src_w = DOOMGENERIC_RESX;
-    int src_h = DOOMGENERIC_RESY;
-    int dst_w = (int)g_gfx.width;
-    int dst_h = (int)g_gfx.height;
-    int scale = dst_w / src_w < dst_h / src_h ? dst_w / src_w
-                                               : dst_h / src_h;
-    int out_w, out_h;
-    if (scale >= 1) {
-        out_w = src_w * scale;
-        out_h = src_h * scale;
-    } else {
-        scale = 0;
-        out_w = dst_w;
-        out_h = dst_w * src_h / src_w;
-        if (out_h > dst_h) {
-            out_h = dst_h;
-            out_w = dst_h * src_w / src_h;
-        }
+    /* DG_ScreenBuffer is DOOMGENERIC_RESX x DOOMGENERIC_RESY pixels
+     * of 0x00RRGGBB (doomgeneric's default rgba8888 offsets). Copy
+     * 1:1 with opaque alpha; the desktop scales it into the window. */
+    const int count = DOOMGENERIC_RESX * DOOMGENERIC_RESY;
+    for (int i = 0; i < count; ++i) {
+        g_gfx.backbuffer[i] =
+            0xFF000000u | (DG_ScreenBuffer[i] & 0x00FFFFFFu);
     }
-    int origin_x = (dst_w - out_w) / 2;
-    int origin_y = (dst_h - out_h) / 2;
-    sagami_gfx_clear(&g_gfx, 0xFF000000u);
-    for (int y = 0; y < out_h; ++y) {
-        int src_y = scale >= 1 ? y / scale : y * src_h / out_h;
-        const pixel_t* src_row = DG_ScreenBuffer + src_y * src_w;
-        sagami_u32* dst_row =
-            g_gfx.backbuffer +
-            (origin_y + y) * (g_gfx.pitch / 4u) + origin_x;
-        for (int x = 0; x < out_w; ++x) {
-            int src_x = scale >= 1 ? x / scale : x * src_w / out_w;
-            dst_row[x] = 0xFF000000u | (src_row[src_x] & 0x00FFFFFFu);
-        }
-    }
-    sagami_gfx_flip(&g_gfx);
+    sagami_gfx_present_window(&g_gfx, DOOMGENERIC_RESX, DOOMGENERIC_RESY);
 }
 
 void DG_SetWindowTitle(const char* title) {

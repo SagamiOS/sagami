@@ -3,6 +3,7 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/MemoryObject.hpp"
 #include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Socket.hpp"
 
 namespace sagami::kernel {
@@ -17,6 +18,15 @@ bool g_mode_pending = true;
 bool g_page_flip_pending = false;
 uint32_t g_sequence = 0;
 uint32_t g_frontbuffer_address = 0;
+
+// Client window frame storage, allocated once at the maximum size so
+// the compositor's pointer never moves between submissions.
+constexpr uint32_t kClientFrameMaxWidth = 1280;
+constexpr uint32_t kClientFrameMaxHeight = 800;
+uint32_t* g_client_pixels = nullptr;
+uint32_t g_client_width = 0;
+uint32_t g_client_height = 0;
+uint32_t g_client_sequence = 0;
 
 constexpr uint32_t kEventCapacity = 32;
 DisplayEvent g_events[kEventCapacity];
@@ -84,6 +94,49 @@ void copyToFrontbuffer(MemoryObject& source, uint32_t x, uint32_t y, uint32_t wi
     }
 }
 
+bool storeClientFrame(MemoryObject& source, uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || width > kClientFrameMaxWidth ||
+        height > kClientFrameMaxHeight) {
+        return false;
+    }
+    const uint32_t byte_size = width * height * 4;
+    if (byte_size > source.size) {
+        return false;
+    }
+    if (g_client_pixels == nullptr) {
+        const uint32_t frames =
+            (kClientFrameMaxWidth * kClientFrameMaxHeight * 4 + kPageSize - 1) /
+            kPageSize;
+        const uintptr_t memory = allocateFrames(frames);
+        if (memory == 0) {
+            return false;
+        }
+        g_client_pixels = reinterpret_cast<uint32_t*>(memory);
+    }
+    // The source pages are not necessarily physically contiguous, so
+    // copy page by page instead of treating pages[0] as a flat buffer.
+    auto* destination = reinterpret_cast<uint8_t*>(g_client_pixels);
+    uint32_t copied = 0;
+    for (uint32_t page = 0; copied < byte_size && page < source.page_count;
+         ++page) {
+        const auto* source_page =
+            reinterpret_cast<const uint8_t*>(source.pages[page]);
+        const uint32_t chunk =
+            byte_size - copied < kPageSize ? byte_size - copied : kPageSize;
+        for (uint32_t i = 0; i < chunk; ++i) {
+            destination[copied + i] = source_page[i];
+        }
+        copied += chunk;
+    }
+    if (copied < byte_size) {
+        return false;
+    }
+    g_client_width = width;
+    g_client_height = height;
+    ++g_client_sequence;
+    return true;
+}
+
 uint32_t alignUp(uint32_t value) {
     return (value + kPageSize - 1) & ~(kPageSize - 1);
 }
@@ -129,6 +182,18 @@ int32_t displayWrite(File&, const char* buffer, uint32_t length) {
             }
         }
         g_page_flip_pending = true;
+        return static_cast<int32_t>(sizeof(DisplayCommand));
+    }
+
+    if (command->type ==
+        static_cast<uint32_t>(DisplayCommandType::WindowFrame)) {
+        File* file = kernelFdTable().get(command->buffer_fd);
+        MemoryObject* object =
+            file != nullptr ? memoryObjectFromFile(*file) : nullptr;
+        if (object == nullptr ||
+            !storeClientFrame(*object, command->width, command->height)) {
+            return -22;
+        }
         return static_cast<int32_t>(sizeof(DisplayCommand));
     }
 
@@ -210,6 +275,21 @@ void displayDeviceOnVBlank() {
             .sequence = g_sequence,
         });
     }
+}
+
+bool displayClientFrame(DisplayClientFrame& frame) {
+    if (g_client_pixels == nullptr || g_client_sequence == 0) {
+        return false;
+    }
+    frame.pixels = g_client_pixels;
+    frame.width = g_client_width;
+    frame.height = g_client_height;
+    frame.sequence = g_client_sequence;
+    return true;
+}
+
+uint32_t displayClientFrameSequence() {
+    return g_client_sequence;
 }
 
 } // namespace sagami::kernel

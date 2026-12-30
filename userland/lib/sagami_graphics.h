@@ -25,6 +25,9 @@ enum {
 
 enum {
     SAGAMI_DISPLAY_COMMAND_PAGE_FLIP = 1,
+    /* Tightly packed width*height 0xAARRGGBB frame composited by the
+     * desktop inside a window instead of taking over the screen. */
+    SAGAMI_DISPLAY_COMMAND_WINDOW_FRAME = 2,
 };
 
 struct sagami_display_mode_info {
@@ -143,6 +146,25 @@ static inline void sagami_gfx_flip(sagami_gfx_context_t* ctx) {
     command.y = 0;
     command.width = ctx->width;
     command.height = ctx->height;
+    sagami_write(ctx->display_fd, (const char*)&command, sizeof(command));
+}
+
+/* Present the backbuffer as a window-sized frame. The backbuffer must
+ * hold width*height tightly packed pixels (pitch == width * 4). */
+static inline void sagami_gfx_present_window(sagami_gfx_context_t* ctx,
+                                             sagami_u32 width,
+                                             sagami_u32 height) {
+    if (!ctx || ctx->display_fd < 0 || ctx->backbuffer_fd < 0) {
+        return;
+    }
+
+    struct sagami_display_command command;
+    command.type = SAGAMI_DISPLAY_COMMAND_WINDOW_FRAME;
+    command.buffer_fd = (sagami_u32)ctx->backbuffer_fd;
+    command.x = 0;
+    command.y = 0;
+    command.width = width;
+    command.height = height;
     sagami_write(ctx->display_fd, (const char*)&command, sizeof(command));
 }
 
