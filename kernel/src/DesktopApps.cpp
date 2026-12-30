@@ -646,14 +646,40 @@ void Desktop::drawMinesweeper(Framebuffer& framebuffer, const WindowModel& windo
     else if (g_suite.mines.won) face = " B-) ";
     font.drawText(framebuffer, reset_rect.x + 14, reset_rect.y + 7, face, {255, 220, 100, 255});
     
-    font.drawText(framebuffer, panel_x, panel_y + 40, "Controls:", {200, 210, 220, 255});
-    font.drawText(framebuffer, panel_x, panel_y + 58, "L-Click: Reveal", {170, 180, 190, 255});
-    font.drawText(framebuffer, panel_x, panel_y + 76, "R-Click: Flag", {170, 180, 190, 255});
+    int flags = 0;
+    for (int idx = 0; idx < 64; ++idx) {
+        if (g_suite.mines.grid[idx] & 4) ++flags;
+    }
+    char mines_text[24] = "Mines: ";
+    int remaining = MinesState::mine_count - flags;
+    int pos = 7;
+    if (remaining < 0) { mines_text[pos++] = '-'; remaining = -remaining; }
+    if (remaining >= 10) mines_text[pos++] = static_cast<char>('0' + remaining / 10);
+    mines_text[pos++] = static_cast<char>('0' + remaining % 10);
+    mines_text[pos] = '\0';
+    font.drawText(framebuffer, panel_x, panel_y + 34, mines_text, {255, 210, 100, 255});
+    uint32_t elapsed = 0;
+    if (g_suite.mines.initialized) {
+        uint32_t end = g_suite.mines.finished_tick != 0 ? g_suite.mines.finished_tick : timerTicks();
+        elapsed = (end - g_suite.mines.started_tick) / 120;
+    }
+    char time_text[24] = "Time: ";
+    pos = 6;
+    uint32_t value = elapsed;
+    char digits[12] {}; int count = 0;
+    if (value == 0) digits[count++] = '0';
+    while (value > 0) { digits[count++] = static_cast<char>('0' + value % 10); value /= 10; }
+    while (count > 0) time_text[pos++] = digits[--count];
+    time_text[pos++] = 's'; time_text[pos] = '\0';
+    font.drawText(framebuffer, panel_x, panel_y + 50, time_text, {200, 220, 255, 255});
+    font.drawText(framebuffer, panel_x, panel_y + 72, "Controls:", {200, 210, 220, 255});
+    font.drawText(framebuffer, panel_x, panel_y + 90, "L-Click: Reveal", {170, 180, 190, 255});
+    font.drawText(framebuffer, panel_x, panel_y + 108, "R-Click: Flag", {170, 180, 190, 255});
     
     if (g_suite.mines.game_over) {
-        font.drawText(framebuffer, panel_x, panel_y + 100, "GAME OVER", {255, 100, 100, 255});
+        font.drawText(framebuffer, panel_x, panel_y + 132, "GAME OVER", {255, 100, 100, 255});
     } else if (g_suite.mines.won) {
-        font.drawText(framebuffer, panel_x, panel_y + 100, "YOU WIN!", {100, 255, 120, 255});
+        font.drawText(framebuffer, panel_x, panel_y + 132, "YOU WIN!", {100, 255, 120, 255});
     }
 }
 
