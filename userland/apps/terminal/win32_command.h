@@ -20,6 +20,7 @@
 #include "win32_explorer_ui.h"
 #include "win32_explorer_crt.h"
 #include "win32_explorer_shell.h"
+#include "win32_explorer_misc2.h"
 #include "win32_symbols.h"
 #include "win32_pe.h"
 #include "win32_sample.h"

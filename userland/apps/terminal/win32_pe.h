@@ -459,6 +459,7 @@ static void w32_reset_runtime(void) {
     w32_explorer_ui_reset();
     w32_explorer_crt_reset();
     w32_explorer_shell_reset();
+    w32_explorer_misc2_reset();
     w32_menu_owner = -1;
     w32_menu_track = 0;
     w32_menu_loop_active = 0;
