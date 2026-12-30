@@ -1,19 +1,20 @@
-static inline int syscall3(int number, int arg0, int arg1, int arg2) {
+static inline int syscall3(int number, long arg0, long arg1, long arg2) {
     int result;
+    register long r10 __asm__("r10") = arg1;
     __asm__ volatile(
-        "int $0x80"
+        "syscall"
         : "=a"(result)
-        : "a"(number), "b"(arg0), "c"(arg1), "d"(arg2)
-        : "memory");
+        : "a"(number), "b"(arg0), "r"(r10), "d"(arg2)
+        : "rcx", "r11", "memory");
     return result;
 }
 
 static int write(int fd, const char* text, int length) {
-    return syscall3(2, fd, (int)text, length);
+    return syscall3(2, fd, (long)text, length);
 }
 
 static int open(const char* path, int flags) {
-    return syscall3(6, (int)path, flags, 0);
+    return syscall3(6, (long)path, flags, 0);
 }
 
 static int close(int fd) {
@@ -21,7 +22,7 @@ static int close(int fd) {
 }
 
 static int read(int fd, char* buffer, int length) {
-    return syscall3(9, fd, (int)buffer, length);
+    return syscall3(9, fd, (long)buffer, length);
 }
 
 static int poll_fd(int fd) {
@@ -29,7 +30,7 @@ static int poll_fd(int fd) {
 }
 
 static int socketpair(int out_fds[2]) {
-    return syscall3(10, (int)out_fds, 0, 0);
+    return syscall3(10, (long)out_fds, 0, 0);
 }
 
 static int sendfd(int socket_fd, int fd_to_send) {
@@ -49,7 +50,7 @@ static int memfd_create(int size) {
 }
 
 static void* mmap(void* address, int length, int fd) {
-    return (void*)syscall3(3, (int)address, length, fd);
+    return (void*)syscall3(3, (long)address, length, fd);
 }
 
 struct DisplayModeInfo {

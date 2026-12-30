@@ -6,7 +6,7 @@ _start:
     call main
     mov %rax, %rbx
     mov $1, %rax
-    int $0x80
+    syscall
 .hang:
     jmp .hang
 

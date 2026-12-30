@@ -5,7 +5,7 @@ _start:
     call main
     mov %eax, %ebx
     mov $1, %eax
-    int $0x80
+    syscall
 .hang:
     jmp .hang
 

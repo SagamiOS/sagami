@@ -68,6 +68,14 @@ void sendEoi(uint8_t irq) {
     out8(0x20, 0x20);
 }
 
+uintptr_t resumeFrame(InterruptFrame* frame) {
+    InterruptFrame* next = reinterpret_cast<InterruptFrame*>(schedule(frame));
+    if ((next->cs & 3) == 3) {
+        switchToUserGs();
+    }
+    return reinterpret_cast<uintptr_t>(next);
+}
+
 uintptr_t readCr2() {
     uintptr_t value;
     asm volatile("mov %%cr2, %0" : "=r"(value));
@@ -113,18 +121,19 @@ void setIrqHandler(uint8_t irq, IrqHandler handler) {
 }
 
 extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
+    enterKernelGs();
     if (frame->vector == 0x80) {
         SyscallRegisters registers {
             .rax = frame->rax,
             .rbx = frame->rbx,
-            .rcx = frame->rcx,
+            .r10 = frame->r10,
             .rdx = frame->rdx,
             .rsi = frame->rsi,
             .rdi = frame->rdi,
             .rbp = frame->rbp,
         };
         frame->rax = dispatchSyscall(registers);
-        return schedule(frame);
+        return resumeFrame(frame);
     }
 
     if (frame->vector >= 32 && frame->vector < 48) {
@@ -133,7 +142,7 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
             g_irq_handlers[irq]();
         }
         sendEoi(irq);
-        return schedule(frame);
+        return resumeFrame(frame);
     }
 
     if (frame->vector < 32) {
@@ -155,7 +164,7 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
         }
     }
 
-    return schedule(frame);
+    return resumeFrame(frame);
 }
 
 } // namespace sagami::kernel

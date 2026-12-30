@@ -3,6 +3,7 @@
 #include "sagami/kernel/Framebuffer.hpp"
 #include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Serial.hpp"
+#include "sagami/kernel/Syscall.hpp"
 #include "sagami/kernel/UserMode.hpp"
 
 #include <stdint.h>
@@ -55,6 +56,7 @@ void clearPage(uint8_t* page) {
     };
 
     serialWrite("usermode: enter ring3\n");
+    switchToUserGs();
     enterUserMode(context);
 
     for (;;) {

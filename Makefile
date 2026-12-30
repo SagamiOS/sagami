@@ -84,6 +84,7 @@ OBJS := \
 	$(BUILD_DIR)/boot.o \
 	$(BUILD_DIR)/gdt_load.o \
 	$(BUILD_DIR)/interrupts.o \
+	$(BUILD_DIR)/syscall.o \
 	$(BUILD_DIR)/user_mode.o \
 	$(BUILD_DIR)/user_test.o \
 	$(BUILD_DIR)/Acpi.o \
@@ -119,6 +120,7 @@ OBJS := \
 	$(BUILD_DIR)/Serial.o \
 	$(BUILD_DIR)/Socket.o \
 	$(BUILD_DIR)/Syscall.o \
+	$(BUILD_DIR)/UserAccess.o \
 	$(BUILD_DIR)/ElfLoader.o \
 	$(BUILD_DIR)/UserProcess.o \
 	$(BUILD_DIR)/UserMode.o \
@@ -185,6 +187,9 @@ $(BUILD_DIR)/gdt_load.o: kernel/arch/x86/gdt_load.S | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/interrupts.o: kernel/arch/x86/interrupts.S | $(BUILD_DIR)
+	$(AS) $(ASFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/syscall.o: kernel/arch/x86/syscall.S | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/user_mode.o: kernel/arch/x86/user_mode.S | $(BUILD_DIR)
@@ -293,6 +298,9 @@ $(BUILD_DIR)/Socket.o: kernel/drivers/Network/Socket.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Syscall.o: kernel/src/Syscall.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/UserAccess.o: kernel/src/UserAccess.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/ElfLoader.o: kernel/src/ElfLoader.cpp | $(BUILD_DIR)

@@ -66,10 +66,13 @@ struct KernelDirEntry {
     uint32_t size = 0;
 };
 
+// Syscall ABI: number in rax, arguments in rbx, r10, rdx. r10 carries
+// the second argument because SYSCALL overwrites rcx with the return
+// address (the same reason Linux uses r10).
 struct SyscallRegisters {
     uintptr_t rax = 0;
     uintptr_t rbx = 0;
-    uintptr_t rcx = 0;
+    uintptr_t r10 = 0;
     uintptr_t rdx = 0;
     uintptr_t rsi = 0;
     uintptr_t rdi = 0;
@@ -77,6 +80,11 @@ struct SyscallRegisters {
 };
 
 void initializeSyscalls();
+// GS base discipline: kernel GS while in the kernel, 0 in user mode.
+// interruptDispatch calls these around frame resumes; direct ring-3
+// entry points must call switchToUserGs before iretq.
+void enterKernelGs();
+void switchToUserGs();
 uintptr_t dispatchSyscall(SyscallRegisters& registers);
 uint32_t debugSysWriteCount();
 bool debugProcessExited();

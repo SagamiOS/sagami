@@ -121,10 +121,10 @@ void runEmbeddedInitProcess() {
     frame->vector = 0;
     frame->error = 0;
     frame->rip = image.entry;
-    frame->cs = 0x1B;
+    frame->cs = 0x23;
     frame->rflags = 0x202; // IF = 1
     frame->rsp = kUserStackTop - 16;
-    frame->ss = 0x23;
+    frame->ss = 0x1B;
 
     // Initial FXSAVE area below the frame, as the interrupt stub
     // expects: pointer slot at frame-8, 512-byte area below it with

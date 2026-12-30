@@ -1,12 +1,16 @@
 #pragma once
 
+// Syscall ABI: number in rax, arguments in rbx, r10, rdx. The second
+// argument uses r10 because SYSCALL overwrites rcx with the return
+// address. SYSCALL also clobbers r11.
 static inline long sagami_syscall3(long number, long arg0, long arg1, long arg2) {
     long result;
+    register long r10 __asm__("r10") = arg1;
     __asm__ volatile(
-        "int $0x80"
+        "syscall"
         : "=a"(result)
-        : "a"(number), "b"(arg0), "c"(arg1), "d"(arg2)
-        : "memory");
+        : "a"(number), "b"(arg0), "r"(r10), "d"(arg2)
+        : "rcx", "r11", "memory");
     return result;
 }
 

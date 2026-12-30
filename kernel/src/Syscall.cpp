@@ -9,6 +9,8 @@
 #include "sagami/kernel/Rtc.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Socket.hpp"
+#include "sagami/kernel/Gdt.hpp"
+#include "sagami/kernel/UserAccess.hpp"
 #include "sagami/kernel/UserProcess.hpp"
 #include "sagami/kernel/Vfs.hpp"
 #include "sagami/kernel/Io.hpp"
@@ -28,30 +30,36 @@ uintptr_t sysExit(SyscallRegisters&) {
     return 0;
 }
 
+constexpr uint32_t kMaxIoLength = 4096;
+// Single CPU and syscalls run with interrupts masked, so one shared
+// bounce buffer is enough for user/kernel copies.
+char g_io_buffer[kMaxIoLength];
+
 uintptr_t sysWrite(SyscallRegisters& registers) {
     const uint32_t fd = static_cast<uint32_t>(registers.rbx);
-    const auto* buffer = reinterpret_cast<const char*>(registers.rcx);
+    if (registers.rdx > kMaxIoLength) {
+        return static_cast<uintptr_t>(-22); // EINVAL
+    }
     const uint32_t length = static_cast<uint32_t>(registers.rdx);
 
     File* file = kernelFdTable().get(fd);
     if (file == nullptr || file->ops == nullptr || file->ops->write == nullptr) {
         return static_cast<uintptr_t>(-9); // EBADF
     }
-
-    const uintptr_t address = registers.rcx;
-    if (buffer == nullptr || address < kUserBase || length > 4096 || address + length < address) {
+    if (!copyFromUser(g_io_buffer, registers.r10, length)) {
         return static_cast<uintptr_t>(-14); // EFAULT
     }
-
-    return static_cast<uintptr_t>(file->ops->write(*file, buffer, length));
+    return static_cast<uintptr_t>(file->ops->write(*file, g_io_buffer, length));
 }
 
 uintptr_t sysMmap(SyscallRegisters& registers) {
     const uintptr_t requested_address = registers.rbx;
-    const uint32_t length = static_cast<uint32_t>(registers.rcx);
+    const uint32_t length = static_cast<uint32_t>(registers.r10);
     const uint32_t fd = static_cast<uint32_t>(registers.rdx);
 
-    if (requested_address < kUserBase || length == 0) {
+    if (requested_address < kUserBase || requested_address >= kUserLimit ||
+        (requested_address & (kPageSize - 1)) != 0 || length == 0 ||
+        registers.r10 > 0xFFFFFFFFu) {
         return static_cast<uintptr_t>(-22); // EINVAL
     }
 
@@ -74,20 +82,23 @@ uintptr_t sysMmap(SyscallRegisters& registers) {
 
 uintptr_t sysRead(SyscallRegisters& registers) {
     const uint32_t fd = static_cast<uint32_t>(registers.rbx);
-    auto* buffer = reinterpret_cast<char*>(registers.rcx);
+    if (registers.rdx > kMaxIoLength) {
+        return static_cast<uintptr_t>(-22);
+    }
     const uint32_t length = static_cast<uint32_t>(registers.rdx);
 
     File* file = kernelFdTable().get(fd);
     if (file == nullptr || file->ops == nullptr || file->ops->read == nullptr) {
         return static_cast<uintptr_t>(-9);
     }
-
-    const uintptr_t address = registers.rcx;
-    if (buffer == nullptr || address < kUserBase || length > 4096 || address + length < address) {
+    if (!isUserRangeMapped(registers.r10, length, true)) {
         return static_cast<uintptr_t>(-14);
     }
-
-    return static_cast<uintptr_t>(file->ops->read(*file, buffer, length));
+    const int32_t count = file->ops->read(*file, g_io_buffer, length);
+    if (count > 0 && !copyToUser(registers.r10, g_io_buffer, static_cast<uint32_t>(count))) {
+        return static_cast<uintptr_t>(-14);
+    }
+    return static_cast<uintptr_t>(count);
 }
 
 uintptr_t sysPoll(SyscallRegisters& registers) {
@@ -100,37 +111,18 @@ uintptr_t sysPoll(SyscallRegisters& registers) {
 }
 
 uintptr_t sysSocket(SyscallRegisters& registers) {
-    auto* out = reinterpret_cast<int32_t*>(registers.rbx);
-    const uintptr_t address = registers.rbx;
-    if (out == nullptr || address < kUserBase) {
+    if (!isUserRangeMapped(registers.rbx, sizeof(int32_t) * 2, true)) {
         return static_cast<uintptr_t>(-14);
     }
-
     SocketPairResult result = createSocketPair();
     if (result.fd0 < 0 || result.fd1 < 0) {
         return static_cast<uintptr_t>(-24);
     }
-
-    out[0] = result.fd0;
-    out[1] = result.fd1;
+    const int32_t out[2] {result.fd0, result.fd1};
+    if (!copyToUser(registers.rbx, out, sizeof(out))) {
+        return static_cast<uintptr_t>(-14);
+    }
     return 0;
-}
-
-bool copyUserString(uintptr_t user_address, char* out, uint32_t out_capacity) {
-    if (user_address < kUserBase || out_capacity == 0) {
-        return false;
-    }
-
-    const auto* input = reinterpret_cast<const char*>(user_address);
-    for (uint32_t i = 0; i < out_capacity; ++i) {
-        out[i] = input[i];
-        if (out[i] == '\0') {
-            return true;
-        }
-    }
-
-    out[out_capacity - 1] = '\0';
-    return false;
 }
 
 uintptr_t sysOpen(SyscallRegisters& registers) {
@@ -139,7 +131,7 @@ uintptr_t sysOpen(SyscallRegisters& registers) {
         return static_cast<uintptr_t>(-14); // EFAULT
     }
 
-    File* file = vfsOpen(path, static_cast<uint32_t>(registers.rcx));
+    File* file = vfsOpen(path, static_cast<uint32_t>(registers.r10));
     if (file == nullptr) {
         return static_cast<uintptr_t>(-2); // ENOENT
     }
@@ -163,7 +155,7 @@ uintptr_t sysMemfdCreate(SyscallRegisters& registers) {
 }
 
 uintptr_t sysSendFd(SyscallRegisters& registers) {
-    return static_cast<uintptr_t>(socketSendFd(static_cast<uint32_t>(registers.rbx), static_cast<int32_t>(registers.rcx)));
+    return static_cast<uintptr_t>(socketSendFd(static_cast<uint32_t>(registers.rbx), static_cast<int32_t>(registers.r10)));
 }
 
 uintptr_t sysRecvFd(SyscallRegisters& registers) {
@@ -175,30 +167,28 @@ uintptr_t sysFtruncate(SyscallRegisters& registers) {
     if (file == nullptr || file->ops == nullptr || file->ops->truncate == nullptr) {
         return static_cast<uintptr_t>(-9);
     }
-    return static_cast<uintptr_t>(file->ops->truncate(*file, static_cast<uint32_t>(registers.rcx)));
+    return static_cast<uintptr_t>(file->ops->truncate(*file, static_cast<uint32_t>(registers.r10)));
 }
 
 uintptr_t sysSystemInfo(SyscallRegisters& registers) {
-    auto* info = reinterpret_cast<KernelSystemInfo*>(registers.rbx);
-    const uintptr_t address = registers.rbx;
-    if (info == nullptr || address < kUserBase) {
+    KernelSystemInfo info {};
+    info.uptime_seconds = static_cast<uint32_t>(timerTicks()) / 120u;
+    info.total_memory_kib = installedMemoryKib();
+    info.used_memory_kib = physicalMemoryUsedFrames() * 4;
+    const DateTime date_time = readRtcDateTime();
+    info.year = date_time.year;
+    info.month = date_time.month;
+    info.day = date_time.day;
+    info.hour = date_time.hour;
+    info.minute = date_time.minute;
+    info.second = date_time.second;
+    info.page_total = physicalMemoryTotalFrames();
+    info.page_used = physicalMemoryUsedFrames();
+    info.page_free = physicalMemoryFreeFrames();
+    info.process_count = processCount();
+    if (!copyToUser(registers.rbx, &info, sizeof(info))) {
         return static_cast<uintptr_t>(-14);
     }
-
-    info->uptime_seconds = static_cast<uint32_t>(timerTicks()) / 120u;
-    info->total_memory_kib = installedMemoryKib();
-    info->used_memory_kib = physicalMemoryUsedFrames() * 4;
-    const DateTime date_time = readRtcDateTime();
-    info->year = date_time.year;
-    info->month = date_time.month;
-    info->day = date_time.day;
-    info->hour = date_time.hour;
-    info->minute = date_time.minute;
-    info->second = date_time.second;
-    info->page_total = physicalMemoryTotalFrames();
-    info->page_used = physicalMemoryUsedFrames();
-    info->page_free = physicalMemoryFreeFrames();
-    info->process_count = processCount();
     return 0;
 }
 
@@ -215,22 +205,22 @@ void copyKernelString(char* out, uint32_t capacity, const char* input) {
 }
 
 uintptr_t sysProcessInfo(SyscallRegisters& registers) {
-    auto* info = reinterpret_cast<KernelProcessInfo*>(registers.rbx);
-    const uintptr_t address = registers.rbx;
-    if (info == nullptr || address < kUserBase) {
+    KernelProcessInfo info {};
+    if (!copyFromUser(&info, registers.rbx, sizeof(info))) {
         return static_cast<uintptr_t>(-14);
     }
-
     ProcessSnapshot snapshot;
-    if (!processSnapshotAt(info->index, snapshot)) {
+    if (!processSnapshotAt(info.index, snapshot)) {
         return static_cast<uintptr_t>(-2);
     }
-
-    info->pid = snapshot.pid;
-    info->memory_kib = snapshot.memory_kib;
-    info->priority = snapshot.priority;
-    copyKernelString(info->name, sizeof(info->name), snapshot.name);
-    copyKernelString(info->state, sizeof(info->state), snapshot.state);
+    info.pid = snapshot.pid;
+    info.memory_kib = snapshot.memory_kib;
+    info.priority = snapshot.priority;
+    copyKernelString(info.name, sizeof(info.name), snapshot.name);
+    copyKernelString(info.state, sizeof(info.state), snapshot.state);
+    if (!copyToUser(registers.rbx, &info, sizeof(info))) {
+        return static_cast<uintptr_t>(-14);
+    }
     return 0;
 }
 
@@ -256,19 +246,17 @@ uintptr_t sysStat(SyscallRegisters& registers) {
     if (!copyUserString(registers.rbx, path, sizeof(path))) {
         return static_cast<uintptr_t>(-14);
     }
-
-    auto* out = reinterpret_cast<KernelStat*>(registers.rcx);
-    if (out == nullptr || registers.rcx < kUserBase) {
-        return static_cast<uintptr_t>(-14);
-    }
-
     VfsStat stat;
     if (!vfsStat(path, stat)) {
         return static_cast<uintptr_t>(-2);
     }
-    out->type = static_cast<uint32_t>(stat.type);
-    out->size = stat.size;
-    out->mode = stat.mode;
+    KernelStat out {};
+    out.type = static_cast<uint32_t>(stat.type);
+    out.size = stat.size;
+    out.mode = stat.mode;
+    if (!copyToUser(registers.r10, &out, sizeof(out))) {
+        return static_cast<uintptr_t>(-14);
+    }
     return 0;
 }
 
@@ -277,19 +265,17 @@ uintptr_t sysReadDir(SyscallRegisters& registers) {
     if (!copyUserString(registers.rbx, path, sizeof(path))) {
         return static_cast<uintptr_t>(-14);
     }
-
-    auto* out = reinterpret_cast<KernelDirEntry*>(registers.rdx);
-    if (out == nullptr || registers.rdx < kUserBase) {
-        return static_cast<uintptr_t>(-14);
-    }
-
     VfsDirEntry entry;
-    if (!vfsReadDir(path, static_cast<uint32_t>(registers.rcx), entry)) {
+    if (!vfsReadDir(path, static_cast<uint32_t>(registers.r10), entry)) {
         return static_cast<uintptr_t>(-2);
     }
-    copyKernelString(out->name, sizeof(out->name), entry.name);
-    out->type = static_cast<uint32_t>(entry.type);
-    out->size = entry.size;
+    KernelDirEntry out {};
+    copyKernelString(out.name, sizeof(out.name), entry.name);
+    out.type = static_cast<uint32_t>(entry.type);
+    out.size = entry.size;
+    if (!copyToUser(registers.rdx, &out, sizeof(out))) {
+        return static_cast<uintptr_t>(-14);
+    }
     return 0;
 }
 
@@ -330,9 +316,52 @@ using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[23] {};
 
+struct PerCpu {
+    uint64_t kernel_rsp = 0;
+    uint64_t user_rsp = 0;
+};
+
+PerCpu g_per_cpu;
+
+void writeMsr(uint32_t msr, uint64_t value) {
+    asm volatile("wrmsr" : : "c"(msr), "a"(static_cast<uint32_t>(value)),
+                 "d"(static_cast<uint32_t>(value >> 32)));
+}
+
+extern "C" void syscallEntry();
+
 } // namespace
 
+// Read and written from syscall.S; keep the name and type stable.
+volatile uint8_t g_kernel_gs asm("g_kernel_gs") = 1;
+
+void enterKernelGs() {
+    if (g_kernel_gs == 0) {
+        asm volatile("swapgs" ::: "memory");
+        g_kernel_gs = 1;
+    }
+}
+
+void switchToUserGs() {
+    if (g_kernel_gs != 0) {
+        asm volatile("swapgs" ::: "memory");
+        g_kernel_gs = 0;
+    }
+}
+
 void initializeSyscalls() {
+    // SYSCALL/SYSRET setup. STAR bases: syscall CS/SS = 0x08/0x10,
+    // sysret SS/CS = 0x18/0x20 (plus RPL 3). SFMASK clears IF, DF,
+    // TF and AC on entry.
+    g_per_cpu.kernel_rsp = kernelStackTop();
+    g_per_cpu.user_rsp = 0;
+    writeMsr(0xC0000101, reinterpret_cast<uintptr_t>(&g_per_cpu)); // GS base
+    writeMsr(0xC0000102, 0);                                        // kernel GS base (user)
+    g_kernel_gs = 1;
+    writeMsr(0xC0000081, (0x10ull << 48) | (0x08ull << 32));        // STAR
+    writeMsr(0xC0000082, reinterpret_cast<uintptr_t>(&syscallEntry)); // LSTAR
+    writeMsr(0xC0000084, 0x200 | 0x400 | 0x100 | 0x40000);          // SFMASK
+
     g_handlers[static_cast<uint32_t>(SyscallNumber::Exit)] = sysExit;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Write)] = sysWrite;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mmap)] = sysMmap;
