@@ -1955,7 +1955,25 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                               py_slice_eq(node->names[0].text, node->names[0].length,
                                           "Exception") ||
                               py_slice_eq(node->names[0].text, node->names[0].length,
-                                          "BaseException");
+                                          "BaseException") ||
+                              // Exception hierarchy for the common
+                              // built-in families, as in CPython.
+                              (py_slice_eq(node->names[0].text,
+                                           node->names[0].length, "OSError") &&
+                               (py_streq(py_error_kind, "FileNotFoundError") ||
+                                py_streq(py_error_kind, "PermissionError") ||
+                                py_streq(py_error_kind, "IsADirectoryError") ||
+                                py_streq(py_error_kind, "NotADirectoryError") ||
+                                py_streq(py_error_kind, "FileExistsError"))) ||
+                              (py_slice_eq(node->names[0].text,
+                                           node->names[0].length, "LookupError") &&
+                               (py_streq(py_error_kind, "KeyError") ||
+                                py_streq(py_error_kind, "IndexError"))) ||
+                              (py_slice_eq(node->names[0].text,
+                                           node->names[0].length,
+                                           "ArithmeticError") &&
+                               (py_streq(py_error_kind, "ZeroDivisionError") ||
+                                py_streq(py_error_kind, "OverflowError")));
                     if (py_streq(py_error_kind, "SystemExit") ||
                         py_streq(py_error_kind, "KeyboardInterrupt")) {
                         matches = py_slice_eq(node->names[0].text,

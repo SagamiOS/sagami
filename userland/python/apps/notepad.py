@@ -52,7 +52,7 @@ class Notepad(tk.Tk):
 
         body = tk.Frame(self)
         body.pack(fill="both", expand=True, padx=8, pady=6)
-        self.text = tk.Text(body, width=80, height=24, wrap="word")
+        self.text = tk.Text(body, width=80, height=18, wrap="word")
         scroll = tk.Scrollbar(body, command=self.text.yview)
         self.text.config(yscrollcommand=scroll.set)
         self.text.pack(side="left", fill="both", expand=True)

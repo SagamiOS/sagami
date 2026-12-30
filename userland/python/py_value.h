@@ -11,7 +11,9 @@
 // report MemoryError instead of leaking into the rest of the shell.
 #pragma once
 
-#define PY_ARENA_SIZE (1024 * 1024)
+// 8 MiB: the bundled tkinter apps (5-8 KiB of source each) need
+// most of 1 MiB just for their ASTs in this tree-walking design.
+#define PY_ARENA_SIZE (8 * 1024 * 1024)
 #define PY_MAX_DEPTH 100
 #define PY_NONE ((void*)0)
 

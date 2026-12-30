@@ -722,6 +722,13 @@ int main(void) {
              "True\nFalse\n2026-12-30 14:05:09\n"
              "(2026, 12, 30, 14, 5, 9)\nTrue False\n");
 
+    run_case("except OSError catches FileNotFoundError",
+             "try:\n"
+             "    open('/tmp/sagami-no-such-file-xyz.txt')\n"
+             "except OSError:\n"
+             "    print('caught')\n",
+             "caught\n");
+
     run_error_case("name error", "print(undefined_name)\n",
                    "NameError: name 'undefined_name' is not defined");
     run_error_case("index error", "xs = [1]\nprint(xs[5])\n",
