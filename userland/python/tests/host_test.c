@@ -776,6 +776,34 @@ int main(void) {
              "exec 0\n");
 
     gui_event_count = 0;
+    run_case("PyQt button states",
+             "import sys\n"
+             "from PyQt6.QtWidgets import (QApplication, QWidget,\n"
+             "    QVBoxLayout, QPushButton, QToolButton)\n"
+             "app = QApplication(sys.argv)\n"
+             "window = QWidget()\n"
+             "layout = QVBoxLayout(window)\n"
+             "button = QPushButton('Push', window)\n"
+             "button.setCheckable(True)\n"
+             "button.setDefault(True)\n"
+             "layout.addWidget(button)\n"
+             "tool = QToolButton(window)\n"
+             "tool.setText('Tool')\n"
+             "layout.addWidget(tool)\n"
+             "window.show()\n"
+             "print(button.isDefault(), tool.isFlat(), button.isChecked())\n"
+             "button.click()\n"
+             "print(button.isChecked())\n"
+             "button.setDown(True)\n"
+             "print(button.isDown())\n"
+             "button.setEnabled(False)\n"
+             "print(button.isEnabled())\n",
+             "True True False\n"
+             "True\n"
+             "True\n"
+             "False\n");
+
+    gui_event_count = 0;
     run_case("PyQt5 imports enums and dialog",
              "import sys\n"
              "from PyQt5.QtCore import Qt, QTimer, PYQT_VERSION_STR\n"
