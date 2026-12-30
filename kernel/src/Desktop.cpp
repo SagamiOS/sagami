@@ -33,6 +33,8 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
           WindowModel {{186, 110, 652, 446}, {186, 110, 652, 446}, {}, 0, "DOOM", WindowKind::Doom, false, false, false, false},
       } {
     clearTerminal();
+    loadIconPositions();
+    clampIconPositions();
 }
 
 void Desktop::resize(uint32_t screen_width, uint32_t screen_height) {
@@ -59,6 +61,9 @@ void Desktop::resize(uint32_t screen_width, uint32_t screen_height) {
     context_menu_open_ = false;
     dragging_ = false;
     selecting_ = false;
+    icon_press_index_ = -1;
+    icon_dragging_ = false;
+    clampIconPositions();
     render_requested_ = true;
 }
 
@@ -88,6 +93,10 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
     bool scene_dirty = false;
 
     if (right_pressed) {
+        // Right-click cancels an icon drag in progress (the icon
+        // stays in its cell) before opening the context menu.
+        icon_press_index_ = -1;
+        icon_dragging_ = false;
         // Right button is an app action inside Minesweeper (flag),
         // Paint (erase) and Files (select); elsewhere it opens the menu.
         for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
@@ -143,9 +152,11 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                     break;
                 }
             }
-            if (!over_window && cursor_x_ < 500 && cursor_y_ >= 28 &&
+            if (!over_window && cursor_y_ >= 28 &&
                 cursor_y_ < static_cast<int32_t>(screen_height_) - kTaskbarHeight) {
-                requestRender({16, band_y, 484, band_h});
+                // Icons can live anywhere on the grid now.
+                requestRender({0, band_y, static_cast<int32_t>(screen_width_),
+                               band_h});
             }
         }
         (void)old_cursor_x;
@@ -167,6 +178,16 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
             scene_dirty = true;
             break;
         }
+    }
+
+    if (released && icon_press_index_ >= 0) {
+        // Click launches, drag drops onto the grid (see DesktopIcons).
+        finishIconPress();
+        scene_dirty = true;
+    }
+
+    if (left_button && icon_press_index_ >= 0) {
+        scene_dirty = updateIconDrag() || scene_dirty;
     }
 
     if (released) {
@@ -272,30 +293,14 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                 }
                 return false;
             } else {
-                bool clicked_icon = false;
-                for (int32_t icon = 0; icon < 8; ++icon) {
-                    if (containsPoint(desktopIconRect(icon), cursor_x_, cursor_y_)) {
-                        focusWindowByKind(kAppEntries[icon].kind);
-                        clicked_icon = true;
-                        break;
-                    }
-                }
-                if (!clicked_icon) {
-                    for (int32_t icon = 0; icon < kPythonAppCount; ++icon) {
-                        if (containsPoint(pythonIconRect(
-                                              icon,
-                                              static_cast<int32_t>(screen_height_)),
-                                          cursor_x_, cursor_y_)) {
-                            launchPythonApp(icon);
-                            clicked_icon = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (clicked_icon) {
+                const int32_t icon = iconAtCursor();
+                if (icon >= 0) {
+                    // Press starts a possible drag; the launch
+                    // happens on release if it stayed a click.
+                    beginIconPress(icon);
                     scene_dirty = true;
                 } else {
+                    selected_icon_ = -1;
                     beginSelection();
                     scene_dirty = true;
                 }
@@ -312,7 +317,7 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
         }
     }
 
-    if (left_button && !dragging_ && !selecting_) {
+    if (left_button && !dragging_ && !selecting_ && icon_press_index_ < 0) {
 
         for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
             if (windows_[i].visible && !windows_[i].closing && windows_[i].kind == WindowKind::Terminal && rectContains(windows_[i].frame)) {

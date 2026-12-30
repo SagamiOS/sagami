@@ -117,6 +117,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/DesktopMonitor.cpp \
 	kernel/src/DesktopPaint.cpp \
 	kernel/src/DesktopSettings.cpp \
+	kernel/src/DesktopIcons.cpp \
 	kernel/src/DesktopInput.cpp \
 	kernel/src/DesktopLoop.cpp \
 	kernel/src/DesktopRender.cpp \

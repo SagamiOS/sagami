@@ -302,15 +302,23 @@ inline constexpr PythonAppEntry kPythonAppEntries[5] {
     {"PyFiles", MaterialIcon::Folder, {150, 60, 110, 255}},
 };
 inline constexpr int32_t kPythonAppCount = 5;
-// Python app icons sit in a row above the taskbar.
-inline Rect pythonIconRect(int32_t index, int32_t screen_height) {
-    return {28 + index * 88, screen_height - kTaskbarHeight - 92, 80, 76};
-}
+inline constexpr int32_t kDesktopIconCount = 8 + kPythonAppCount;
 
-inline Rect desktopIconRect(int32_t index) {
-    const int32_t col = index / 4;
-    const int32_t row = index % 4;
-    return {28 + col * 88, 44 + row * 88, 80, 76};
+// Desktop icons (native apps first, then the Python apps) live on a
+// shared grid so they can be dragged between cells. Positions are
+// grid coordinates owned by Desktop; drawing and hit testing both
+// go through iconCellRect so they cannot drift apart.
+inline constexpr int32_t kIconGridOriginX = 20;
+inline constexpr int32_t kIconGridOriginY = 40;
+inline constexpr int32_t kIconGridPitchX = 88;
+inline constexpr int32_t kIconGridPitchY = 84;
+inline constexpr int32_t kIconCellWidth = 80;
+inline constexpr int32_t kIconCellHeight = 76;
+
+inline Rect iconCellRect(int32_t col, int32_t row) {
+    return {kIconGridOriginX + col * kIconGridPitchX,
+            kIconGridOriginY + row * kIconGridPitchY,
+            kIconCellWidth, kIconCellHeight};
 }
 
 // Material icon for each window kind, shared by the titlebar,

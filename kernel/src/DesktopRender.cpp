@@ -38,6 +38,7 @@ void Desktop::render(Framebuffer& framebuffer, Rect clip) {
 
         drawWindowContent(framebuffer, window);
     }
+    drawDraggedIcon(framebuffer);
     const Rect taskbar {0, static_cast<int32_t>(screen_height_) - kTaskbarHeight, static_cast<int32_t>(screen_width_), kTaskbarHeight};
     if (rectsIntersect(taskbar, clip)) {
         drawTaskbar(framebuffer);
@@ -238,64 +239,14 @@ void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowMod
 }
 
 void Desktop::drawDesktopIcons(Framebuffer& framebuffer) {
-    BitmapFont font;
-    const bool light = theme_ == AppTheme::Light;
-    const Rgba text_color = light ? Rgba {30, 38, 52, 255} : Rgba {245, 245, 245, 255};
-    for (int32_t i = 0; i < 8; ++i) {
-        const Rect cell = desktopIconRect(i);
-        if (cell.y + cell.height > static_cast<int32_t>(screen_height_) - kTaskbarHeight) {
-            continue;
+    for (int32_t i = 0; i < icon_count; ++i) {
+        if (icon_dragging_ && i == icon_press_index_) {
+            continue; // drawn floating by drawDraggedIcon
         }
-        if (containsPoint(cell, cursor_x_, cursor_y_)) {
-            framebuffer.blendRect(cell, {255, 255, 255, 30}, 255);
-            framebuffer.drawRect(cell, {255, 255, 255, 50});
-        }
-        constexpr int32_t kTileSize = 40;
-        const int32_t tile_x = cell.x + (cell.width - kTileSize) / 2;
-        const int32_t tile_y = cell.y + 4;
-        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9,
-                                    kAppEntries[i].tile);
-        constexpr int32_t kGlyphSize = 28;
-        drawMaterialIcon(framebuffer, iconForWindowKind(kAppEntries[i].kind),
-                         tile_x + (kTileSize - kGlyphSize) / 2,
-                         tile_y + (kTileSize - kGlyphSize) / 2,
-                         kGlyphSize, {255, 255, 255, 255});
-        const int32_t label_x = cell.x + (cell.width - stringWidth(kAppEntries[i].label)) / 2;
-        if (!light) {
-            font.drawText(framebuffer, label_x + 1, cell.y + 53, kAppEntries[i].label,
-                          {0, 0, 0, 255});
-        }
-        font.drawText(framebuffer, label_x, cell.y + 52, kAppEntries[i].label, text_color);
-    }
-    // Bundled tkinter apps, in a row above the taskbar.
-    for (int32_t i = 0; i < kPythonAppCount; ++i) {
-        const Rect cell = pythonIconRect(
-            i, static_cast<int32_t>(screen_height_));
-        if (cell.y < 28) {
-            continue;
-        }
-        if (containsPoint(cell, cursor_x_, cursor_y_)) {
-            framebuffer.blendRect(cell, {255, 255, 255, 30}, 255);
-            framebuffer.drawRect(cell, {255, 255, 255, 50});
-        }
-        constexpr int32_t kTileSize = 40;
-        const int32_t tile_x = cell.x + (cell.width - kTileSize) / 2;
-        const int32_t tile_y = cell.y + 4;
-        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9,
-                                    kPythonAppEntries[i].tile);
-        constexpr int32_t kGlyphSize = 28;
-        drawMaterialIcon(framebuffer, kPythonAppEntries[i].icon,
-                         tile_x + (kTileSize - kGlyphSize) / 2,
-                         tile_y + (kTileSize - kGlyphSize) / 2,
-                         kGlyphSize, {255, 255, 255, 255});
-        const int32_t label_x =
-            cell.x + (cell.width - stringWidth(kPythonAppEntries[i].label)) / 2;
-        if (!light) {
-            font.drawText(framebuffer, label_x + 1, cell.y + 53,
-                          kPythonAppEntries[i].label, {0, 0, 0, 255});
-        }
-        font.drawText(framebuffer, label_x, cell.y + 52,
-                      kPythonAppEntries[i].label, text_color);
+        const Rect cell = iconRect(i);
+        const bool highlighted = i == selected_icon_ ||
+                                 containsPoint(cell, cursor_x_, cursor_y_);
+        drawDesktopIcon(framebuffer, i, cell, highlighted);
     }
 }
 

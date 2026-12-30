@@ -136,6 +136,24 @@ private:
     void drawDoom(Framebuffer& framebuffer, const WindowModel& window);
     void drawMinesweeper(Framebuffer& framebuffer, const WindowModel& window);
     void drawDesktopIcons(Framebuffer& framebuffer);
+    void drawDesktopIcon(Framebuffer& framebuffer, int32_t index, Rect cell,
+                         bool highlighted);
+    void drawDraggedIcon(Framebuffer& framebuffer);
+    // Desktop icon grid: 8 native apps then 5 Python apps, each in
+    // one cell. Dragging moves an icon; releasing snaps it to the
+    // nearest free cell. A press released without moving launches
+    // the app, as a plain click always has.
+    [[nodiscard]] Rect iconRect(int32_t index) const;
+    [[nodiscard]] int32_t iconAtCursor() const;
+    [[nodiscard]] int32_t iconGridCols() const;
+    [[nodiscard]] int32_t iconGridRows() const;
+    void beginIconPress(int32_t index);
+    bool updateIconDrag();
+    void finishIconPress();
+    void launchIcon(int32_t index);
+    void clampIconPositions();
+    void loadIconPositions();
+    void saveIconPositions() const;
     void drawTaskbar(Framebuffer& framebuffer);
     void drawContextMenu(Framebuffer& framebuffer);
     void drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel& window, uint32_t visible_columns, uint32_t visible_rows);
@@ -247,6 +265,20 @@ private:
     int32_t selection_start_x_ = 0;
     int32_t selection_start_y_ = 0;
     char client_title_[64] = "DOOM";
+    // Icon grid cells, native apps in two columns on the left and
+    // Python apps along the bottom row, as before dragging existed.
+    static constexpr int32_t icon_count = 13;
+    int32_t icon_col_[icon_count] {0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 2, 3, 4};
+    int32_t icon_row_[icon_count] {0, 1, 2, 3, 0, 1, 2, 3, 7, 7, 7, 7, 7};
+    int32_t selected_icon_ = -1;
+    int32_t icon_press_index_ = -1; // pressed, maybe about to drag
+    bool icon_dragging_ = false;
+    int32_t icon_press_cursor_x_ = 0;
+    int32_t icon_press_cursor_y_ = 0;
+    int32_t icon_drag_offset_x_ = 0; // cursor inside the cell
+    int32_t icon_drag_offset_y_ = 0;
+    Rect icon_drag_rect_ {};         // floating cell while dragging
+    Rect icon_drag_previous_rect_ {};
 };
 
 extern Desktop* g_desktop;
