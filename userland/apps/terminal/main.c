@@ -478,6 +478,7 @@ static void command_help(void) {
     print("  ls /dev     list devices\n");
     print("  cat path    show known virtual files\n");
     print("  sh path     run shell script\n");
+    print("  python      Python REPL / python file.py / python -c code\n");
     print("  cat /proc/audio show audio mixer status\n");
     print("  cat /proc/net show network/e1000 status\n");
     print("  stat path   show file metadata\n");
@@ -862,6 +863,7 @@ static void command_cd(const char* args) {
 }
 
 #include "commands.h"
+#include "python_command.h"
 
 static void run_command(const char* line);
 
@@ -1030,6 +1032,9 @@ static void run_command(const char* line) {
         command_tr(line + 2);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
+    } else if (streq(line, "python") || starts_with(line, "python ") ||
+               streq(line, "python3") || starts_with(line, "python3 ")) {
+        command_python(line + (starts_with(line, "python3") ? 7 : 6));
     } else {
         print(line);
         print(": command not found\n");
