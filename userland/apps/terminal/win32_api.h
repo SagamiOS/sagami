@@ -2,12 +2,16 @@
 // Win32 runtime: user32 window/message layer and kernel32 basics.
 //
 // Window procedures are called with the Microsoft x64 ABI. Messages
-// the runtime synthesises: WM_CREATE, WM_SIZE, WM_SHOWWINDOW,
-// WM_PAINT, WM_COMMAND (controls), WM_LBUTTONDOWN/UP, WM_MOUSEMOVE,
-// WM_KEYDOWN/WM_CHAR/WM_KEYUP, WM_TIMER, WM_CLOSE, WM_DESTROY,
-// WM_SETFOCUS/WM_KILLFOCUS, WM_CTLCOLOR* is not sent (controls use
-// the system colours), WM_ERASEBKGND is answered by the background
-// fill in BeginPaint.
+// the runtime synthesises: WM_CREATE, WM_MOVE, WM_SIZE,
+// WM_SHOWWINDOW, WM_ACTIVATE, WM_PAINT, WM_COMMAND (controls),
+// WM_LBUTTONDOWN/UP/DBLCLK, WM_RBUTTONDOWN/UP, WM_MOUSEMOVE,
+// WM_KEYDOWN/WM_CHAR/WM_KEYUP, WM_TIMER, WM_SYSCOMMAND, WM_CLOSE,
+// WM_COMMAND (menu selection), WM_INITMENUPOPUP, WM_MENUSELECT,
+// WM_DESTROY, WM_SETFOCUS/WM_KILLFOCUS, WM_GETMINMAXINFO.
+// WM_CTLCOLOR* is not sent (controls use the system colours),
+// WM_ERASEBKGND is answered by the background fill in BeginPaint,
+// and WM_WINDOWPOSCHANGING/CHANGED are not sent (WM_MOVE/WM_SIZE
+// carry the result).
 
 typedef w32_i64 (*W32WndProc)(void*, w32_u32, w32_u64, w32_i64)
     __attribute__((ms_abi));
@@ -41,6 +45,9 @@ typedef w32_i64 (*W32WndProc)(void*, w32_u32, w32_u64, w32_i64)
 #define WM_COMMAND 0x0111
 #define WM_SYSCOMMAND 0x0112
 #define WM_TIMER 0x0113
+#define WM_INITMENU 0x0116
+#define WM_INITMENUPOPUP 0x0117
+#define WM_MENUSELECT 0x011F
 #define WM_HSCROLL 0x0114
 #define WM_VSCROLL 0x0115
 #define WM_MOUSEMOVE 0x0200
@@ -57,6 +64,8 @@ typedef w32_i64 (*W32WndProc)(void*, w32_u32, w32_u64, w32_i64)
 #define WM_USER 0x0400
 
 #define WS_POPUP 0x80000000u
+#define WS_MINIMIZE 0x20000000u
+#define WS_MAXIMIZE 0x01000000u
 #define WS_CHILD 0x40000000u
 #define WS_VISIBLE 0x10000000u
 #define WS_DISABLED 0x08000000u
@@ -85,6 +94,15 @@ struct W32Timer {
 #define W32_MAX_TIMERS 16
 static struct W32Timer w32_timers[W32_MAX_TIMERS];
 static int w32_capture_index = -1;
+// Caption/resize drag in progress (system modal loop, like Windows:
+// the program gets WM_MOVE/WM_SIZE but no mouse messages).
+static int w32_drag_window = -1;
+static int w32_drag_edges; // 0 = move, else resize edge mask
+static int w32_drag_start_x, w32_drag_start_y;
+static int w32_drag_rect_x, w32_drag_rect_y;
+static int w32_drag_rect_w, w32_drag_rect_h;
+static long w32_last_click_ms;
+static int w32_last_click_x, w32_last_click_y, w32_last_click_window;
 static long w32_start_ms;
 
 static long w32_now_ms(void) { return sagami_clock_ms(); }
@@ -116,9 +134,15 @@ static void w32_invalidate(int index) {
     struct W32Window* win = w32_win(index);
     if (win) win->needs_paint = 1;
 }
-static void w32_invalidate_top(void) {
-    if (w32_top_index >= 0) w32_invalidate(w32_top_index);
+static void w32_invalidate_all_tops(void) {
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (w32_window_shown(w32_win(i))) w32_windows[i].needs_paint = 1;
+    }
 }
+static void w32_present_full(void);
+static void w32_refit_frame(void);
+static int w32_activate(int index);
+static void w32_bring_to_front(int index);
 
 // Control kind from a predefined class name.
 static int w32_control_kind_of(const char* class_name) {
@@ -138,29 +162,380 @@ static struct W32Class* w32_find_class(const char* name) {
     return (struct W32Class*)0;
 }
 
-static void w32_open_frame(struct W32Window* top) {
-    int fw = top->w;
-    int fh = top->h;
-    if (fw < 240) fw = 240;
-    if (fh < 160) fh = 160;
-    if (fw > W32_FRAME_MAX_W) fw = W32_FRAME_MAX_W;
-    if (fh > W32_FRAME_MAX_H) fh = W32_FRAME_MAX_H;
-    top->w = fw;
-    top->h = fh;
-    if (w32_frame_open && (int)w32_frame.width == fw &&
-        (int)w32_frame.height == fh) {
+// ---- frame, compositing, activation, window state ------------------
+
+// Read the display mode once, before the first frame is opened.
+// The mode record is only pending until something reads it, so a
+// short or failed read means another client got there first; then
+// the conservative default screen size stays. Either way the
+// desktop scales the frame to the real display, so a wrong guess
+// costs sharpness, not correctness.
+static void w32_probe_screen(void) {
+    if (w32_screen_probed) return;
+    w32_screen_probed = 1;
+    int fd = sagami_open("/dev/display0", 0);
+    if (fd < 0) return;
+    struct sagami_display_mode_info mode;
+    int got = sagami_read(fd, (char*)&mode, (int)sizeof(mode));
+    sagami_close(fd);
+    if (got == (int)sizeof(mode) && mode.width >= 320 &&
+        mode.width <= 7680 && mode.height >= 240 &&
+        mode.height <= 4320) {
+        w32_screen_w = (int)mode.width;
+        w32_screen_h = (int)mode.height;
+    }
+}
+
+static int w32_clamp(int value, int low, int high) {
+    if (value < low) return low;
+    if (value > high) return high;
+    return value;
+}
+// Keep a top-level rect usable on the logical screen.
+static void w32_clamp_top_rect(struct W32Window* win) {
+    win->w = w32_clamp(win->w, W32_MIN_WINDOW_W, W32_FRAME_MAX_W);
+    win->h = w32_clamp(win->h, W32_MIN_WINDOW_H, W32_FRAME_MAX_H);
+    win->x = w32_clamp(win->x, 0, w32_screen_w - 80);
+    win->y = w32_clamp(win->y, 0, w32_screen_h - 80);
+}
+
+static void w32_open_frame_size(int fw, int fh, const char* title);
+static int w32_compositing;
+static int w32_composite_dirty;
+static int w32_refit_pending;
+
+// Size the submitted frame to the shown windows (plus the taskbar
+// strip when something is minimized), reopening it when the size
+// changes. Origin stays at screen (0,0), so windows never jump
+// when the frame grows or shrinks around them.
+static void w32_refit_frame(void) {
+    if (w32_compositing) {
+        w32_refit_pending = 1;
+        w32_composite_dirty = 1;
         return;
     }
+    w32_probe_screen();
+    int extent_w = 0, extent_h = 0, shown = 0;
+    const char* title = "Win32";
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (!w32_window_shown(win)) continue;
+        ++shown;
+        if (win->x + win->w > extent_w) extent_w = win->x + win->w;
+        if (win->y + win->h > extent_h) extent_h = win->y + win->h;
+    }
+    for (int i = 0; i < w32_menu_depth; ++i) {
+        int right = w32_menu_levels[i].x + w32_menu_levels[i].w + 4;
+        int bottom = w32_menu_levels[i].y + w32_menu_levels[i].h + 4;
+        if (right > extent_w) extent_w = right;
+        if (bottom > extent_h) extent_h = bottom;
+    }
+    int minimized = w32_any_minimized();
+    if (!shown && !minimized) {
+        if (w32_frame_open) {
+            sagami_window_close(&w32_frame);
+            w32_frame_open = 0;
+        }
+        return;
+    }
+    struct W32Window* active = w32_win(w32_top_index);
+    if (active && active->visible) {
+        title = active->title;
+    } else {
+        int list[W32_MAX_WINDOWS];
+        int count = w32_minimized_list(list);
+        if (count > 0) title = w32_windows[list[0]].title;
+    }
+    int fw, fh;
+    if (!shown) {
+        // Only the taskbar strip: keep enough frame for the desktop
+        // window minimums, strip along the bottom, rest transparent.
+        fw = 640;
+        fh = 240;
+    } else {
+        fw = extent_w;
+        fh = extent_h + (minimized ? W32_TASKBAR_H : 0);
+    }
+    fw = w32_clamp(fw, W32_MIN_WINDOW_W, W32_FRAME_MAX_W);
+    fh = w32_clamp(fh, W32_MIN_WINDOW_H, W32_FRAME_MAX_H);
+    if (w32_frame_open && (int)w32_frame.width == fw &&
+        (int)w32_frame.height == fh) {
+        sagami_window_set_title(&w32_frame, title);
+        return;
+    }
+    w32_open_frame_size(fw, fh, title);
+}
+
+static void w32_open_frame_size(int fw, int fh, const char* title) {
     if (w32_frame_open) {
         sagami_window_close(&w32_frame);
         w32_frame_open = 0;
     }
-    if (sagami_window_open(&w32_frame, (unsigned int)fw, (unsigned int)fh,
-                           top->title) == 0) {
+    if (sagami_window_open(&w32_frame, (unsigned int)fw,
+                           (unsigned int)fh, title) == 0) {
         w32_frame_open = 1;
         sagami_window_set_raw_chrome(&w32_frame, 1);
-        sagami_window_set_title(&w32_frame, top->title);
+        sagami_window_set_title(&w32_frame, title);
     }
+}
+
+// During a move/resize drag the pointer cannot leave the frame,
+// so grow the frame ahead of it when it nears the right or
+// bottom edge; the release refit shrinks it back to the windows.
+// The desktop keeps the frame's screen position, so frame
+// coordinates do not shift under the pointer.
+static void w32_grow_frame_for_drag(int fx, int fy) {
+    if (!w32_frame_open) return;
+    int fw = (int)w32_frame.width;
+    int fh = (int)w32_frame.height;
+    int grow_w = fx > fw - 32 && fw < W32_FRAME_MAX_W;
+    int grow_h = fy > fh - 32 && fh < W32_FRAME_MAX_H;
+    if (!grow_w && !grow_h) return;
+    struct W32Window* active = w32_win(w32_top_index);
+    w32_open_frame_size(
+        grow_w ? w32_clamp(fw + 256, 0, W32_FRAME_MAX_W) : fw,
+        grow_h ? w32_clamp(fh + 256, 0, W32_FRAME_MAX_H) : fh,
+        active ? active->title : "Win32");
+    w32_present_full();
+}
+
+// Composite every shown top-level back to front. Each window gets
+// background, WM_PAINT, then controls, so overlapping windows
+// stack exactly as Windows stacks them. A window that has never
+// painted only gets background+controls here; its first WM_PAINT
+// comes from the message pump (or UpdateWindow), after creation
+// has finished. Structural changes made from inside WM_PAINT set
+// the dirty flag and are picked up by another pass.
+static void w32_composite(int paint_all) {
+    if (w32_compositing) {
+        w32_composite_dirty = 1;
+        return;
+    }
+    if (!w32_frame_open) return;
+    w32_compositing = 1;
+    for (int pass = 0; pass < 4; ++pass) {
+        w32_composite_dirty = 0;
+        struct W32Canvas c = w32_frame_canvas();
+        for (int i = 0; i < c.width * c.height; ++i) c.pixels[i] = 0;
+        int tops[W32_MAX_WINDOWS];
+        int count = w32_sorted_siblings(-1, tops);
+        for (int i = 0; i < count; ++i) {
+            struct W32Window* win = w32_win(tops[i]);
+            if (!w32_window_shown(win)) continue;
+            w32_render_background_for(tops[i]);
+            if (paint_all || win->has_painted) {
+                win->needs_paint = 0;
+                w32_send(tops[i], WM_PAINT, 0, 0);
+            }
+            if (w32_window_shown(w32_win(tops[i])))
+                w32_render_controls_for(tops[i]);
+        }
+        w32_draw_taskbar();
+        w32_draw_menu_popups();
+        sagami_window_present(&w32_frame);
+        if (w32_refit_pending) {
+            w32_refit_pending = 0;
+            w32_drag_window = -1;
+        w32_press_control = -1;
+        w32_hover_control = -1;
+        w32_mouse_buttons = 0;
+        w32_last_click_window = -1;
+        w32_compositing = 0;
+            w32_refit_frame();
+            w32_compositing = 1;
+            if (!w32_frame_open) break;
+            w32_composite_dirty = 1;
+        }
+        if (!w32_composite_dirty) break;
+    }
+    w32_compositing = 0;
+}
+static void w32_present_full(void) { w32_composite(0); }
+
+// Notify a top-level that its rect changed (WM_MOVE then WM_SIZE,
+// with SIZE_MINIMIZED / SIZE_MAXIMIZED / SIZE_RESTORED).
+static void w32_notify_rect_changed(int index, int old_x, int old_y,
+                                    int old_w, int old_h) {
+    struct W32Window* win = w32_win(index);
+    if (!win || win->parent >= 0) return;
+    if (win->x != old_x || win->y != old_y) {
+        int cx = win->x + W32_BORDER, cy = win->y + W32_CAPTION;
+        w32_send(index, WM_MOVE, 0,
+                 (w32_i64)(((cy & 0xFFFF) << 16) | (cx & 0xFFFF)));
+    }
+    if (win->w != old_w || win->h != old_h || win->minimized) {
+        int cw = 0, ch = 0;
+        if (!win->minimized) w32_client_size(win, &cw, &ch);
+        w32_u64 kind = win->minimized   ? 1
+                       : win->maximized ? 2
+                                        : 0;
+        w32_send(index, WM_SIZE, kind,
+                 (w32_i64)(((ch & 0xFFFF) << 16) | (cw & 0xFFFF)));
+    }
+    win->needs_paint = 1;
+}
+
+static void w32_bring_to_front(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return;
+    win->z = ++w32_z_counter;
+    // Owned windows stay above their owner.
+    if (win->parent < 0) {
+        int tops[W32_MAX_WINDOWS];
+        int count = w32_sorted_siblings(-1, tops);
+        for (int i = 0; i < count; ++i) {
+            struct W32Window* other = w32_win(tops[i]);
+            if (other && other->owner == index && other->visible &&
+                !other->minimized) {
+                other->z = ++w32_z_counter;
+            }
+        }
+    }
+}
+
+// Move keyboard focus, sending WM_KILLFOCUS/WM_SETFOCUS with the
+// other window in wParam, as Windows does.
+static void w32_set_focus_index(int index) {
+    int old = w32_focus_index;
+    if (old == index) return;
+    w32_focus_index = index;
+    if (old >= 0 && w32_win(old))
+        w32_send(old, WM_KILLFOCUS,
+                 index >= 0 ? (w32_u64)(unsigned long)w32_hwnd_of(index)
+                            : 0,
+                 0);
+    if (index >= 0 && w32_win(index))
+        w32_send(index, WM_SETFOCUS,
+                 old >= 0 ? (w32_u64)(unsigned long)w32_hwnd_of(old) : 0,
+                 0);
+    w32_invalidate_all_tops();
+}
+
+// Make a shown top-level the active window: front of the Z-order,
+// WM_ACTIVATE to both sides, focus follows if it was elsewhere.
+static int w32_activate(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!w32_window_shown(win)) return 0;
+    int old = w32_top_index;
+    w32_bring_to_front(index);
+    if (old == index) {
+        if (w32_top_ancestor(w32_focus_index) != index)
+            w32_set_focus_index(index);
+        return 1;
+    }
+    w32_top_index = index;
+    if (old >= 0 && w32_win(old))
+        w32_send(old, WM_ACTIVATE, 0,
+                 (w32_i64)(unsigned long)w32_hwnd_of(index));
+    w32_send(index, WM_ACTIVATE, 1,
+             old >= 0 ? (w32_i64)(unsigned long)w32_hwnd_of(old) : 0);
+    if (w32_top_ancestor(w32_focus_index) != index)
+        w32_set_focus_index(index);
+    w32_invalidate_all_tops();
+    return 1;
+}
+
+// After the active window goes away, activate the front-most
+// remaining shown window, or none.
+static void w32_activate_next(void) {
+    int tops[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(-1, tops);
+    for (int i = count - 1; i >= 0; --i) {
+        if (w32_window_shown(w32_win(tops[i]))) {
+            w32_activate(tops[i]);
+            return;
+        }
+    }
+    int old = w32_top_index;
+    w32_top_index = -1;
+    if (old >= 0 && w32_win(old)) w32_send(old, WM_ACTIVATE, 0, 0);
+    if (w32_focus_index >= 0) w32_set_focus_index(-1);
+}
+
+// Save the normal rect before maximizing/minimizing from normal.
+static void w32_save_restore_rect(struct W32Window* win) {
+    if (!win->maximized && !win->minimized) {
+        win->restore_x = win->x;
+        win->restore_y = win->y;
+        win->restore_w = win->w;
+        win->restore_h = win->h;
+    }
+}
+static void w32_sync_state_style(struct W32Window* win) {
+    win->style &= ~(WS_MINIMIZE | WS_MAXIMIZE);
+    if (win->minimized) win->style |= WS_MINIMIZE;
+    if (win->maximized) win->style |= WS_MAXIMIZE;
+}
+
+// State transitions shared by ShowWindow, caption buttons (via
+// WM_SYSCOMMAND), the taskbar strip and the placement APIs.
+// Each refits the frame, notifies, and repaints.
+static void w32_minimize_window(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win || win->parent >= 0 || win->minimized) return;
+    if (w32_menu_owner == index) w32_menu_close();
+    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
+    w32_save_restore_rect(win);
+    win->minimized_from_maximized = win->maximized;
+    win->minimized = 1;
+    win->visible = 1;
+    w32_sync_state_style(win);
+    if (w32_top_index == index) w32_activate_next();
+    w32_refit_frame();
+    w32_notify_rect_changed(index, ox, oy, ow, oh);
+    w32_invalidate_all_tops();
+    w32_present_full();
+}
+static void w32_maximize_window(int index, int activate) {
+    struct W32Window* win = w32_win(index);
+    if (!win || win->parent >= 0) return;
+    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
+    w32_save_restore_rect(win);
+    win->minimized = 0;
+    win->maximized = 1;
+    win->visible = 1;
+    win->x = 0;
+    win->y = 0;
+    win->w = w32_work_width();
+    win->h = w32_work_height();
+    w32_sync_state_style(win);
+    if (activate) w32_activate(index);
+    else w32_bring_to_front(index);
+    w32_refit_frame();
+    w32_notify_rect_changed(index, ox, oy, ow, oh);
+    w32_invalidate_all_tops();
+    w32_present_full();
+}
+static void w32_restore_window(int index, int activate) {
+    struct W32Window* win = w32_win(index);
+    if (!win || win->parent >= 0) return;
+    if (win->minimized && win->minimized_from_maximized) {
+        win->minimized = 0;
+        w32_maximize_window(index, activate);
+        return;
+    }
+    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
+    int was_minimized = win->minimized;
+    win->minimized = 0;
+    win->maximized = 0;
+    win->visible = 1;
+    if (win->restore_w > 0) {
+        win->x = win->restore_x;
+        win->y = win->restore_y;
+        win->w = win->restore_w;
+        win->h = win->restore_h;
+    }
+    w32_clamp_top_rect(win);
+    w32_sync_state_style(win);
+    if (activate) w32_activate(index);
+    else w32_bring_to_front(index);
+    w32_refit_frame();
+    // Restoring from minimized reports the size even if the rect
+    // itself is unchanged.
+    w32_notify_rect_changed(index, ox, oy, was_minimized ? -1 : ow,
+                            was_minimized ? -1 : oh);
+    w32_invalidate_all_tops();
+    w32_present_full();
 }
 
 // ---- class registration / window creation --------------------------
@@ -268,6 +643,32 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
         w32_last_error = 1407; // ERROR_CANNOT_FIND_WND_CLASS
         return -1;
     }
+    // First window of a run: clear per-run interaction state the
+    // runtime reset does not know about.
+    int any_used = 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i)
+        if (w32_windows[i].used) any_used = 1;
+    if (!any_used) {
+        w32_z_counter = 0;
+        w32_hover_caption_window = -1;
+        w32_press_caption_window = -1;
+        w32_hover_taskbar = -1;
+        w32_press_taskbar = -1;
+        w32_compositing = 0;
+        w32_composite_dirty = 0;
+        w32_refit_pending = 0;
+        for (int i = 0; i < W32_MAX_MENUS; ++i) w32_menus[i].used = 0;
+        for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
+            w32_menu_items[i].used = 0;
+        w32_menu_close();
+        w32_menu_owner = -1;
+        w32_menu_hover_bar_window = -1;
+        w32_menu_hover_bar_pos = -1;
+        w32_menu_track = 0;
+        w32_screen_probed = 0;
+        w32_screen_w = W32_SCREEN_DEFAULT_W;
+        w32_screen_h = W32_SCREEN_DEFAULT_H;
+    }
     int index = -1;
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (!w32_windows[i].used) {
@@ -280,7 +681,12 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     for (unsigned int i = 0; i < sizeof(*win); ++i)
         ((unsigned char*)win)[i] = 0;
     win->used = 1;
-    win->parent = parent_index;
+    // WS_CHILD with a parent makes a child; a parent without
+    // WS_CHILD is an owner, and the window stays top-level.
+    int is_child = parent_index >= 0 && (style & WS_CHILD) != 0;
+    win->parent = is_child ? parent_index : -1;
+    win->owner = !is_child && parent_index >= 0 ? parent_index : -1;
+    win->z = ++w32_z_counter;
     w32_copy_str(win->class_name, sizeof(win->class_name), class_name);
     w32_copy_str(win->title, sizeof(win->title), title ? title : "");
     w32_copy_str(win->text, sizeof(win->text), title ? title : "");
@@ -290,21 +696,46 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     win->id = id;
     win->enabled = (style & WS_DISABLED) == 0;
     win->visible = (style & WS_VISIBLE) != 0;
+    win->needs_paint = 1;
     win->list_sel = -1;
+    if (!is_child && w32_menu_index_of((void*)(unsigned long)id) >= 0)
+        win->menu = (void*)(unsigned long)id;
     win->scroll_max = 100;
     win->wndproc = cls ? cls->proc : (void*)0;
-    int is_child = parent_index >= 0 || (style & WS_CHILD) != 0;
     if (is_child) {
         win->x = x;
         win->y = y;
         win->w = w;
         win->h = h;
     } else {
-        win->x = x == (int)0x80000000 ? 80 : x;
-        win->y = y == (int)0x80000000 ? 60 : y;
+        // CW_USEDEFAULT cascades from the top-left, like Windows,
+        // so a second default window does not hide the first.
+        int cascade = 0;
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+            if (i != index && w32_windows[i].used &&
+                w32_windows[i].parent < 0) {
+                ++cascade;
+            }
+        }
+        cascade = (cascade % 8) * 28;
+        win->x = x == (int)0x80000000 ? cascade : x;
+        win->y = y == (int)0x80000000 ? cascade : y;
         win->w = w == (int)0x80000000 ? 640 : w;
         win->h = h == (int)0x80000000 ? 480 : h;
-        if (w32_top_index < 0) w32_top_index = index;
+        w32_clamp_top_rect(win);
+        win->restore_x = win->x;
+        win->restore_y = win->y;
+        win->restore_w = win->w;
+        win->restore_h = win->h;
+        if (style & WS_MAXIMIZE) {
+            win->maximized = 1;
+            win->x = 0;
+            win->y = 0;
+            win->w = w32_work_width();
+            win->h = w32_work_height();
+        }
+        if (style & WS_MINIMIZE) win->minimized = 1;
+        w32_sync_state_style(win);
     }
     // CREATESTRUCT for WM_CREATE (only lpCreateParams is commonly
     // read; the rest is filled best-effort).
@@ -333,20 +764,30 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     cs.ex_style = ex_style;
     w32_i64 result = w32_send(index, WM_CREATE, 0, (w32_i64)(unsigned long)&cs);
     if (result == -1) {
+        // Children created during WM_CREATE go with it.
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+            if (w32_windows[i].used && w32_windows[i].parent == index)
+                w32_windows[i].used = 0;
+        }
         win->used = 0;
-        if (w32_top_index == index) w32_top_index = -1;
         return -1;
     }
     if (!is_child) {
         int cw, ch;
         w32_client_size(win, &cw, &ch);
-        w32_send(index, WM_SIZE, 0, (w32_i64)((ch << 16) | (cw & 0xFFFF)));
+        w32_u64 kind_size = win->minimized   ? 1
+                            : win->maximized ? 2
+                                             : 0;
+        w32_send(index, WM_SIZE, kind_size,
+                 (w32_i64)(((ch << 16) & 0xFFFF0000) | (cw & 0xFFFF)));
     }
     if (win->visible && !is_child) {
-        w32_open_frame(win);
+        if (w32_window_shown(win)) w32_activate(index);
+        w32_refit_frame();
+        w32_invalidate_all_tops();
         w32_present_full();
     } else if (win->visible) {
-        w32_invalidate_top();
+        w32_invalidate(w32_top_ancestor(index));
     }
     return index;
 }
@@ -385,29 +826,32 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    int was_active = index == w32_top_index;
+    if (w32_menu_owner == index) w32_menu_close();
+    if (w32_menu_hover_bar_window == index) {
+        w32_menu_hover_bar_window = -1;
+        w32_menu_hover_bar_pos = -1;
+    }
     w32_send(index, WM_DESTROY, 0, 0);
-    // Destroy children first (they get no WM_DESTROY in this runtime
-    // beyond the parent's, matching the common case).
+    // Owned top-levels are destroyed with their owner.
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (w32_windows[i].used && w32_windows[i].owner == index)
+            w32_DestroyWindow(w32_hwnd_of(i));
+    }
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (w32_windows[i].used && w32_windows[i].parent == index)
             w32_windows[i].used = 0;
     }
     win->used = 0;
-    if (index == w32_top_index) {
+    if (w32_focus_index >= 0 && !w32_win(w32_focus_index))
+        w32_focus_index = -1;
+    if (was_active) {
         w32_top_index = -1;
-        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
-            if (w32_windows[i].used && w32_windows[i].parent < 0) {
-                w32_top_index = i;
-                break;
-            }
-        }
+        w32_activate_next();
     }
-    if (w32_top_index < 0 && w32_frame_open) {
-        sagami_window_close(&w32_frame);
-        w32_frame_open = 0;
-    } else {
-        w32_invalidate_top();
-    }
+    w32_refit_frame();
+    w32_invalidate_all_tops();
+    w32_present_full();
     return 1;
 }
 static W32_API int w32_ShowWindow(void* hwnd, int cmd) {
@@ -415,17 +859,85 @@ static W32_API int w32_ShowWindow(void* hwnd, int cmd) {
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
     int was_visible = win->visible;
-    // SW_HIDE=0, everything else shows (minimize/maximize are not
-    // modelled; the window stays at its size).
-    win->visible = cmd != 0;
-    w32_send(index, WM_SHOWWINDOW, win->visible ? 1 : 0, 0);
-    if (win->visible && win->parent < 0) {
-        if (w32_top_index < 0) w32_top_index = index;
-        w32_open_frame(win);
-        win->needs_paint = 1;
+    if (win->parent >= 0) {
+        win->visible = cmd != 0; // SW_HIDE
+        w32_send(index, WM_SHOWWINDOW, win->visible ? 1 : 0, 0);
+        w32_invalidate(w32_top_ancestor(index));
         w32_present_full();
-    } else {
-        w32_invalidate_top();
+        return was_visible;
+    }
+    switch (cmd) {
+    case 0: // SW_HIDE
+        if (win->visible) {
+            win->visible = 0;
+            w32_send(index, WM_SHOWWINDOW, 0, 0);
+            if (w32_top_index == index) w32_activate_next();
+            w32_refit_frame();
+            w32_invalidate_all_tops();
+            w32_present_full();
+        }
+        break;
+    case 2:  // SW_SHOWMINIMIZED
+    case 6:  // SW_MINIMIZE
+    case 7:  // SW_SHOWMINNOACTIVE
+    case 11: // SW_FORCEMINIMIZE
+        if (!win->visible) {
+            win->visible = 1;
+            w32_send(index, WM_SHOWWINDOW, 1, 0);
+        }
+        w32_minimize_window(index);
+        break;
+    case 3: // SW_MAXIMIZE / SW_SHOWMAXIMIZED
+        if (!win->visible) {
+            win->visible = 1;
+            w32_send(index, WM_SHOWWINDOW, 1, 0);
+        }
+        w32_maximize_window(index, 1);
+        break;
+    case 9: // SW_RESTORE
+        if (!win->visible) {
+            win->visible = 1;
+            w32_send(index, WM_SHOWWINDOW, 1, 0);
+        }
+        if (win->minimized || win->maximized) {
+            w32_restore_window(index, 1);
+        } else {
+            w32_activate(index);
+            w32_refit_frame();
+            w32_present_full();
+        }
+        break;
+    case 4: // SW_SHOWNOACTIVATE
+    case 8: // SW_SHOWNA
+        if (!win->visible) {
+            win->visible = 1;
+            w32_send(index, WM_SHOWWINDOW, 1, 0);
+        }
+        if (win->minimized) {
+            // Shown without activation: restore in place, keep the
+            // current active window (or become it if there is none).
+            w32_restore_window(index, w32_top_index < 0);
+        } else {
+            w32_bring_to_front(index);
+            w32_refit_frame();
+            w32_invalidate_all_tops();
+            w32_present_full();
+        }
+        break;
+    default: // SW_SHOWNORMAL, SW_SHOW, SW_SHOWDEFAULT, ...
+        if (!win->visible) {
+            win->visible = 1;
+            w32_send(index, WM_SHOWWINDOW, 1, 0);
+        }
+        if (win->minimized) {
+            w32_restore_window(index, 1);
+        } else {
+            w32_activate(index);
+            w32_refit_frame();
+            w32_invalidate_all_tops();
+            w32_present_full();
+        }
+        break;
     }
     return was_visible;
 }
@@ -433,9 +945,10 @@ static W32_API int w32_UpdateWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
-    if (win->needs_paint) {
-        win->needs_paint = 0;
-        w32_send(index, WM_PAINT, 0, 0);
+    int top = w32_top_ancestor(index);
+    if (top >= 0 && w32_windows[top].needs_paint &&
+        w32_window_shown(&w32_windows[top])) {
+        w32_composite(1);
     }
     return 1;
 }
@@ -444,7 +957,7 @@ static W32_API int w32_InvalidateRect(void* hwnd, const void* rect,
     (void)rect; (void)erase;
     int index = w32_index_of(hwnd);
     if (index < 0) index = w32_top_index;
-    w32_invalidate(index);
+    w32_invalidate(w32_top_ancestor(index));
     return 1;
 }
 static W32_API int w32_ValidateRect(void* hwnd, const void* rect) {
@@ -458,9 +971,10 @@ static W32_API int w32_SetWindowTextA(void* hwnd, const char* text) {
     if (!win) return 0;
     w32_copy_str(win->title, sizeof(win->title), text ? text : "");
     w32_copy_str(win->text, sizeof(win->text), text ? text : "");
-    if (win->parent < 0 && w32_frame_open)
+    if (win->parent < 0 && w32_index_of(hwnd) == w32_top_index &&
+        w32_frame_open)
         sagami_window_set_title(&w32_frame, win->title);
-    w32_invalidate_top();
+    w32_invalidate(w32_top_ancestor(w32_index_of(hwnd)));
     return 1;
 }
 static W32_API int w32_SetWindowTextW(void* hwnd,
@@ -507,8 +1021,9 @@ static W32_API int w32_GetWindowRect(void* hwnd, struct W32Rect* rect) {
         rect->right = win->x + win->w;
         rect->bottom = win->y + win->h;
     } else {
-        int ox, oy;
-        w32_client_origin(&ox, &oy);
+        struct W32Window* parent = w32_win(win->parent);
+        int ox = W32_BORDER, oy = W32_CAPTION;
+        if (parent) w32_client_origin_for(parent, &ox, &oy);
         rect->left = ox + win->x;
         rect->top = oy + win->y;
         rect->right = rect->left + win->w;
@@ -538,25 +1053,72 @@ static W32_API int w32_MoveWindow(void* hwnd, int x, int y, int w, int h,
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
     win->x = x;
     win->y = y;
     win->w = w;
     win->h = h;
     if (win->parent < 0) {
-        w32_open_frame(win);
-        int cw, ch;
-        w32_client_size(win, &cw, &ch);
-        w32_send(index, WM_SIZE, 0, (w32_i64)((ch << 16) | (cw & 0xFFFF)));
-        win->needs_paint = 1;
+        // An explicit rect is a normal-state rect.
+        win->maximized = 0;
+        w32_clamp_top_rect(win);
+        if (!win->minimized) w32_save_restore_rect(win);
+        w32_sync_state_style(win);
+        w32_refit_frame();
+        w32_notify_rect_changed(index, ox, oy, ow, oh);
+        w32_invalidate_all_tops();
+        w32_present_full();
+    } else {
+        w32_invalidate(w32_top_ancestor(index));
+        w32_present_full();
     }
-    w32_invalidate_top();
     return 1;
+}
+// Insert `index` behind `after` in sibling Z-order (renumbering
+// siblings so there is always room), or at the back if after < 0.
+static void w32_insert_behind(int index, int after) {
+    struct W32Window* win = w32_win(index);
+    if (!win || after == index) return;
+    int siblings[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(win->parent, siblings);
+    for (int i = 0; i < count; ++i)
+        w32_windows[siblings[i]].z = (i + 1) * 10;
+    if (after < 0) {
+        win->z = 5;
+    } else {
+        struct W32Window* other = w32_win(after);
+        if (!other || other->parent != win->parent) return;
+        win->z = other->z + 5;
+        if (win->parent < 0) win->topmost = other->topmost;
+    }
+    if (w32_z_counter < count * 10 + 10)
+        w32_z_counter = count * 10 + 10;
 }
 static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
                                     int w, int h, w32_u32 flags) {
-    (void)after;
-    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
+    // Z-order: HWND_TOP / BOTTOM / TOPMOST / NOTOPMOST / a sibling.
+    if (!(flags & 0x0004)) { // SWP_NOZORDER
+        w32_i64 after_value = (w32_i64)(unsigned long)after;
+        if (after_value == 0) { // HWND_TOP
+            if (win->parent < 0) win->topmost = 0;
+            w32_bring_to_front(index);
+        } else if (after_value == 1) { // HWND_BOTTOM
+            if (win->parent < 0) win->topmost = 0;
+            w32_insert_behind(index, -1);
+        } else if (after_value == -1) { // HWND_TOPMOST
+            win->topmost = 1;
+            w32_bring_to_front(index);
+        } else if (after_value == -2) { // HWND_NOTOPMOST
+            win->topmost = 0;
+            w32_bring_to_front(index);
+        } else {
+            w32_insert_behind(index, w32_index_of(after));
+        }
+    }
     if (!(flags & 0x0002)) { // SWP_NOMOVE
         win->x = x;
         win->y = y;
@@ -564,11 +1126,28 @@ static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
     if (!(flags & 0x0001)) { // SWP_NOSIZE
         win->w = w;
         win->h = h;
-        if (win->parent < 0) w32_open_frame(win);
+    }
+    if (win->parent < 0 && (!(flags & 0x0002) || !(flags & 0x0001))) {
+        win->maximized = 0;
+        w32_clamp_top_rect(win);
+        if (!win->minimized) w32_save_restore_rect(win);
+        w32_sync_state_style(win);
     }
     if (flags & 0x0040) win->visible = 1; // SWP_SHOWWINDOW
-    if (flags & 0x0080) win->visible = 0; // SWP_HIDEWINDOW
-    w32_invalidate_top();
+    if (flags & 0x0080) {                 // SWP_HIDEWINDOW
+        win->visible = 0;
+        if (w32_top_index == index) w32_activate_next();
+    }
+    if (win->parent < 0) {
+        if (!(flags & 0x0010) && w32_window_shown(win) &&
+            (flags & 0x0040)) { // shown without SWP_NOACTIVATE
+            w32_activate(index);
+        }
+        w32_refit_frame();
+        w32_notify_rect_changed(index, ox, oy, ow, oh);
+    }
+    w32_invalidate_all_tops();
+    w32_present_full();
     return 1;
 }
 static W32_API int w32_EnableWindow(void* hwnd, int enable) {
@@ -576,7 +1155,8 @@ static W32_API int w32_EnableWindow(void* hwnd, int enable) {
     if (!win) return 0;
     int was = win->enabled;
     win->enabled = enable != 0;
-    w32_invalidate_top();
+    w32_invalidate(w32_top_ancestor(w32_index_of(hwnd)));
+    w32_present_full();
     return !was;
 }
 static W32_API int w32_IsWindowEnabled(void* hwnd) {
@@ -584,16 +1164,123 @@ static W32_API int w32_IsWindowEnabled(void* hwnd) {
     return win && win->enabled;
 }
 static W32_API int w32_IsWindowVisible(void* hwnd) {
+    // WS_VISIBLE up the parent chain; a minimized window still
+    // counts as visible, as in Windows (IsIconic says minimized).
     struct W32Window* win = w32_win(w32_index_of(hwnd));
-    return win && win->visible;
+    while (win) {
+        if (!win->visible) return 0;
+        win = win->parent >= 0 ? w32_win(win->parent) : (struct W32Window*)0;
+    }
+    return 1;
+}
+// IsIconic/IsZoomed/CloseWindow/OpenIcon and SetWindowPlacement
+// are implemented here but not yet in the import table
+// (win32_symbols.h); `used` keeps them until they are registered.
+static W32_API __attribute__((used)) int w32_IsIconic(void* hwnd) {
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    return win && win->parent < 0 && win->minimized;
+}
+static W32_API __attribute__((used)) int w32_IsZoomed(void* hwnd) {
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    return win && win->parent < 0 && win->maximized && !win->minimized;
+}
+static W32_API __attribute__((used)) int w32_CloseWindow(void* hwnd) { // minimize, despite the name
+    int index = w32_index_of(hwnd);
+    if (!w32_win(index)) return 0;
+    w32_minimize_window(index);
+    return 1;
+}
+static W32_API __attribute__((used)) int w32_OpenIcon(void* hwnd) { // restore a minimized window
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    if (win->minimized) w32_restore_window(index, 1);
+    return 1;
+}
+// GetActiveWindow/GetForegroundWindow live in win32_misc.h and
+// already return w32_top_index, which is the active window.
+static W32_API int w32_SetForegroundWindow(void* hwnd) {
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    int top = w32_top_ancestor(index);
+    struct W32Window* top_win = w32_win(top);
+    if (!top_win || !top_win->visible) return 0;
+    if (top_win->minimized) {
+        w32_restore_window(top, 1);
+        return 1;
+    }
+    if (!w32_activate(top)) return 0;
+    w32_present_full();
+    return 1;
+}
+static W32_API int w32_BringWindowToTop(void* hwnd) {
+    int index = w32_index_of(hwnd);
+    if (!w32_win(index)) return 0;
+    int top = w32_top_ancestor(index);
+    if (top >= 0 && w32_window_shown(w32_win(top))) {
+        w32_activate(top);
+    } else {
+        w32_bring_to_front(index);
+    }
+    w32_present_full();
+    return 1;
+}
+struct W32WindowPlacement {
+    w32_u32 length;
+    w32_u32 flags;
+    w32_u32 show_cmd;
+    int min_x, min_y, max_x, max_y;
+    int left, top, right, bottom;
+};
+static W32_API int w32_GetWindowPlacement(
+    void* hwnd, struct W32WindowPlacement* placement) {
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win || !placement) return 0;
+    placement->length = sizeof(*placement);
+    placement->flags = 0;
+    placement->show_cmd = win->minimized   ? 2  // SW_SHOWMINIMIZED
+                          : win->maximized ? 3  // SW_SHOWMAXIMIZED
+                          : win->visible   ? 1  // SW_SHOWNORMAL
+                                           : 0; // SW_HIDE
+    placement->min_x = -1;
+    placement->min_y = -1;
+    placement->max_x = 0;
+    placement->max_y = 0;
+    int rx = win->restore_w > 0 ? win->restore_x : win->x;
+    int ry = win->restore_w > 0 ? win->restore_y : win->y;
+    int rw = win->restore_w > 0 ? win->restore_w : win->w;
+    int rh = win->restore_w > 0 ? win->restore_h : win->h;
+    placement->left = rx;
+    placement->top = ry;
+    placement->right = rx + rw;
+    placement->bottom = ry + rh;
+    return 1;
+}
+static W32_API __attribute__((used)) int w32_SetWindowPlacement(
+    void* hwnd, const struct W32WindowPlacement* placement) {
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win || !placement || win->parent >= 0) return 0;
+    win->restore_x = placement->left;
+    win->restore_y = placement->top;
+    win->restore_w = placement->right - placement->left;
+    win->restore_h = placement->bottom - placement->top;
+    if (win->restore_w < W32_MIN_WINDOW_W)
+        win->restore_w = W32_MIN_WINDOW_W;
+    if (win->restore_h < W32_MIN_WINDOW_H)
+        win->restore_h = W32_MIN_WINDOW_H;
+    return w32_ShowWindow(hwnd, (int)placement->show_cmd) >= 0;
 }
 static W32_API int w32_IsWindow(void* hwnd) {
     return w32_win(w32_index_of(hwnd)) != (struct W32Window*)0;
 }
 static W32_API void* w32_GetParent(void* hwnd) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
-    if (!win || win->parent < 0) return (void*)0;
-    return w32_hwnd_of(win->parent);
+    if (!win) return (void*)0;
+    if (win->parent >= 0) return w32_hwnd_of(win->parent);
+    if (win->owner >= 0) return w32_hwnd_of(win->owner);
+    return (void*)0;
 }
 static W32_API void* w32_GetDlgItem(void* parent, int id) {
     int parent_index = w32_index_of(parent);
@@ -620,7 +1307,7 @@ static W32_API int w32_CheckDlgButton(void* parent, int id, int check) {
         w32_win(w32_index_of(w32_GetDlgItem(parent, id)));
     if (!win) return 0;
     win->checked = check != 0;
-    w32_invalidate_top();
+    w32_invalidate_all_tops();
     return 1;
 }
 static W32_API int w32_IsDlgButtonChecked(void* parent, int id) {
@@ -631,10 +1318,15 @@ static W32_API int w32_IsDlgButtonChecked(void* parent, int id) {
 static W32_API void* w32_SetFocus(void* hwnd) {
     int index = w32_index_of(hwnd);
     int old = w32_focus_index;
-    if (old >= 0 && old != index) w32_send(old, WM_KILLFOCUS, 0, 0);
-    w32_focus_index = index;
-    if (index >= 0) w32_send(index, WM_SETFOCUS, 0, 0);
-    w32_invalidate_top();
+    if (!w32_win(index)) return old >= 0 ? w32_hwnd_of(old) : (void*)0;
+    // Focusing a window activates its top-level ancestor first.
+    int top = w32_top_ancestor(index);
+    if (top >= 0 && top != w32_top_index &&
+        w32_window_shown(w32_win(top))) {
+        w32_activate(top); // focus lands on the top-level...
+    }
+    w32_set_focus_index(index); // ...then on the requested window
+    w32_present_full();
     return old >= 0 ? w32_hwnd_of(old) : (void*)0;
 }
 static W32_API void* w32_GetFocus(void) {
@@ -701,27 +1393,38 @@ static W32_API w32_i64 w32_SetWindowLongPtrA(void* hwnd, int index,
     return old;
 }
 static W32_API int w32_GetSystemMetrics(int index) {
+    w32_probe_screen();
     switch (index) {
-    case 0: return 1024;  // SM_CXSCREEN
-    case 1: return 768;   // SM_CYSCREEN
-    case 4: return W32_CAPTION; // SM_CYCAPTION
-    case 5: case 6: return 1;   // SM_CXBORDER/YBORDER
+    case 0: return w32_screen_w;  // SM_CXSCREEN
+    case 1: return w32_screen_h;  // SM_CYSCREEN
+    case 4: return W32_CAPTION;   // SM_CYCAPTION
+    case 5: case 6: return 1;     // SM_CXBORDER/YBORDER
     case 7: case 8: return W32_BORDER; // SM_CXDLGFRAME
-    case 11: return 32;   // SM_CXICON
-    case 12: return 32;   // SM_CYICON
-    case 13: return 32;   // SM_CXCURSOR
-    case 14: return 32;   // SM_CYCURSOR
-    case 15: return 0;    // SM_CYMENU
-    case 16: return 1024; // SM_CXFULLSCREEN
-    case 17: return 740;  // SM_CYFULLSCREEN
-    case 21: return 17;   // SM_CXVSCROLL
-    case 2: return 17;    // SM_CYHSCROLL
-    case 30: return 42;   // SM_CXSIZE
-    case 31: return 24;   // SM_CYSIZE
+    case 11: return 32;           // SM_CXICON
+    case 12: return 32;           // SM_CYICON
+    case 13: return 32;           // SM_CXCURSOR
+    case 14: return 32;           // SM_CYCURSOR
+    case 15: return W32_MENUBAR_H; // SM_CYMENU
+    case 16: return w32_work_width();  // SM_CXFULLSCREEN
+    case 17: return w32_work_height() - W32_CAPTION - W32_BORDER;
+    case 21: return 17;           // SM_CXVSCROLL
+    case 2: return 17;            // SM_CYHSCROLL
+    case 28: return W32_MIN_WINDOW_W; // SM_CXMIN
+    case 29: return W32_MIN_WINDOW_H; // SM_CYMIN
+    case 30: return 42;           // SM_CXSIZE
+    case 31: return 24;           // SM_CYSIZE
     case 32: case 33: return W32_BORDER; // SM_CXFRAME/YFRAME
-    case 43: return 0;    // SM_CMOUSEBUTTONS handled below
-    case 67: return 0;    // SM_CLEANBOOT
-    case 73: return 0;    // SM_MOUSEPRESENT handled below
+    case 34: return W32_MIN_WINDOW_W; // SM_CXMINTRACK
+    case 35: return W32_MIN_WINDOW_H; // SM_CYMINTRACK
+    case 43: return 3;            // SM_CMOUSEBUTTONS
+    case 59: return W32_FRAME_MAX_W; // SM_CXMAXTRACK
+    case 60: return W32_FRAME_MAX_H; // SM_CYMAXTRACK
+    case 61: return w32_work_width();  // SM_CXMAXIMIZED
+    case 62: return w32_work_height(); // SM_CYMAXIMIZED
+    case 78: return w32_screen_w; // SM_CXVIRTUALSCREEN
+    case 79: return w32_screen_h; // SM_CYVIRTUALSCREEN
+    case 67: return 0;            // SM_CLEANBOOT
+    case 73: return 1;            // SM_MOUSEPRESENT
     default: return 0;
     }
 }
@@ -736,15 +1439,63 @@ struct W32PaintStruct {
     int inc_update;
     unsigned char reserved[32];
 };
+// GDI clips window DCs against w32_top_index, so while a DC for
+// another window is out, the active index is swapped to that
+// window and restored when the DC goes back. The saved value is
+// kept per DC slot.
+static int w32_dc_saved_top[W32_MAX_DC];
+static int w32_dc_swap_top(struct W32DC* dc, int index) {
+    int slot = (int)(dc - w32_dcs);
+    w32_dc_saved_top[slot] = w32_top_index;
+    int top = w32_top_ancestor(index);
+    if (top >= 0) w32_top_index = top;
+    return top;
+}
+static void w32_dc_restore_top(struct W32DC* dc) {
+    int slot = (int)(dc - w32_dcs);
+    w32_top_index = w32_dc_saved_top[slot];
+}
+// Frame coords of a window's client origin (children included).
+static void w32_window_client_origin(int index, int* ox, int* oy) {
+    struct W32Window* win = w32_win(index);
+    *ox = W32_BORDER;
+    *oy = W32_CAPTION;
+    if (!win) return;
+    if (win->parent < 0) {
+        w32_client_origin_for(win, ox, oy);
+    } else {
+        struct W32Window* parent = w32_win(win->parent);
+        if (parent) w32_client_origin_for(parent, ox, oy);
+        *ox += win->x;
+        *oy += win->y;
+    }
+}
 static W32_API void* w32_BeginPaint(void* hwnd,
                                     struct W32PaintStruct* ps) {
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win || !ps) return (void*)0;
     win->needs_paint = 0;
-    if (index == w32_top_index) w32_render_background();
+    int top = w32_top_ancestor(index);
+    if (top >= 0) w32_windows[top].has_painted = 1;
+    // Inside a composite the background is already down; outside
+    // one (direct BeginPaint) draw it now and let the windows
+    // above repaint on the next pump.
+    if (!w32_compositing && top >= 0 &&
+        w32_window_shown(&w32_windows[top])) {
+        w32_render_background_for(top);
+        int tops[W32_MAX_WINDOWS];
+        int count = w32_sorted_siblings(-1, tops);
+        int above = 0;
+        for (int i = 0; i < count; ++i) {
+            if (tops[i] == top) above = 1;
+            else if (above) w32_windows[tops[i]].needs_paint = 1;
+        }
+    }
     struct W32DC* dc = w32_dc_new(index);
     if (!dc) return (void*)0;
+    w32_dc_swap_top(dc, index);
+    w32_window_client_origin(index, &dc->origin_x, &dc->origin_y);
     ps->hdc = w32_dc_handle(dc);
     ps->erase = 0;
     int cw, ch;
@@ -753,10 +1504,6 @@ static W32_API void* w32_BeginPaint(void* hwnd,
     } else {
         cw = win->w;
         ch = win->h;
-        int ox, oy;
-        w32_client_origin(&ox, &oy);
-        dc->origin_x = ox + win->x;
-        dc->origin_y = oy + win->y;
     }
     ps->paint.left = 0;
     ps->paint.top = 0;
@@ -766,12 +1513,19 @@ static W32_API void* w32_BeginPaint(void* hwnd,
 }
 static W32_API int w32_EndPaint(void* hwnd,
                                 const struct W32PaintStruct* ps) {
-    (void)hwnd;
+    int index = w32_index_of(hwnd);
     if (ps && ps->hdc) {
         struct W32DC* dc = w32_dc_of(ps->hdc);
-        if (dc) dc->used = 0;
+        if (dc) {
+            w32_dc_restore_top(dc);
+            dc->used = 0;
+        }
     }
-    w32_render_controls_and_present();
+    int top = w32_top_ancestor(index);
+    if (top >= 0 && w32_window_shown(&w32_windows[top]))
+        w32_render_controls_for(top);
+    if (!w32_compositing && w32_frame_open)
+        sagami_window_present(&w32_frame);
     return 1;
 }
 static W32_API void* w32_GetDC(void* hwnd) {
@@ -779,31 +1533,41 @@ static W32_API void* w32_GetDC(void* hwnd) {
     if (index < 0) index = w32_top_index;
     struct W32DC* dc = w32_dc_new(index);
     if (!dc) return (void*)0;
-    struct W32Window* win = w32_win(index);
-    if (win && win->parent >= 0) {
-        int ox, oy;
-        w32_client_origin(&ox, &oy);
-        dc->origin_x = ox + win->x;
-        dc->origin_y = oy + win->y;
-    }
+    w32_dc_swap_top(dc, index);
+    w32_window_client_origin(index, &dc->origin_x, &dc->origin_y);
     return w32_dc_handle(dc);
 }
 static W32_API int w32_ReleaseDC(void* hwnd, void* hdc) {
     (void)hwnd;
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0;
+    int top = w32_top_ancestor(dc->window_index);
+    w32_dc_restore_top(dc);
     dc->used = 0;
-    // Drawing through GetDC should become visible.
-    w32_render_controls_and_present();
+    // Drawing through GetDC should become visible, controls back
+    // on top of it.
+    if (top >= 0 && w32_window_shown(&w32_windows[top]))
+        w32_render_controls_for(top);
+    if (!w32_compositing && w32_frame_open)
+        sagami_window_present(&w32_frame);
     return 1;
 }
 static W32_API void* w32_GetWindowDC(void* hwnd) {
-    // Window DC origin is the frame corner (includes the caption).
+    // Window DC origin is the window's own corner (caption included).
+    int index = w32_index_of(hwnd);
     void* hdc = w32_GetDC(hwnd);
     struct W32DC* dc = w32_dc_of(hdc);
-    if (dc) {
-        dc->origin_x = 0;
-        dc->origin_y = 0;
+    struct W32Window* win = w32_win(index);
+    if (dc && win) {
+        if (win->parent < 0) {
+            dc->origin_x = win->x;
+            dc->origin_y = win->y;
+        } else {
+            w32_window_client_origin(index, &dc->origin_x,
+                                     &dc->origin_y);
+            dc->origin_x -= W32_BORDER;
+            dc->origin_y -= W32_CAPTION;
+        }
     }
     return hdc;
 }
@@ -942,6 +1706,28 @@ static W32_API void* w32_LoadImageA(void* instance, const char* name,
     return (void*)0; // bitmaps from resources are not loaded
 }
 
+// Hit testing (defined with input translation below).
+enum W32HitKind {
+    W32_HIT_NONE = 0,
+    W32_HIT_TASKBAR,
+    W32_HIT_CAPTION_BUTTON,
+    W32_HIT_CAPTION,
+    W32_HIT_RESIZE,
+    W32_HIT_CLIENT,
+    W32_HIT_CONTROL,
+    W32_HIT_MENUBAR,
+    W32_HIT_MENUPOPUP,
+};
+struct W32Hit {
+    int kind;
+    int window;  // top-level index (control index for W32_HIT_CONTROL)
+    int caption; // caption button 0/1/2, else -1
+    int edges;   // resize edges: 1 left, 2 right, 4 top, 8 bottom
+    int menu_level; // popup level for W32_HIT_MENUPOPUP, else -1
+    int menu_pos;   // menu item position, else -1
+};
+static void w32_hit_test(int fx, int fy, struct W32Hit* hit);
+
 // ---- default window procedure / control messages ---------------------
 
 static w32_i64 w32_control_message(int index, w32_u32 message,
@@ -958,7 +1744,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             w32_copy_str(win->list_items[slot],
                          sizeof(win->list_items[slot]),
                          (const char*)(unsigned long)lparam);
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return slot;
         }
         if (message == base + 1) { // INSERTSTRING
@@ -972,7 +1758,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             w32_copy_str(win->list_items[at], sizeof(win->list_items[at]),
                          (const char*)(unsigned long)lparam);
             ++win->list_count;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return at;
         }
         if (message == base + 2) { // DELETESTRING
@@ -983,19 +1769,19 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
                              sizeof(win->list_items[i]),
                              win->list_items[i + 1]);
             --win->list_count;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return win->list_count;
         }
         if (message == base + 5) { // RESETCONTENT
             win->list_count = 0;
             win->list_sel = -1;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return 0;
         }
         if (message == base + 6) { // SETCURSEL
             win->list_sel = (int)wparam;
             if (win->list_sel >= win->list_count) win->list_sel = -1;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return win->list_sel;
         }
         if (message == base + 7) return win->list_sel;   // GETCURSEL
@@ -1032,7 +1818,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
                     win->text[len++] = add[i++];
                 win->text[len] = '\0';
             }
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return 0;
         }
         if (message == 0x00BA) { // EM_GETLINECOUNT
@@ -1047,7 +1833,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
         if (message == 0x00F0) return win->checked ? 1 : 0; // BM_GETCHECK
         if (message == 0x00F1) { // BM_SETCHECK
             win->checked = wparam != 0;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return 0;
         }
         if (message == 0x00F5) { // BM_CLICK
@@ -1063,7 +1849,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
     if (win->control_kind == W32_CTRL_SCROLLBAR) {
         if (message == 0x00E0) { // SBM_SETPOS
             win->scroll_pos = (int)wparam;
-            w32_invalidate_top();
+            w32_invalidate_all_tops();
             return win->scroll_pos;
         }
         if (message == 0x00E1) return win->scroll_pos; // SBM_GETPOS
@@ -1098,6 +1884,36 @@ static W32_API w32_i64 w32_DefWindowProcA(void* hwnd, w32_u32 message,
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_SYSCOMMAND:
+        switch (wparam & 0xFFF0) {
+        case 0xF020: // SC_MINIMIZE
+            w32_minimize_window(index);
+            return 0;
+        case 0xF030: // SC_MAXIMIZE
+            w32_maximize_window(index, 1);
+            return 0;
+        case 0xF120: // SC_RESTORE
+            w32_restore_window(index, 1);
+            return 0;
+        case 0xF060: // SC_CLOSE
+            w32_post(index, WM_CLOSE, 0, 0);
+            return 0;
+        default: // SC_MOVE / SC_SIZE keyboard modes are not modelled
+            return 0;
+        }
+    case WM_GETMINMAXINFO: {
+        int* info = (int*)(unsigned long)lparam;
+        if (!info) return 0;
+        info[2] = w32_work_width();  // ptMaxSize
+        info[3] = w32_work_height();
+        info[4] = 0;                 // ptMaxPosition
+        info[5] = 0;
+        info[6] = W32_MIN_WINDOW_W;  // ptMinTrackSize
+        info[7] = W32_MIN_WINDOW_H;
+        info[8] = W32_FRAME_MAX_W;   // ptMaxTrackSize
+        info[9] = W32_FRAME_MAX_H;
+        return 0;
+    }
     case WM_SETTEXT:
         w32_SetWindowTextA(hwnd, (const char*)(unsigned long)lparam);
         return 1;
@@ -1106,8 +1922,33 @@ static W32_API w32_i64 w32_DefWindowProcA(void* hwnd, w32_u32 message,
                                   (int)wparam);
     case WM_GETTEXTLENGTH:
         return w32_GetWindowTextLengthA(hwnd);
-    case WM_NCHITTEST:
-        return 1; // HTCLIENT
+    case WM_NCHITTEST: {
+        int fx = (short)(lparam & 0xFFFF);
+        int fy = (short)((lparam >> 16) & 0xFFFF);
+        struct W32Hit hit;
+        w32_hit_test(fx, fy, &hit);
+        if (hit.window != index && hit.kind != W32_HIT_CONTROL)
+            return 0; // HTNOWHERE: another window is in front there
+        switch (hit.kind) {
+        case W32_HIT_MENUBAR:
+        case W32_HIT_MENUPOPUP: return 5;      // HTMENU
+        case W32_HIT_CAPTION: return 2;        // HTCAPTION
+        case W32_HIT_CAPTION_BUTTON:
+            return hit.caption == 0 ? 8        // HTMINBUTTON
+                   : hit.caption == 1 ? 9      // HTMAXBUTTON
+                                      : 20;    // HTCLOSE
+        case W32_HIT_RESIZE:
+            if (hit.edges == (1 | 4)) return 13; // HTTOPLEFT
+            if (hit.edges == (2 | 4)) return 14; // HTTOPRIGHT
+            if (hit.edges == (1 | 8)) return 16; // HTBOTTOMLEFT
+            if (hit.edges == (2 | 8)) return 17; // HTBOTTOMRIGHT
+            if (hit.edges & 1) return 10;        // HTLEFT
+            if (hit.edges & 2) return 11;        // HTRIGHT
+            if (hit.edges & 4) return 12;        // HTTOP
+            return 15;                           // HTBOTTOM
+        default: return 1;                       // HTCLIENT
+        }
+    }
     default:
         if (win->control_kind != W32_CTRL_NONE)
             return w32_control_message(index, message, wparam, lparam);
@@ -1162,32 +2003,90 @@ static W32_API w32_i64 w32_SendDlgItemMessageA(void* parent, int id,
 
 // ---- input translation ------------------------------------------------
 
-// Hit test in frame coordinates. Returns window index, or -2 for a
-// caption button (which in *caption), or -1 for the top client area.
-static int w32_hit_test(int fx, int fy, int* caption) {
-    *caption = -1;
-    for (int i = 0; i < 3; ++i) {
-        int x, y, w, h;
-        w32_caption_button_rect(i, &x, &y, &w, &h);
-        if (fx >= x && fx < x + w && fy >= y && fy < y + h) {
-            *caption = i;
-            return -2;
-        }
+// Hit test in frame (= screen) coordinates, front window first.
+static void w32_hit_test(int fx, int fy, struct W32Hit* hit) {
+    hit->kind = W32_HIT_NONE;
+    hit->window = -1;
+    hit->caption = -1;
+    hit->edges = 0;
+    hit->menu_level = -1;
+    hit->menu_pos = -1;
+    int popup_pos;
+    int popup_level = w32_menu_popup_hit(fx, fy, &popup_pos);
+    if (popup_level >= 0) {
+        hit->kind = W32_HIT_MENUPOPUP;
+        hit->window = w32_menu_owner;
+        hit->menu_level = popup_level;
+        hit->menu_pos = popup_pos;
+        return;
     }
-    int ox, oy;
-    w32_client_origin(&ox, &oy);
-    int cx = fx - ox, cy = fy - oy;
-    // Topmost child last created wins.
-    for (int i = W32_MAX_WINDOWS - 1; i >= 0; --i) {
-        struct W32Window* win = w32_win(i);
-        if (!win || win->parent != w32_top_index || !win->visible)
+    int taskbar = w32_taskbar_hit(fx, fy);
+    if (taskbar >= 0) {
+        hit->kind = W32_HIT_TASKBAR;
+        hit->window = taskbar;
+        return;
+    }
+    int tops[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(-1, tops);
+    for (int t = count - 1; t >= 0; --t) {
+        int index = tops[t];
+        struct W32Window* win = w32_win(index);
+        if (!w32_window_shown(win)) continue;
+        if (fx < win->x || fx >= win->x + win->w || fy < win->y ||
+            fy >= win->y + win->h) {
             continue;
-        if (cx >= win->x && cx < win->x + win->w && cy >= win->y &&
-            cy < win->y + win->h) {
-            return i;
         }
+        hit->window = index;
+        for (int i = 0; i < 3; ++i) {
+            int x, y, w, h;
+            w32_caption_button_rect(win, i, &x, &y, &w, &h);
+            if (fx >= x && fx < x + w && fy >= y && fy < y + h) {
+                hit->kind = W32_HIT_CAPTION_BUTTON;
+                hit->caption = i;
+                return;
+            }
+        }
+        // Resize edges: the frame border, generous enough for a
+        // real mouse. Only WS_THICKFRAME windows, never maximized.
+        if ((win->style & WS_THICKFRAME) && !win->maximized) {
+            int edges = 0;
+            if (fx < win->x + W32_BORDER) edges |= 1;
+            if (fx >= win->x + win->w - W32_BORDER) edges |= 2;
+            if (fy < win->y + 6) edges |= 4;
+            if (fy >= win->y + win->h - W32_BORDER) edges |= 8;
+            if (edges) {
+                hit->kind = W32_HIT_RESIZE;
+                hit->edges = edges;
+                return;
+            }
+        }
+        if (fy < win->y + W32_CAPTION) {
+            hit->kind = W32_HIT_CAPTION;
+            return;
+        }
+        if (fy < win->y + W32_CAPTION + w32_menu_bar_height(win)) {
+            hit->kind = W32_HIT_MENUBAR;
+            hit->menu_pos = w32_menu_bar_hit(index, fx, fy);
+            return;
+        }
+        int ox, oy;
+        w32_client_origin_for(win, &ox, &oy);
+        int cx = fx - ox, cy = fy - oy;
+        int children[W32_MAX_WINDOWS];
+        int child_count = w32_sorted_siblings(index, children);
+        for (int i = child_count - 1; i >= 0; --i) {
+            struct W32Window* child = w32_win(children[i]);
+            if (!child || !child->visible) continue;
+            if (cx >= child->x && cx < child->x + child->w &&
+                cy >= child->y && cy < child->y + child->h) {
+                hit->kind = W32_HIT_CONTROL;
+                hit->window = children[i];
+                return;
+            }
+        }
+        hit->kind = W32_HIT_CLIENT;
+        return;
     }
-    return -1;
 }
 
 static void w32_activate_control(int index) {
@@ -1216,10 +2115,9 @@ static void w32_activate_control(int index) {
         }
     } else if (win->control_kind == W32_CTRL_LISTBOX) {
         int item_h = 18;
-        int oy;
-        int ox;
-        w32_client_origin(&ox, &oy);
-        int rel_y = w32_mouse_y - oy - win->y - 1;
+        int ox, oy;
+        w32_window_client_origin(index, &ox, &oy);
+        int rel_y = w32_mouse_y - oy - 1;
         int sel = rel_y / item_h;
         if (sel >= 0 && sel < win->list_count) {
             win->list_sel = sel;
@@ -1230,7 +2128,221 @@ static void w32_activate_control(int index) {
             }
         }
     }
-    w32_invalidate_top();
+    w32_invalidate_all_tops();
+}
+
+static w32_i64 w32_point_lparam(int x, int y) {
+    return (w32_i64)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+}
+// Client coords of a frame point for a window (child or top-level).
+static void w32_client_point(int index, int fx, int fy, int* cx,
+                             int* cy) {
+    int ox, oy;
+    w32_window_client_origin(index, &ox, &oy);
+    *cx = fx - ox;
+    *cy = fy - oy;
+}
+
+// ---- menu input ----------------------------------------------------
+// Click a bar item to open its popup, click again (or elsewhere, or
+// Escape) to close; hovering another bar item switches, hovering a
+// submenu item opens it. Selection happens on button release over
+// an enabled leaf item, so press-drag-release works like Windows.
+
+static int w32_menu_last_select_menu = -1;
+static int w32_menu_last_select_pos = -1;
+static void w32_menu_notify_select(int menu, int pos) {
+    if (menu == w32_menu_last_select_menu &&
+        pos == w32_menu_last_select_pos)
+        return;
+    w32_menu_last_select_menu = menu;
+    w32_menu_last_select_pos = pos;
+    if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return;
+    int at = pos >= 0 ? w32_menu_item_at(menu, pos) : -1;
+    w32_u64 wparam = 0xFFFF; // no item
+    if (at >= 0) {
+        struct W32MenuItem* item = &w32_menu_items[at];
+        wparam = (item->id & 0xFFFF) | ((w32_u64)item->flags << 16);
+    }
+    w32_send(w32_menu_owner, WM_MENUSELECT, wparam,
+             (w32_i64)(unsigned long)w32_hmenu_of(menu));
+}
+static void w32_menu_notify_popup(int menu, int pos) {
+    if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return;
+    w32_send(w32_menu_owner, WM_INITMENUPOPUP,
+             (w32_u64)(unsigned long)w32_hmenu_of(menu), pos);
+}
+// Open the popup under bar item `pos` of `window` (leaf items just
+// close any popup; selection is on release).
+static void w32_menu_open_bar(int window, int pos) {
+    struct W32Window* win = w32_win(window);
+    if (!win) return;
+    int menu = w32_menu_index_of(win->menu);
+    int at = menu >= 0 ? w32_menu_item_at(menu, pos) : -1;
+    if (at < 0) return;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    w32_menu_owner = window;
+    if (item->submenu < 0 || !w32_menu_item_enabled(item)) {
+        w32_menu_close();
+        return;
+    }
+    int x, y, w, h;
+    if (!w32_menu_bar_item_rect(win, pos, &x, &y, &w, &h)) return;
+    w32_menu_bar_pos = pos;
+    w32_menu_open_level(0, item->submenu, x, y + h - 1);
+    w32_menu_notify_popup(item->submenu, pos);
+    w32_refit_frame();
+}
+// Track hover inside the open chain; opens/closes submenus and
+// switches bar popups. Returns 1 when the picture changed.
+static int w32_menu_hover(int fx, int fy, struct W32Hit* hit) {
+    int changed = 0;
+    int bar_window = hit->kind == W32_HIT_MENUBAR ? hit->window : -1;
+    int bar_pos = hit->kind == W32_HIT_MENUBAR ? hit->menu_pos : -1;
+    if (bar_window != w32_menu_hover_bar_window ||
+        bar_pos != w32_menu_hover_bar_pos) {
+        w32_menu_hover_bar_window = bar_window;
+        w32_menu_hover_bar_pos = bar_pos;
+        changed = 1;
+    }
+    if (w32_menu_depth > 0 && !w32_menu_track &&
+        hit->kind == W32_HIT_MENUBAR && bar_pos >= 0 &&
+        hit->window == w32_menu_owner && bar_pos != w32_menu_bar_pos) {
+        w32_menu_open_bar(hit->window, bar_pos);
+        changed = 1;
+    }
+    int pos;
+    int level = w32_menu_popup_hit(fx, fy, &pos);
+    if (level >= 0) {
+        for (int i = 0; i < w32_menu_depth; ++i) {
+            int want = i == level ? pos : w32_menu_levels[i].hover;
+            if (i > level) want = -1;
+            if (w32_menu_levels[i].hover != want) {
+                w32_menu_levels[i].hover = want;
+                changed = 1;
+            }
+        }
+        struct W32MenuItem* item = w32_menu_level_item(level, pos);
+        if (item && item->submenu >= 0 &&
+            w32_menu_item_enabled(item)) {
+            if (w32_menu_depth == level + 1 ||
+                w32_menu_levels[level + 1].menu != item->submenu) {
+                int x, y, w, h;
+                if (w32_menu_level_item_rect(level, pos, &x, &y, &w,
+                                             &h)) {
+                    int px = w32_menu_levels[level].x +
+                             w32_menu_levels[level].w - 3;
+                    w32_menu_open_level(level + 1, item->submenu, px, y);
+                    w32_menu_notify_popup(item->submenu, pos);
+                    w32_refit_frame();
+                    changed = 1;
+                }
+            }
+        } else if (w32_menu_depth > level + 1) {
+            w32_menu_depth = level + 1;
+            w32_refit_frame();
+            changed = 1;
+        }
+        if (pos >= 0)
+            w32_menu_notify_select(w32_menu_levels[level].menu, pos);
+    }
+    return changed;
+}
+static void w32_menu_choose(struct W32MenuItem* item) {
+    int owner = w32_menu_owner;
+    w32_u64 id = item->id;
+    w32_menu_close();
+    w32_menu_last_select_menu = -1;
+    w32_menu_last_select_pos = -1;
+    if (w32_menu_track) {
+        if (w32_menu_track_return) {
+            w32_menu_track_result = (int)id;
+        } else if (owner >= 0) {
+            w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
+        }
+        w32_menu_track_done = 1;
+    } else if (owner >= 0) {
+        // Repaint without the popup first: the handler may open a
+        // modal dialog over the current frame (MessageBox does).
+        w32_refit_frame();
+        w32_invalidate_all_tops();
+        w32_present_full();
+        w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
+        return;
+    }
+    w32_refit_frame();
+}
+// Button press. Returns 1 when the menu system consumed it.
+static int w32_menu_press_down(int fx, int fy, struct W32Hit* hit) {
+    if (hit->kind == W32_HIT_MENUPOPUP) {
+        w32_menu_press = 1;
+        w32_menu_hover(fx, fy, hit);
+        return 1;
+    }
+    if (hit->kind == W32_HIT_MENUBAR && !w32_menu_track) {
+        w32_activate(hit->window);
+        if (hit->menu_pos >= 0 && w32_menu_depth > 0 &&
+            w32_menu_owner == hit->window &&
+            w32_menu_bar_pos == hit->menu_pos) {
+            w32_menu_close(); // second click toggles shut
+            w32_refit_frame();
+        } else if (hit->menu_pos >= 0) {
+            w32_menu_owner = hit->window;
+            w32_menu_open_bar(hit->window, hit->menu_pos);
+            w32_menu_press = 1;
+        } else if (w32_menu_depth > 0) {
+            w32_menu_close();
+            w32_refit_frame();
+        }
+        return 1;
+    }
+    if (w32_menu_depth > 0 || w32_menu_track) {
+        // Click outside cancels; the click itself is swallowed
+        // (the target window still activates, like Windows).
+        w32_menu_close();
+        if (w32_menu_track) {
+            w32_menu_track_result = 0;
+            w32_menu_track_done = 1;
+        }
+        if (hit->window >= 0)
+            w32_activate(w32_top_ancestor(hit->window));
+        w32_refit_frame();
+        return 1;
+    }
+    return 0;
+}
+// Button release. Returns 1 when consumed by the menu system.
+static int w32_menu_press_up(int fx, int fy, struct W32Hit* hit) {
+    if (!w32_menu_press) return 0;
+    w32_menu_press = 0;
+    if (hit->kind == W32_HIT_MENUPOPUP) {
+        struct W32MenuItem* item =
+            w32_menu_level_item(hit->menu_level, hit->menu_pos);
+        if (item && item->submenu < 0 &&
+            !(item->flags & W32_MF_SEPARATOR) &&
+            w32_menu_item_enabled(item)) {
+            w32_menu_choose(item);
+        }
+        return 1;
+    }
+    if (hit->kind == W32_HIT_MENUBAR && !w32_menu_track &&
+        hit->window == w32_menu_owner && hit->menu_pos >= 0) {
+        struct W32Window* win = w32_win(hit->window);
+        int menu = win ? w32_menu_index_of(win->menu) : -1;
+        int at = menu >= 0 ? w32_menu_item_at(menu, hit->menu_pos) : -1;
+        if (at >= 0) {
+            struct W32MenuItem* item = &w32_menu_items[at];
+            if (item->submenu < 0 &&
+                !(item->flags & W32_MF_SEPARATOR) &&
+                w32_menu_item_enabled(item)) {
+                w32_menu_choose(item);
+            }
+        }
+        return 1;
+    }
+    (void)fx;
+    (void)fy;
+    return 1; // released outside: popup stays open (click mode)
 }
 
 // Poll desktop input once; queue translated messages. Returns 1 if
@@ -1245,91 +2357,296 @@ static int w32_poll_input(void) {
             int buttons = (int)event.buttons;
             int was_down = (w32_mouse_buttons & 1) != 0;
             int is_down = (buttons & 1) != 0;
+            int was_right = (w32_mouse_buttons & 2) != 0;
+            int is_right = (buttons & 2) != 0;
             w32_mouse_x = fx;
             w32_mouse_y = fy;
             w32_mouse_buttons = buttons;
-            int caption;
-            int hit = w32_hit_test(fx, fy, &caption);
-            int hover_caption = caption;
-            int hover_control =
-                hit >= 0 && w32_windows[hit].control_kind ==
-                                W32_CTRL_BUTTON
-                    ? hit
-                    : -1;
-            if (hover_caption != w32_hover_caption ||
-                hover_control != w32_hover_control) {
-                w32_hover_caption = hover_caption;
-                w32_hover_control = hover_control;
+            struct W32Hit hit;
+            w32_hit_test(fx, fy, &hit);
+            int dragging = w32_drag_window >= 0;
+            if (!dragging && w32_menu_hover(fx, fy, &hit))
                 changed = 1;
+            if (!dragging) {
+                int hover_caption =
+                    hit.kind == W32_HIT_CAPTION_BUTTON ? hit.caption : -1;
+                int hover_caption_window =
+                    hit.kind == W32_HIT_CAPTION_BUTTON ? hit.window : -1;
+                int hover_control =
+                    hit.kind == W32_HIT_CONTROL &&
+                            w32_windows[hit.window].control_kind ==
+                                W32_CTRL_BUTTON
+                        ? hit.window
+                        : -1;
+                int hover_taskbar =
+                    hit.kind == W32_HIT_TASKBAR ? hit.window : -1;
+                if (hover_caption != w32_hover_caption ||
+                    hover_caption_window != w32_hover_caption_window ||
+                    hover_control != w32_hover_control ||
+                    hover_taskbar != w32_hover_taskbar) {
+                    w32_hover_caption = hover_caption;
+                    w32_hover_caption_window = hover_caption_window;
+                    w32_hover_control = hover_control;
+                    w32_hover_taskbar = hover_taskbar;
+                    changed = 1;
+                }
             }
-            int ox, oy;
-            w32_client_origin(&ox, &oy);
-            int cx = fx - ox, cy = fy - oy;
-            w32_i64 lparam = (w32_i64)(((cy & 0xFFFF) << 16) | (cx & 0xFFFF));
             if (is_down && !was_down) {
-                if (caption >= 0) {
-                    w32_press_caption = caption;
+                long now = w32_now_ms();
+                int double_click =
+                    now - w32_last_click_ms <= 500 &&
+                    fx - w32_last_click_x >= -6 &&
+                    fx - w32_last_click_x <= 6 &&
+                    fy - w32_last_click_y >= -6 &&
+                    fy - w32_last_click_y <= 6 &&
+                    hit.window == w32_last_click_window &&
+                    hit.window >= 0;
+                w32_last_click_ms = now;
+                w32_last_click_x = fx;
+                w32_last_click_y = fy;
+                w32_last_click_window = hit.window;
+                if (w32_menu_press_down(fx, fy, &hit)) {
                     changed = 1;
-                } else if (hit >= 0) {
-                    w32_press_control = hit;
-                    w32_SetFocus(w32_hwnd_of(hit));
-                    struct W32Window* win = w32_win(hit);
-                    int rx = cx - win->x, ry = cy - win->y;
-                    w32_post(hit, WM_LBUTTONDOWN, 1,
-                             (w32_i64)(((ry & 0xFFFF) << 16) |
-                                       (rx & 0xFFFF)));
+                } else switch (hit.kind) {
+                case W32_HIT_TASKBAR:
+                    w32_press_taskbar = hit.window;
                     changed = 1;
-                } else if (w32_top_index >= 0 && fy >= W32_CAPTION) {
-                    w32_post(w32_top_index, WM_LBUTTONDOWN, 1, lparam);
+                    break;
+                case W32_HIT_CAPTION_BUTTON:
+                    w32_activate(hit.window);
+                    w32_press_caption = hit.caption;
+                    w32_press_caption_window = hit.window;
+                    changed = 1;
+                    break;
+                case W32_HIT_CAPTION: {
+                    struct W32Window* win = w32_win(hit.window);
+                    w32_activate(hit.window);
+                    if (double_click && win &&
+                        (win->style & WS_MAXIMIZEBOX)) {
+                        w32_post(hit.window, WM_SYSCOMMAND,
+                                 win->maximized ? 0xF120 : 0xF030, 0);
+                    } else if (win && !win->maximized) {
+                        w32_drag_window = hit.window;
+                        w32_drag_edges = 0;
+                        w32_drag_start_x = fx;
+                        w32_drag_start_y = fy;
+                        w32_drag_rect_x = win->x;
+                        w32_drag_rect_y = win->y;
+                        w32_drag_rect_w = win->w;
+                        w32_drag_rect_h = win->h;
+                    }
+                    changed = 1;
+                    break;
+                }
+                case W32_HIT_RESIZE: {
+                    struct W32Window* win = w32_win(hit.window);
+                    w32_activate(hit.window);
+                    if (win) {
+                        w32_drag_window = hit.window;
+                        w32_drag_edges = hit.edges;
+                        w32_drag_start_x = fx;
+                        w32_drag_start_y = fy;
+                        w32_drag_rect_x = win->x;
+                        w32_drag_rect_y = win->y;
+                        w32_drag_rect_w = win->w;
+                        w32_drag_rect_h = win->h;
+                    }
+                    changed = 1;
+                    break;
+                }
+                case W32_HIT_CONTROL: {
+                    int top = w32_top_ancestor(hit.window);
+                    if (top >= 0) w32_activate(top);
+                    w32_press_control = hit.window;
+                    w32_set_focus_index(hit.window);
+                    int cx, cy;
+                    w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    w32_post(hit.window,
+                             double_click ? WM_LBUTTONDBLCLK
+                                          : WM_LBUTTONDOWN,
+                             1, w32_point_lparam(cx, cy));
+                    changed = 1;
+                    break;
+                }
+                case W32_HIT_CLIENT: {
+                    w32_activate(hit.window);
+                    if (w32_top_ancestor(w32_focus_index) != hit.window)
+                        w32_set_focus_index(hit.window);
+                    int cx, cy;
+                    w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    w32_post(hit.window,
+                             double_click ? WM_LBUTTONDBLCLK
+                                          : WM_LBUTTONDOWN,
+                             1, w32_point_lparam(cx, cy));
+                    changed = 1;
+                    break;
+                }
+                default:
+                    break;
                 }
             } else if (!is_down && was_down) {
-                if (w32_press_caption >= 0) {
-                    int which = w32_press_caption;
-                    w32_press_caption = -1;
+                if (w32_menu_press_up(fx, fy, &hit)) {
                     changed = 1;
-                    if (caption == which && w32_top_index >= 0) {
-                        if (which == 2) {
-                            w32_post(w32_top_index, WM_CLOSE, 0, 0);
+                } else if (w32_drag_window >= 0) {
+                    w32_drag_window = -1;
+                    w32_refit_frame();
+                    changed = 1;
+                } else if (w32_press_taskbar >= 0) {
+                    int pressed = w32_press_taskbar;
+                    w32_press_taskbar = -1;
+                    changed = 1;
+                    if (hit.kind == W32_HIT_TASKBAR &&
+                        hit.window == pressed) {
+                        w32_restore_window(pressed, 1);
+                    }
+                } else if (w32_press_caption >= 0) {
+                    int which = w32_press_caption;
+                    int window = w32_press_caption_window;
+                    w32_press_caption = -1;
+                    w32_press_caption_window = -1;
+                    changed = 1;
+                    struct W32Window* win = w32_win(window);
+                    if (win && hit.kind == W32_HIT_CAPTION_BUTTON &&
+                        hit.window == window && hit.caption == which) {
+                        if (which == 0 &&
+                            (win->style & WS_MINIMIZEBOX)) {
+                            w32_post(window, WM_SYSCOMMAND, 0xF020, 0);
+                        } else if (which == 1 &&
+                                   (win->style & WS_MAXIMIZEBOX)) {
+                            w32_post(window, WM_SYSCOMMAND,
+                                     win->maximized ? 0xF120 : 0xF030,
+                                     0);
+                        } else if (which == 2 &&
+                                   (win->style & WS_SYSMENU)) {
+                            w32_post(window, WM_CLOSE, 0, 0);
                         }
-                        // Minimize/maximize are not modelled; the
-                        // window keeps its size (documented).
                     }
                 } else if (w32_press_control >= 0) {
                     int pressed = w32_press_control;
                     w32_press_control = -1;
                     changed = 1;
-                    struct W32Window* win = w32_win(pressed);
-                    if (win) {
-                        int rx = cx - win->x, ry = cy - win->y;
+                    if (w32_win(pressed)) {
+                        int cx, cy;
+                        w32_client_point(pressed, fx, fy, &cx, &cy);
                         w32_post(pressed, WM_LBUTTONUP, 0,
-                                 (w32_i64)(((ry & 0xFFFF) << 16) |
-                                           (rx & 0xFFFF)));
+                                 w32_point_lparam(cx, cy));
                     }
-                    if (hit == pressed) w32_activate_control(pressed);
-                } else if (w32_top_index >= 0 && fy >= W32_CAPTION) {
-                    w32_post(w32_top_index, WM_LBUTTONUP, 0, lparam);
+                    if (hit.kind == W32_HIT_CONTROL &&
+                        hit.window == pressed) {
+                        w32_activate_control(pressed);
+                    }
+                } else if (hit.kind == W32_HIT_CLIENT ||
+                           hit.kind == W32_HIT_CONTROL) {
+                    int cx, cy;
+                    w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    w32_post(hit.window, WM_LBUTTONUP, 0,
+                             w32_point_lparam(cx, cy));
                 }
-            } else {
-                if (hit >= 0) {
-                    struct W32Window* win = w32_win(hit);
-                    int rx = cx - win->x, ry = cy - win->y;
-                    w32_post(hit, WM_MOUSEMOVE, is_down ? 1 : 0,
-                             (w32_i64)(((ry & 0xFFFF) << 16) |
-                                       (rx & 0xFFFF)));
-                } else if (w32_top_index >= 0 && fy >= W32_CAPTION) {
-                    w32_post(w32_top_index, WM_MOUSEMOVE, is_down ? 1 : 0,
-                             lparam);
+            } else if (is_down && dragging) {
+                w32_grow_frame_for_drag(fx, fy);
+                struct W32Window* win = w32_win(w32_drag_window);
+                if (win) {
+                    int dx = fx - w32_drag_start_x;
+                    int dy = fy - w32_drag_start_y;
+                    int ox = win->x, oy = win->y;
+                    int ow = win->w, oh = win->h;
+                    int limit_y = (int)w32_frame.height -
+                                  (w32_any_minimized() ? W32_TASKBAR_H
+                                                       : 0);
+                    if (w32_drag_edges == 0) { // move
+                        win->x = w32_clamp(w32_drag_rect_x + dx, 0,
+                                           (int)w32_frame.width - 80);
+                        win->y = w32_clamp(w32_drag_rect_y + dy, 0,
+                                           limit_y - 40);
+                    } else { // resize
+                        int min_w = W32_MIN_WINDOW_W;
+                        int min_h = W32_MIN_WINDOW_H;
+                        int info[10] = {0};
+                        w32_send(w32_drag_window, WM_GETMINMAXINFO, 0,
+                                 (w32_i64)(unsigned long)info);
+                        if (info[6] > min_w) min_w = info[6];
+                        if (info[7] > min_h) min_h = info[7];
+                        int x = w32_drag_rect_x, y = w32_drag_rect_y;
+                        int w = w32_drag_rect_w, h = w32_drag_rect_h;
+                        if (w32_drag_edges & 1) {
+                            x += dx;
+                            w -= dx;
+                            if (w < min_w) {
+                                x -= min_w - w;
+                                w = min_w;
+                            }
+                            if (x < 0) {
+                                w += x;
+                                x = 0;
+                            }
+                        }
+                        if (w32_drag_edges & 2) {
+                            w += dx;
+                            if (w < min_w) w = min_w;
+                            if (x + w > (int)w32_frame.width)
+                                w = (int)w32_frame.width - x;
+                        }
+                        if (w32_drag_edges & 4) {
+                            y += dy;
+                            h -= dy;
+                            if (h < min_h) {
+                                y -= min_h - h;
+                                h = min_h;
+                            }
+                            if (y < 0) {
+                                h += y;
+                                y = 0;
+                            }
+                        }
+                        if (w32_drag_edges & 8) {
+                            h += dy;
+                            if (h < min_h) h = min_h;
+                            if (y + h > limit_y) h = limit_y - y;
+                        }
+                        win->x = x;
+                        win->y = y;
+                        win->w = w;
+                        win->h = h;
+                    }
+                    if (win->x != ox || win->y != oy || win->w != ow ||
+                        win->h != oh) {
+                        w32_save_restore_rect(win);
+                        w32_notify_rect_changed(w32_drag_window, ox, oy,
+                                                ow, oh);
+                        w32_invalidate_all_tops();
+                        changed = 1;
+                    }
                 }
+            } else if (!dragging &&
+                       (hit.kind == W32_HIT_CLIENT ||
+                        hit.kind == W32_HIT_CONTROL)) {
+                int cx, cy;
+                w32_client_point(hit.window, fx, fy, &cx, &cy);
+                w32_post(hit.window, WM_MOUSEMOVE, is_down ? 1 : 0,
+                         w32_point_lparam(cx, cy));
             }
-            if ((buttons & 2) && w32_top_index >= 0 && fy >= W32_CAPTION) {
-                // Right button: single WM_RBUTTONDOWN per poll is
-                // enough for menus that open on down.
-                static int right_was_down;
-                if (!right_was_down)
-                    w32_post(w32_top_index, WM_RBUTTONDOWN, 2, lparam);
-                right_was_down = 1;
-            } else {
-                // reset via a fresh static-free path
+            if (is_right && !was_right && w32_menu_depth > 0) {
+                w32_menu_close();
+                if (w32_menu_track) {
+                    w32_menu_track_result = 0;
+                    w32_menu_track_done = 1;
+                }
+                w32_refit_frame();
+                changed = 1;
+            } else if (is_right != was_right &&
+                (hit.kind == W32_HIT_CLIENT ||
+                 hit.kind == W32_HIT_CONTROL)) {
+                if (is_right) {
+                    int top = w32_top_ancestor(hit.window);
+                    if (top >= 0) w32_activate(top);
+                    w32_set_focus_index(hit.window);
+                }
+                int cx, cy;
+                w32_client_point(hit.window, fx, fy, &cx, &cy);
+                w32_post(hit.window,
+                         is_right ? WM_RBUTTONDOWN : WM_RBUTTONUP, 2,
+                         w32_point_lparam(cx, cy));
+                changed = 1;
             }
         } else if (event.type == SAGAMI_WINDOW_EVENT_KEY) {
             if (!event.value) continue; // press only from the desktop
@@ -1342,9 +2659,18 @@ static int w32_poll_input(void) {
                     w32_post(w32_top_index, WM_CLOSE, 0, 0);
                 continue;
             }
-            if (code == 10) { // Escape closes, like a dialog
-                if (w32_top_index >= 0)
+            if (code == 10) { // Escape: menu first, then dialog close
+                if (w32_menu_depth > 0 || w32_menu_track) {
+                    w32_menu_close();
+                    if (w32_menu_track) {
+                        w32_menu_track_result = 0;
+                        w32_menu_track_done = 1;
+                    }
+                    w32_refit_frame();
+                    changed = 1;
+                } else if (w32_top_index >= 0) {
                     w32_post(w32_top_index, WM_CLOSE, 0, 0);
+                }
                 continue;
             }
             int vk = 0;
@@ -1426,7 +2752,7 @@ static int w32_poll_input(void) {
             }
         }
     }
-    if (changed) w32_invalidate_top();
+    if (changed) w32_invalidate_all_tops();
     return changed;
 }
 
@@ -1451,7 +2777,10 @@ static void w32_fill_msg(struct W32MsgOut* out, const struct W32Msg* m) {
 }
 
 // One pump step: input, timers, paint synthesis. Returns 1 when a
-// message is ready in *out.
+// message is ready in *out. WM_PAINT is generated, not queued,
+// like Windows: when any shown window needs paint and the queue
+// is empty, the composite runs here and delivers WM_PAINT to each
+// window's procedure directly.
 static int w32_pump_once(struct W32MsgOut* out) {
     w32_poll_input();
     struct W32Msg m;
@@ -1459,21 +2788,17 @@ static int w32_pump_once(struct W32MsgOut* out) {
         w32_fill_msg(out, &m);
         return 1;
     }
-    struct W32Window* top = w32_win(w32_top_index);
-    if (top && top->needs_paint && top->visible) {
-        // WM_PAINT is generated, not queued, like Windows.
-        out->hwnd = w32_hwnd_of(w32_top_index);
-        out->message = WM_PAINT;
-        out->pad = 0;
-        out->wparam = 0;
-        out->lparam = 0;
-        out->time = (w32_u32)w32_now_ms();
-        out->pt_x = w32_mouse_x;
-        out->pt_y = w32_mouse_y;
-        // needs_paint clears in BeginPaint; if the program never
-        // calls it, clear here after one delivery to avoid spinning.
-        top->needs_paint = 0;
-        return 1;
+    int needs_paint = 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (w32_window_shown(win) && win->needs_paint) needs_paint = 1;
+    }
+    if (needs_paint && w32_frame_open) {
+        w32_composite(1);
+        if (w32_queue_pop(&m)) {
+            w32_fill_msg(out, &m);
+            return 1;
+        }
     }
     if (w32_quit) {
         out->hwnd = (void*)0;
@@ -1603,19 +2928,17 @@ static W32_API int w32_GetCursorPos(struct W32Point* point) {
     return 1;
 }
 static W32_API int w32_ScreenToClient(void* hwnd, struct W32Point* point) {
-    (void)hwnd;
     if (!point) return 0;
     int ox, oy;
-    w32_client_origin(&ox, &oy);
+    w32_window_client_origin(w32_index_of(hwnd), &ox, &oy);
     point->x -= ox;
     point->y -= oy;
     return 1;
 }
 static W32_API int w32_ClientToScreen(void* hwnd, struct W32Point* point) {
-    (void)hwnd;
     if (!point) return 0;
     int ox, oy;
-    w32_client_origin(&ox, &oy);
+    w32_window_client_origin(w32_index_of(hwnd), &ox, &oy);
     point->x += ox;
     point->y += oy;
     return 1;
@@ -1706,9 +3029,22 @@ static int w32_message_box(const char* text, const char* caption,
     if (dlg_w > (int)w32_frame.width - 32)
         dlg_w = (int)w32_frame.width - 32;
     int dlg_h = W32_CAPTION + 24 + lines * 19 + 52;
-    int dlg_x = ((int)w32_frame.width - dlg_w) / 2;
-    int dlg_y = ((int)w32_frame.height - dlg_h) / 2;
+    // Centre over the active window when there is one.
+    struct W32Window* owner = w32_win(w32_top_index);
+    int centre_x = (int)w32_frame.width / 2;
+    int centre_y = (int)w32_frame.height / 2;
+    if (w32_window_shown(owner)) {
+        centre_x = owner->x + owner->w / 2;
+        centre_y = owner->y + owner->h / 2;
+    }
+    int dlg_x = centre_x - dlg_w / 2;
+    int dlg_y = centre_y - dlg_h / 2;
+    if (dlg_x < 4) dlg_x = 4;
     if (dlg_y < 4) dlg_y = 4;
+    if (dlg_x + dlg_w > (int)w32_frame.width - 4)
+        dlg_x = (int)w32_frame.width - 4 - dlg_w;
+    if (dlg_y + dlg_h > (int)w32_frame.height - 4)
+        dlg_y = (int)w32_frame.height - 4 - dlg_h;
 
     int hover_btn = -1, press_btn = -1;
     int hover_cap = -1;
@@ -1926,7 +3262,7 @@ static int w32_message_box(const char* text, const char* caption,
         }
     }
     // Repaint the owner.
-    w32_invalidate_top();
+    w32_invalidate_all_tops();
     w32_present_full();
     return result;
 }

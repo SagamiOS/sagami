@@ -1,14 +1,17 @@
 #pragma once
 // Win32 runtime: window model and rendering.
 //
-// The frame submitted to the desktop contains the whole window,
-// including a Windows 7 Aero style frame (glass caption, caption
-// buttons, rounded corners with real alpha), because the desktop is
-// told to use raw-chrome mode for this client. The client area and
-// the child controls are drawn from the actual window objects the
-// PE program created through CreateWindowEx; WM_PAINT drawing by the
-// program itself lands between the background and the controls, the
-// same stacking Windows uses.
+// The desktop gives this client one raw-chrome frame, so the frame
+// is a small virtual desktop: every visible top-level window is
+// composited into it in Z-order at its screen coordinates, each
+// with a Windows 7 Aero style frame (glass caption, caption
+// buttons, rounded corners with real alpha). Minimized windows
+// leave the composite and appear as buttons in a taskbar strip at
+// the bottom of the frame, which is how they are restored. The
+// client area and the child controls are drawn from the actual
+// window objects the PE program created through CreateWindowEx;
+// WM_PAINT drawing by the program itself lands between the
+// background and the controls, the same stacking Windows uses.
 
 #include "../../lib/sagami_font.h"
 #include "../../lib/sagami_window.h"
@@ -22,8 +25,35 @@ typedef long long w32_i64;
 #define W32_MAX_CLASSES 32
 #define W32_BORDER 10
 #define W32_CAPTION 38
-#define W32_FRAME_MAX_W 1024
-#define W32_FRAME_MAX_H 720
+// Frame cap is the desktop client limit, not a screen size: on a
+// larger real display a maximized window fills this much, and on a
+// smaller one the desktop scales the frame down (pointer input is
+// scaled back), so nothing here assumes a particular resolution.
+#define W32_FRAME_MAX_W 1280
+#define W32_FRAME_MAX_H 800
+// Logical screen the top-level windows live on, probed from the
+// display mode when available (w32_probe_screen) and falling back
+// to a conservative default. The submitted frame is sized to the
+// windows on it (see w32_refit_frame), so a single window still
+// submits a frame of exactly its own size.
+#define W32_SCREEN_DEFAULT_W 1024
+#define W32_SCREEN_DEFAULT_H 720
+#define W32_TASKBAR_H 36
+#define W32_MIN_WINDOW_W 240
+#define W32_MIN_WINDOW_H 160
+#define W32_MENUBAR_H 24
+#define W32_MENU_ITEM_H 24
+#define W32_MENU_SEP_H 9
+#define W32_MAX_MENUS 32
+#define W32_MAX_MENU_ITEMS 64
+#define W32_MENU_MAX_DEPTH 4
+// MF_* item flags.
+#define W32_MF_GRAYED 0x0001u
+#define W32_MF_DISABLED 0x0002u
+#define W32_MF_CHECKED 0x0008u
+#define W32_MF_POPUP 0x0010u
+#define W32_MF_SEPARATOR 0x0800u
+#define W32_MF_BYPOSITION 0x0400u
 
 enum W32ControlKind {
     W32_CTRL_NONE = 0,
@@ -38,7 +68,15 @@ enum W32ControlKind {
 
 struct W32Window {
     int used;
-    int parent; // window index or -1
+    int parent; // window index or -1 (top-level)
+    int owner;  // owning top-level index or -1
+    int z;      // Z-order among siblings; larger is in front
+    int topmost;
+    int minimized;
+    int maximized;
+    int minimized_from_maximized;
+    int restore_x, restore_y, restore_w, restore_h; // normal rect
+    int has_painted; // WM_PAINT has been delivered at least once
     char class_name[64];
     char title[128];
     char text[512];
@@ -73,12 +111,98 @@ struct W32Class {
 
 static struct W32Window w32_windows[W32_MAX_WINDOWS];
 static struct W32Class w32_classes[W32_MAX_CLASSES];
+
+// Menus. HMENU values are 0x6000 + index + 1. Items keep a
+// sequence number so display order survives insert/delete; the
+// runtime reset clears `used` on the item table (win32_pe.h).
+struct W32Menu {
+    int used;
+    int is_popup;
+};
+struct W32MenuItem {
+    int used;
+    int menu;    // owning menu index
+    int seq;     // position within that menu
+    int submenu; // menu index or -1
+    w32_u32 flags;
+    w32_u64 id;
+    char text[64];
+};
+static struct W32Menu w32_menus[W32_MAX_MENUS];
+static struct W32MenuItem w32_menu_items[W32_MAX_MENU_ITEMS];
+// Open popup chain (menu bar popup and its submenus, or a
+// TrackPopupMenu popup). One chain at a time, like Windows.
+struct W32MenuLevel {
+    int menu;
+    int x, y, w, h;
+    int hover; // item position or -1
+};
+static struct W32MenuLevel w32_menu_levels[W32_MENU_MAX_DEPTH];
+static int w32_menu_depth;        // open levels, 0 = closed
+static int w32_menu_owner = -1;   // window index receiving commands
+static int w32_menu_bar_pos = -1; // open bar item, -1 = tracked popup
+static int w32_menu_hover_bar_window = -1;
+static int w32_menu_hover_bar_pos = -1;
+static int w32_menu_press = 0;    // button went down inside the menu
+static int w32_menu_track = 0;    // TrackPopupMenu modal loop active
+static int w32_menu_track_return = 0; // TPM_RETURNCMD
+static int w32_menu_track_done = 0;
+static int w32_menu_track_result = 0;
+
+static int w32_menu_index_of(void* hmenu) {
+    w32_u64 v = (w32_u64)(unsigned long)hmenu;
+    if (v <= 0x6000 || v > 0x6000 + W32_MAX_MENUS) return -1;
+    int index = (int)v - 0x6001;
+    return w32_menus[index].used ? index : -1;
+}
+static void* w32_hmenu_of(int index) {
+    return (void*)(unsigned long)(0x6001 + index);
+}
+static int w32_menu_item_count(int menu) {
+    int count = 0;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
+        if (w32_menu_items[i].used && w32_menu_items[i].menu == menu)
+            ++count;
+    return count;
+}
+// Item table index at display position `pos`, or -1.
+static int w32_menu_item_at(int menu, int pos) {
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
+        struct W32MenuItem* item = &w32_menu_items[i];
+        if (item->used && item->menu == menu && item->seq == pos)
+            return i;
+    }
+    return -1;
+}
+static int w32_menu_item_enabled(struct W32MenuItem* item) {
+    return item && !(item->flags & (W32_MF_GRAYED | W32_MF_DISABLED));
+}
+// Height the menu bar takes from the client area (0 = no bar).
+static int w32_menu_bar_height(struct W32Window* win) {
+    if (!win || win->parent >= 0) return 0;
+    int menu = w32_menu_index_of(win->menu);
+    if (menu < 0 || w32_menu_item_count(menu) == 0) return 0;
+    return W32_MENUBAR_H;
+}
+static void w32_menu_close(void) {
+    w32_menu_depth = 0;
+    w32_menu_bar_pos = -1;
+    w32_menu_press = 0;
+}
 static sagami_window_t w32_frame;
 static int w32_frame_open;
-static int w32_top_index = -1;   // first visible top-level window
+static int w32_top_index = -1;   // active (foreground) top-level
 static int w32_focus_index = -1;
+static int w32_z_counter;
 static int w32_hover_caption = -1; // 0 min, 1 max, 2 close
+static int w32_hover_caption_window = -1;
 static int w32_press_caption = -1;
+static int w32_press_caption_window = -1;
+static int w32_hover_taskbar = -1; // minimized window index
+static int w32_press_taskbar = -1;
+static int w32_screen_w = W32_SCREEN_DEFAULT_W;
+static int w32_screen_h = W32_SCREEN_DEFAULT_H;
+static int w32_screen_probed;
 static int w32_hover_control = -1;
 static int w32_press_control = -1;
 static int w32_mouse_x, w32_mouse_y, w32_mouse_buttons;
@@ -162,6 +286,65 @@ static int w32_index_of(void* hwnd) {
 }
 static void* w32_hwnd_of(int index) {
     return (void*)(unsigned long)(index + 1);
+}
+// Top-level window an index belongs to (itself for top-levels).
+static int w32_top_ancestor(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return -1;
+    while (win->parent >= 0) {
+        index = win->parent;
+        win = w32_win(index);
+        if (!win) return -1;
+    }
+    return index;
+}
+// Shown on the virtual desktop (not hidden, not minimized).
+static int w32_window_shown(struct W32Window* win) {
+    return win && win->parent < 0 && win->visible && !win->minimized;
+}
+static int w32_any_minimized(void) {
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (win && win->parent < 0 && win->visible && win->minimized)
+            return 1;
+    }
+    return 0;
+}
+// Effective stacking key: topmost windows form a band above the rest.
+static int w32_z_key(struct W32Window* win) {
+    return win->z + (win->topmost ? 1000000 : 0);
+}
+// Largest a maximized window gets: the screen minus the desktop
+// top bar and taskbar, capped by the client frame limit.
+static int w32_work_width(void) {
+    int w = w32_screen_w;
+    if (w > W32_FRAME_MAX_W) w = W32_FRAME_MAX_W;
+    return w < W32_MIN_WINDOW_W ? W32_MIN_WINDOW_W : w;
+}
+static int w32_work_height(void) {
+    int h = w32_screen_h - 28 - 44; // desktop top bar + taskbar
+    if (h > W32_FRAME_MAX_H) h = W32_FRAME_MAX_H;
+    return h < W32_MIN_WINDOW_H ? W32_MIN_WINDOW_H : h;
+}
+// Indices of the children of `parent` (-1 = top-levels), sorted
+// back to front. Returns the count written to `out`.
+static int w32_sorted_siblings(int parent, int* out) {
+    int count = 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (win && win->parent == parent) out[count++] = i;
+    }
+    for (int i = 1; i < count; ++i) { // insertion sort, few windows
+        int index = out[i];
+        int key = w32_z_key(&w32_windows[index]);
+        int j = i - 1;
+        while (j >= 0 && w32_z_key(&w32_windows[out[j]]) > key) {
+            out[j + 1] = out[j];
+            --j;
+        }
+        out[j + 1] = index;
+    }
+    return count;
 }
 
 // ---- frame drawing primitives -------------------------------------
@@ -367,14 +550,25 @@ static struct W32Canvas w32_frame_canvas(void) {
     return c;
 }
 
-// Client-area origin inside the frame for the top-level window.
+// Client-area origin inside the frame for a top-level window.
+static void w32_client_origin_for(struct W32Window* win, int* ox,
+                                  int* oy) {
+    *ox = win->x + W32_BORDER;
+    *oy = win->y + W32_CAPTION + w32_menu_bar_height(win);
+}
+// Client origin of the active window (GDI's default DC origin).
 static void w32_client_origin(int* ox, int* oy) {
-    *ox = W32_BORDER;
-    *oy = W32_CAPTION;
+    struct W32Window* top = w32_win(w32_top_index);
+    if (top) {
+        w32_client_origin_for(top, ox, oy);
+    } else {
+        *ox = W32_BORDER;
+        *oy = W32_CAPTION;
+    }
 }
 static void w32_client_size(struct W32Window* win, int* cw, int* ch) {
     *cw = win->w - W32_BORDER * 2;
-    *ch = win->h - W32_CAPTION - W32_BORDER;
+    *ch = win->h - W32_CAPTION - W32_BORDER - w32_menu_bar_height(win);
     if (*cw < 0) *cw = 0;
     if (*ch < 0) *ch = 0;
 }
@@ -418,17 +612,16 @@ static w32_u32 w32_sys_color(int index) {
 // ---- Windows 7 Aero frame ------------------------------------------
 
 // Caption button rects in frame coords: 0 min, 1 max, 2 close.
-static void w32_caption_button_rect(int which, int* x, int* y, int* w,
-                                    int* h) {
+static void w32_caption_button_rect(struct W32Window* win, int which,
+                                    int* x, int* y, int* w, int* h) {
     // Measured from a Windows 7 Aero reference window: the three
     // caption buttons are the same width, inset from the top and
     // right edges of the glass instead of flush with them.
-    int fw = (int)w32_frame.width;
     int btn_w = 42, btn_h = 24, gap = 3;
-    *y = 9;
+    *y = win->y + 9;
     *h = btn_h;
     *w = btn_w;
-    *x = fw - 12 - btn_w - (2 - which) * (btn_w + gap);
+    *x = win->x + win->w - 12 - btn_w - (2 - which) * (btn_w + gap);
 }
 
 // One row of a caption button: Aero buttons are not a plain
@@ -470,12 +663,16 @@ static w32_u32 w32_caption_button_row(int which, int hover, int pressed,
     return w32_rgba(r, g, b, 255);
 }
 
-static void w32_draw_caption_button(struct W32Canvas* c, int which,
-                                    int enabled) {
+static void w32_draw_caption_button(struct W32Canvas* c, int index,
+                                    int which, int enabled) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return;
     int x, y, w, h;
-    w32_caption_button_rect(which, &x, &y, &w, &h);
-    int hover = w32_hover_caption == which;
-    int pressed = w32_press_caption == which;
+    w32_caption_button_rect(win, which, &x, &y, &w, &h);
+    int hover = w32_hover_caption == which &&
+                w32_hover_caption_window == index;
+    int pressed = w32_press_caption == which &&
+                  w32_press_caption_window == index;
     w32_u32 border = which == 2 ? w32_rgba(110, 60, 52, 255)
                                 : w32_rgba(106, 125, 150, 255);
     if (!enabled) border = w32_rgba(140, 155, 175, 255);
@@ -505,6 +702,11 @@ static void w32_draw_caption_button(struct W32Canvas* c, int which,
         int ox = offsets[pass][0], oy = offsets[pass][1];
         if (which == 0) { // minimize: wide bar below centre
             w32_fill_rect(c, cx - 7 + ox, cy + 3 + oy, 15, 3, col);
+        } else if (which == 1 && win->maximized) { // restore: two squares
+            w32_frame_rect(c, cx - 3 + ox, cy - 7 + oy, 10, 10, col);
+            w32_fill_rect(c, cx - 3 + ox, cy - 7 + oy, 10, 3, col);
+            w32_frame_rect(c, cx - 7 + ox, cy - 3 + oy, 10, 10, col);
+            w32_fill_rect(c, cx - 7 + ox, cy - 3 + oy, 10, 3, col);
         } else if (which == 1) { // maximize: thick square
             w32_frame_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 13, col);
             w32_fill_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 3, col);
@@ -522,12 +724,18 @@ static void w32_draw_caption_button(struct W32Canvas* c, int which,
 
 // Draw the Aero glass frame + caption for a top-level window.
 // The client area is left for the caller (background + WM_PAINT).
-static void w32_draw_aero_frame(struct W32Canvas* c, struct W32Window* win,
+static void w32_draw_aero_frame(struct W32Canvas* c, int index,
                                 int active) {
-    int fw = (int)w32_frame.width;
-    int fh = (int)w32_frame.height;
-    // Clear to transparent so rounded corners show the desktop.
-    for (int i = 0; i < fw * fh; ++i) c->pixels[i] = 0;
+    struct W32Window* win = w32_win(index);
+    if (!win) return;
+    int fw = win->w;
+    int fh = win->h;
+    int x0 = win->x, y0 = win->y;
+    // Drop shadow over whatever is below (not when maximized).
+    if (!win->maximized) {
+        w32_rounded_fill(c, x0 + 5, y0 + 7, fw, fh, 6,
+                         w32_rgba(0, 0, 0, 52));
+    }
     // Glass colours sampled from a Windows 7 Aero reference window.
     // The caption is a pale blue that lightens towards the client
     // area; the side and bottom frame below it is paler still.
@@ -565,7 +773,7 @@ static void w32_draw_aero_frame(struct W32Canvas* c, struct W32Window* win,
         w32_u32 col = w32_rgba(r, g, b, 255);
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
-            w32_canvas_put(c, i, j, col);
+            w32_canvas_put(c, x0 + i, y0 + j, col);
         }
     }
     // Very subtle diagonal shine in the caption (Aero has one, but
@@ -576,19 +784,20 @@ static void w32_draw_aero_frame(struct W32Canvas* c, struct W32Window* win,
             if (d > fw / 3 && d < fw / 3 + 130) {
                 int a = 12 - (d - fw / 3) * 12 / 130;
                 if (a > 0)
-                    w32_canvas_put(c, i, j, w32_rgba(255, 255, 255, a));
+                    w32_canvas_put(c, x0 + i, y0 + j,
+                                   w32_rgba(255, 255, 255, a));
             }
         }
     }
     // Outer border (near-black thin line) + inner highlight.
-    w32_rounded_border(c, 0, 0, fw, fh, 6,
+    w32_rounded_border(c, x0, y0, fw, fh, 6,
                        active ? w32_rgba(32, 42, 54, 255)
                               : w32_rgba(110, 125, 145, 255));
-    w32_rounded_border(c, 1, 1, fw - 2, fh - 2, 5,
+    w32_rounded_border(c, x0 + 1, y0 + 1, fw - 2, fh - 2, 5,
                        w32_rgba(255, 255, 255, 90));
     // Icon placeholder: pale generic application icon, like the
     // reference (white page, grey border, small coloured panes).
-    int ix = 10, iy = 11;
+    int ix = x0 + 10, iy = y0 + 11;
     w32_rounded_fill(c, ix, iy, 16, 16, 2, w32_rgba(246, 248, 250, 255));
     w32_rounded_border(c, ix, iy, 16, 16, 2, w32_rgba(120, 135, 155, 255));
     w32_fill_rect(c, ix + 2, iy + 2, 5, 5, w32_rgba(120, 175, 165, 255));
@@ -596,22 +805,315 @@ static void w32_draw_aero_frame(struct W32Canvas* c, struct W32Window* win,
     w32_fill_rect(c, ix + 2, iy + 10, 12, 3, w32_rgba(220, 228, 238, 255));
     // Title with a faint Aero glow (white halo, black text).
     const char* title = win->title;
-    int tx = 34, ty = 12;
+    int tx = x0 + 34, ty = y0 + 12;
+    // Truncate so the title never runs under the caption buttons.
+    int title_len = w32_strlen(title);
+    int title_max = fw - 34 - 150;
+    while (title_len > 0 &&
+           w32_text_width_scaled(title, title_len, 15) > title_max) {
+        --title_len;
+    }
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
             if (!dx && !dy) continue;
-            w32_draw_text(c, tx + dx, ty + dy, title, -1,
+            w32_draw_text(c, tx + dx, ty + dy, title, title_len,
                           w32_rgba(255, 255, 255, 45), 15);
         }
-    w32_draw_text(c, tx, ty, title, -1,
+    w32_draw_text(c, tx, ty, title, title_len,
                   active ? w32_rgb(0, 0, 0) : w32_rgb(90, 105, 125), 15);
     // Caption buttons (respect WS_MINIMIZEBOX / WS_MAXIMIZEBOX /
     // WS_SYSMENU roughly: always show close, grey the others when
     // the style bits are absent).
     int has_sysmenu = (win->style & 0x00080000u) != 0;
-    w32_draw_caption_button(c, 0, (win->style & 0x00020000u) != 0);
-    w32_draw_caption_button(c, 1, (win->style & 0x00010000u) != 0);
-    w32_draw_caption_button(c, 2, has_sysmenu);
+    w32_draw_caption_button(c, index, 0,
+                            (win->style & 0x00020000u) != 0);
+    w32_draw_caption_button(c, index, 1,
+                            (win->style & 0x00010000u) != 0);
+    w32_draw_caption_button(c, index, 2, has_sysmenu);
+}
+
+// ---- menus ---------------------------------------------------------
+// Windows 7 look: white bar and popups, light-blue hover with a
+// blue border, grey disabled text, check mark in the left gutter,
+// arrow for submenus, '&' mnemonics underlined, tab-separated
+// shortcut text right-aligned.
+
+#define W32_MENU_FONT_H 15
+#define W32_MENU_GUTTER 28
+#define W32_MENU_PAD 10
+
+// Display width of a label part: '&' is a mnemonic marker (&& is a
+// literal &). Stops at `stop` (tab or NUL).
+static int w32_menu_label_width(const char* text, char stop) {
+    int width = 0;
+    for (int i = 0; text[i] && text[i] != stop; ++i) {
+        if (text[i] == '&' && text[i + 1] && text[i + 1] != stop) {
+            if (text[i + 1] != '&') continue; // marker, not drawn
+            ++i;                              // && draws one &
+        }
+        width += sagami_font_char_advance((unsigned char)text[i]) *
+                 W32_MENU_FONT_H / 17;
+    }
+    return width;
+}
+// Draw a label part, underlining the mnemonic character.
+static void w32_menu_draw_label(struct W32Canvas* c, int x, int y,
+                                const char* text, char stop,
+                                w32_u32 color) {
+    int cx = x;
+    int underline_x = -1, underline_w = 0;
+    for (int i = 0; text[i] && text[i] != stop; ++i) {
+        int mnemonic = 0;
+        if (text[i] == '&' && text[i + 1] && text[i + 1] != stop) {
+            ++i;
+            mnemonic = text[i] != '&';
+        }
+        char ch = text[i];
+        int adv = sagami_font_char_advance((unsigned char)ch) *
+                  W32_MENU_FONT_H / 17;
+        if (adv < 1) adv = 1;
+        w32_draw_text(c, cx, y, &ch, 1, color, W32_MENU_FONT_H);
+        if (mnemonic) {
+            underline_x = cx;
+            underline_w = adv;
+        }
+        cx += adv;
+    }
+    if (underline_x >= 0)
+        w32_fill_rect(c, underline_x, y + W32_MENU_FONT_H + 1,
+                      underline_w, 1, color);
+}
+static const char* w32_menu_shortcut(const char* text) {
+    for (int i = 0; text[i]; ++i)
+        if (text[i] == '\t') return text + i + 1;
+    return (const char*)0;
+}
+static int w32_menu_item_height(struct W32MenuItem* item) {
+    return (item->flags & W32_MF_SEPARATOR) ? W32_MENU_SEP_H
+                                            : W32_MENU_ITEM_H;
+}
+// Bar item rect in frame coords. Returns 0 when there is no item.
+static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
+                                  int* x, int* y, int* w, int* h) {
+    int menu = w32_menu_index_of(win->menu);
+    if (menu < 0) return 0;
+    int cx = win->x + W32_BORDER + 2;
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at < 0) return 0;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        int iw = w32_menu_label_width(item->text, '\t') +
+                 W32_MENU_PAD * 2;
+        if (i == pos) {
+            *x = cx;
+            *y = win->y + W32_CAPTION;
+            *w = iw;
+            *h = W32_MENUBAR_H;
+            return 1;
+        }
+        cx += iw;
+    }
+    return 0;
+}
+// Bar item position at a frame point, or -1.
+static int w32_menu_bar_hit(int window, int fx, int fy) {
+    struct W32Window* win = w32_win(window);
+    if (!win || !w32_menu_bar_height(win)) return -1;
+    int menu = w32_menu_index_of(win->menu);
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int x, y, w, h;
+        if (w32_menu_bar_item_rect(win, i, &x, &y, &w, &h) &&
+            fx >= x && fx < x + w && fy >= y && fy < y + h)
+            return i;
+    }
+    return -1;
+}
+static void w32_menu_popup_size(int menu, int* w, int* h) {
+    int width = 120, height = 4;
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        height += w32_menu_item_height(item);
+        if (item->flags & W32_MF_SEPARATOR) continue;
+        int iw = W32_MENU_GUTTER +
+                 w32_menu_label_width(item->text, '\t') + 24;
+        const char* shortcut = w32_menu_shortcut(item->text);
+        if (shortcut)
+            iw += 24 + w32_menu_label_width(shortcut, '\0');
+        if (iw > width) width = iw;
+    }
+    *w = width;
+    *h = height;
+}
+// Open (or replace) the popup at `level`, clamped into the frame.
+static void w32_menu_open_level(int level, int menu, int x, int y) {
+    if (level < 0 || level >= W32_MENU_MAX_DEPTH) return;
+    int w, h;
+    w32_menu_popup_size(menu, &w, &h);
+    if (w32_frame_open) {
+        if (x + w > (int)w32_frame.width)
+            x = (int)w32_frame.width - w;
+        if (y + h > (int)w32_frame.height)
+            y = (int)w32_frame.height - h;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    w32_menu_levels[level].menu = menu;
+    w32_menu_levels[level].x = x;
+    w32_menu_levels[level].y = y;
+    w32_menu_levels[level].w = w;
+    w32_menu_levels[level].h = h;
+    w32_menu_levels[level].hover = -1;
+    w32_menu_depth = level + 1;
+}
+// Popup item rect at a level/position, in frame coords.
+static int w32_menu_level_item_rect(int level, int pos, int* x, int* y,
+                                    int* w, int* h) {
+    if (level < 0 || level >= w32_menu_depth) return 0;
+    struct W32MenuLevel* lv = &w32_menu_levels[level];
+    int cy = lv->y + 2;
+    int count = w32_menu_item_count(lv->menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(lv->menu, i);
+        if (at < 0) return 0;
+        int ih = w32_menu_item_height(&w32_menu_items[at]);
+        if (i == pos) {
+            *x = lv->x + 2;
+            *y = cy;
+            *w = lv->w - 4;
+            *h = ih;
+            return 1;
+        }
+        cy += ih;
+    }
+    return 0;
+}
+// Deepest popup item at a frame point. Returns level or -1;
+// *pos is the item position (-1 inside the popup but on no item).
+static int w32_menu_popup_hit(int fx, int fy, int* pos) {
+    *pos = -1;
+    for (int level = w32_menu_depth - 1; level >= 0; --level) {
+        struct W32MenuLevel* lv = &w32_menu_levels[level];
+        if (fx < lv->x || fx >= lv->x + lv->w || fy < lv->y ||
+            fy >= lv->y + lv->h)
+            continue;
+        int count = w32_menu_item_count(lv->menu);
+        for (int i = 0; i < count; ++i) {
+            int x, y, w, h;
+            if (w32_menu_level_item_rect(level, i, &x, &y, &w, &h) &&
+                fy >= y && fy < y + h) {
+                *pos = i;
+                break;
+            }
+        }
+        return level;
+    }
+    return -1;
+}
+static struct W32MenuItem* w32_menu_level_item(int level, int pos) {
+    if (level < 0 || level >= w32_menu_depth || pos < 0) return 0;
+    int at = w32_menu_item_at(w32_menu_levels[level].menu, pos);
+    return at < 0 ? (struct W32MenuItem*)0 : &w32_menu_items[at];
+}
+
+static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win || !w32_menu_bar_height(win)) return;
+    int menu = w32_menu_index_of(win->menu);
+    int x0 = win->x + W32_BORDER;
+    int y0 = win->y + W32_CAPTION;
+    int w = win->w - W32_BORDER * 2;
+    w32_fill_rect(c, x0, y0, w, W32_MENUBAR_H, w32_rgb(255, 255, 255));
+    w32_fill_rect(c, x0, y0 + W32_MENUBAR_H - 1, w, 1,
+                  w32_rgb(214, 214, 214));
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        int x, y, iw, ih;
+        if (!w32_menu_bar_item_rect(win, i, &x, &y, &iw, &ih)) continue;
+        if (x + iw > x0 + w) continue; // clipped by a narrow window
+        int open = w32_menu_owner == index && w32_menu_bar_pos == i &&
+                   w32_menu_depth > 0;
+        int hover = w32_menu_hover_bar_window == index &&
+                    w32_menu_hover_bar_pos == i;
+        if ((open || hover) && w32_menu_item_enabled(item)) {
+            w32_fill_rect(c, x, y + 1, iw, ih - 2,
+                          w32_rgb(204, 232, 255));
+            w32_frame_rect(c, x, y + 1, iw, ih - 2,
+                           w32_rgb(153, 209, 255));
+        }
+        w32_u32 color = w32_menu_item_enabled(item)
+                            ? w32_rgb(0, 0, 0)
+                            : w32_rgb(141, 141, 141);
+        w32_menu_draw_label(c, x + W32_MENU_PAD,
+                            y + (ih - W32_MENU_FONT_H) / 2 - 1,
+                            item->text, '\t', color);
+    }
+}
+// Open popups, composited above every window and the taskbar.
+static void w32_draw_menu_popups(void) {
+    if (!w32_frame_open) return;
+    struct W32Canvas c = w32_frame_canvas();
+    for (int level = 0; level < w32_menu_depth; ++level) {
+        struct W32MenuLevel* lv = &w32_menu_levels[level];
+        w32_fill_rect(&c, lv->x + 4, lv->y + 4, lv->w, lv->h,
+                      w32_rgba(0, 0, 0, 70)); // drop shadow
+        w32_fill_rect(&c, lv->x, lv->y, lv->w, lv->h,
+                      w32_rgb(255, 255, 255));
+        // Left gutter strip, as in Windows 7 menus.
+        w32_fill_rect(&c, lv->x + 2, lv->y + 2, W32_MENU_GUTTER - 4,
+                      lv->h - 4, w32_rgb(241, 241, 241));
+        w32_frame_rect(&c, lv->x, lv->y, lv->w, lv->h,
+                       w32_rgb(151, 151, 151));
+        int count = w32_menu_item_count(lv->menu);
+        for (int i = 0; i < count; ++i) {
+            int at = w32_menu_item_at(lv->menu, i);
+            if (at < 0) continue;
+            struct W32MenuItem* item = &w32_menu_items[at];
+            int x, y, w, h;
+            if (!w32_menu_level_item_rect(level, i, &x, &y, &w, &h))
+                continue;
+            if (item->flags & W32_MF_SEPARATOR) {
+                w32_fill_rect(&c, x + W32_MENU_GUTTER, y + h / 2,
+                              w - W32_MENU_GUTTER - 4, 1,
+                              w32_rgb(214, 214, 214));
+                continue;
+            }
+            int enabled = w32_menu_item_enabled(item);
+            if (lv->hover == i && enabled) {
+                w32_fill_rect(&c, x, y, w, h, w32_rgb(204, 232, 255));
+                w32_frame_rect(&c, x, y, w, h, w32_rgb(153, 209, 255));
+            }
+            w32_u32 color = enabled ? w32_rgb(0, 0, 0)
+                                    : w32_rgb(141, 141, 141);
+            if (item->flags & W32_MF_CHECKED) {
+                int cx = x + 8, cy = y + h / 2;
+                w32_line(&c, cx, cy, cx + 4, cy + 5, color, 2);
+                w32_line(&c, cx + 4, cy + 5, cx + 11, cy - 6, color, 2);
+            }
+            int ty = y + (h - W32_MENU_FONT_H) / 2 - 1;
+            w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
+                                item->text, '\t', color);
+            const char* shortcut = w32_menu_shortcut(item->text);
+            if (shortcut) {
+                int sw = w32_menu_label_width(shortcut, '\0');
+                w32_menu_draw_label(&c, x + w - 20 - sw, ty, shortcut,
+                                    '\0', color);
+            }
+            if (item->submenu >= 0) {
+                int ax = x + w - 12, ay = y + h / 2;
+                for (int k = 0; k < 5; ++k)
+                    w32_fill_rect(&c, ax + k, ay - 4 + k, 1,
+                                  9 - k * 2, color);
+            }
+        }
+    }
 }
 
 // ---- controls --------------------------------------------------------
@@ -860,14 +1362,25 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
     }
 }
 
-// Render chrome + client background (not controls, not WM_PAINT).
-static void w32_render_background(void) {
-    struct W32Window* top = w32_win(w32_top_index);
-    if (!top || !w32_frame_open) return;
+// Canvas clipped to one top-level window's rect.
+static struct W32Canvas w32_window_canvas(struct W32Window* win) {
     struct W32Canvas c = w32_frame_canvas();
-    w32_draw_aero_frame(&c, top, 1);
+    c.clip_x0 = win->x;
+    c.clip_y0 = win->y;
+    c.clip_x1 = win->x + win->w;
+    c.clip_y1 = win->y + win->h;
+    return c;
+}
+
+// Render one window's chrome + client background (not controls,
+// not WM_PAINT). Inactive windows get the paler Aero glass.
+static void w32_render_background_for(int index) {
+    struct W32Window* top = w32_win(index);
+    if (!top || !w32_frame_open) return;
+    struct W32Canvas c = w32_window_canvas(top);
+    w32_draw_aero_frame(&c, index, index == w32_top_index);
     int ox, oy, cw, ch;
-    w32_client_origin(&ox, &oy);
+    w32_client_origin_for(top, &ox, &oy);
     w32_client_size(top, &cw, &ch);
     // Class background brush.
     w32_u32 bg = w32_colorref(w32_sys_color(5));
@@ -887,27 +1400,97 @@ static void w32_render_background(void) {
                    w32_rgba(140, 165, 190, 220));
 }
 
-// Render controls + caption again (after WM_PAINT), then present.
-static void w32_render_controls_and_present(void) {
-    struct W32Window* top = w32_win(w32_top_index);
+// Render one window's controls (in sibling Z-order) and its
+// caption buttons, above its WM_PAINT drawing.
+static void w32_render_controls_for(int index) {
+    struct W32Window* top = w32_win(index);
     if (!top || !w32_frame_open) return;
-    struct W32Canvas c = w32_frame_canvas();
+    struct W32Canvas c = w32_window_canvas(top);
     int ox, oy;
-    w32_client_origin(&ox, &oy);
-    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
-        struct W32Window* win = w32_win(i);
-        if (win && win->parent == w32_top_index && win->visible) {
-            w32_draw_control(&c, i, ox, oy);
-        }
+    w32_client_origin_for(top, &ox, &oy);
+    int children[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(index, children);
+    for (int i = 0; i < count; ++i) {
+        struct W32Window* win = w32_win(children[i]);
+        if (win && win->visible) w32_draw_control(&c, children[i], ox, oy);
     }
-    // Caption buttons above everything.
-    w32_draw_caption_button(&c, 0, (top->style & 0x00020000u) != 0);
-    w32_draw_caption_button(&c, 1, (top->style & 0x00010000u) != 0);
-    w32_draw_caption_button(&c, 2, (top->style & 0x00080000u) != 0);
-    sagami_window_present(&w32_frame);
+    w32_draw_menu_bar(&c, index);
+    w32_draw_caption_button(&c, index, 0,
+                            (top->style & 0x00020000u) != 0);
+    w32_draw_caption_button(&c, index, 1,
+                            (top->style & 0x00010000u) != 0);
+    w32_draw_caption_button(&c, index, 2,
+                            (top->style & 0x00080000u) != 0);
 }
 
-static void w32_present_full(void) {
-    w32_render_background();
-    w32_render_controls_and_present();
+// ---- taskbar strip (restore UI for minimized windows) --------------
+
+static int w32_taskbar_top(void) {
+    return (int)w32_frame.height - W32_TASKBAR_H;
+}
+// Minimized top-level indices in Z-order; returns the count.
+static int w32_minimized_list(int* out) {
+    int tops[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(-1, tops);
+    int found = 0;
+    for (int i = 0; i < count; ++i) {
+        struct W32Window* win = w32_win(tops[i]);
+        if (win && win->visible && win->minimized) out[found++] = tops[i];
+    }
+    return found;
+}
+static void w32_taskbar_button_rect(int slot, int count, int* x, int* y,
+                                    int* w, int* h) {
+    int avail = (int)w32_frame.width - 16;
+    int btn_w = count > 0 ? avail / count : avail;
+    if (btn_w > 190) btn_w = 190;
+    if (btn_w < 72) btn_w = 72;
+    *x = 8 + slot * (btn_w + 6);
+    *y = w32_taskbar_top() + 5;
+    *w = btn_w;
+    *h = W32_TASKBAR_H - 10;
+}
+// Minimized window whose taskbar button contains the point, or -1.
+static int w32_taskbar_hit(int fx, int fy) {
+    if (!w32_frame_open || fy < w32_taskbar_top()) return -1;
+    int list[W32_MAX_WINDOWS];
+    int count = w32_minimized_list(list);
+    for (int i = 0; i < count; ++i) {
+        int x, y, w, h;
+        w32_taskbar_button_rect(i, count, &x, &y, &w, &h);
+        if (fx >= x && fx < x + w && fy >= y && fy < y + h) return list[i];
+    }
+    return -1;
+}
+static void w32_draw_taskbar(void) {
+    int list[W32_MAX_WINDOWS];
+    int count = w32_minimized_list(list);
+    if (!count || !w32_frame_open) return;
+    struct W32Canvas c = w32_frame_canvas();
+    int top = w32_taskbar_top();
+    int fw = (int)w32_frame.width;
+    // Win7 taskbar glass: dark blue-grey with a light top edge.
+    w32_gradient_v(&c, 0, top, fw, W32_TASKBAR_H,
+                   w32_rgba(74, 96, 122, 255), w32_rgba(38, 54, 76, 255));
+    w32_fill_rect(&c, 0, top, fw, 1, w32_rgba(190, 210, 232, 255));
+    for (int i = 0; i < count; ++i) {
+        struct W32Window* win = w32_win(list[i]);
+        int x, y, w, h;
+        w32_taskbar_button_rect(i, count, &x, &y, &w, &h);
+        int hover = w32_hover_taskbar == list[i];
+        int pressed = w32_press_taskbar == list[i];
+        w32_rounded_fill(&c, x, y, w, h, 4,
+                         pressed ? w32_rgba(30, 44, 64, 255)
+                         : hover ? w32_rgba(110, 140, 175, 255)
+                                 : w32_rgba(86, 112, 144, 255));
+        w32_rounded_border(&c, x, y, w, h, 4,
+                           w32_rgba(20, 32, 48, 255));
+        int len = w32_strlen(win->title);
+        while (len > 0 &&
+               w32_text_width_scaled(win->title, len, 15) > w - 16) {
+            --len;
+        }
+        w32_draw_text(&c, x + 8, y + (h - 15) / 2, win->title, len,
+                      w32_rgb(255, 255, 255), 15);
+    }
 }

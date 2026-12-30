@@ -1,16 +1,15 @@
 #pragma once
-// Win32 runtime: remaining user32 helpers, menus (tracked but not
-// drawn as a bar yet), dialogs, and the small CRT surface that
+// Win32 runtime: remaining user32 helpers, menus, dialogs, and
+// the small CRT surface that
 // /nodefaultlib programs and simple msvcrt imports need.
 
 static W32_API int w32_AdjustWindowRect(struct W32Rect* rect, w32_u32 style,
                                         int menu) {
-    (void)menu;
     if (!rect) return 0;
     if (style & 0x00C00000u) { // WS_CAPTION
         rect->left -= W32_BORDER;
         rect->right += W32_BORDER;
-        rect->top -= W32_CAPTION;
+        rect->top -= W32_CAPTION + (menu ? W32_MENUBAR_H : 0);
         rect->bottom += W32_BORDER;
     } else if (style & 0x00800000u) { // WS_BORDER
         rect->left -= 1;
@@ -76,24 +75,8 @@ static W32_API void* w32_GetActiveWindow(void) {
 static W32_API void* w32_GetForegroundWindow(void) {
     return w32_GetActiveWindow();
 }
-static W32_API int w32_SetForegroundWindow(void* hwnd) {
-    (void)hwnd;
-    return 1;
-}
 static W32_API void* w32_GetDesktopWindow(void) {
     return w32_top_index >= 0 ? w32_hwnd_of(w32_top_index) : (void*)0;
-}
-static W32_API int w32_BringWindowToTop(void* hwnd) {
-    (void)hwnd;
-    return 1;
-}
-static W32_API int w32_GetWindowPlacement(void* hwnd, void* placement) {
-    (void)hwnd;
-    if (!placement) return 0;
-    unsigned char* p = (unsigned char*)placement;
-    for (int i = 0; i < 44; ++i) p[i] = 0;
-    *(w32_u32*)p = 44;
-    return 1;
 }
 static W32_API int w32_CharUpperBuffA(char* s, w32_u32 len) {
     for (w32_u32 i = 0; i < len && s[i]; ++i) {
@@ -114,35 +97,201 @@ static W32_API int w32_IsCharAlphaNumericA(char ch) {
     return w32_IsCharAlphaA(ch) || (ch >= '0' && ch <= '9');
 }
 
-// Menus: items are recorded; a menu bar is not drawn yet, so
-// AppendMenu succeeds (the data exists) but nothing appears. This
-// is documented in docs/win32-compatibility.md.
-struct W32MenuItem {
-    int used;
-    w32_u64 id;
-    char text[64];
-};
-static struct W32MenuItem w32_menu_items[64];
-static W32_API void* w32_CreateMenu(void) { return (void*)0x6001; }
-static W32_API void* w32_CreatePopupMenu(void) { return (void*)0x6002; }
-static W32_API int w32_AppendMenuA(void* menu, w32_u32 flags, w32_u64 id,
-                                   const char* text) {
-    (void)menu; (void)flags;
-    for (int i = 0; i < 64; ++i) {
-        if (!w32_menu_items[i].used) {
-            w32_menu_items[i].used = 1;
-            w32_menu_items[i].id = id;
-            w32_copy_str(w32_menu_items[i].text,
-                         sizeof(w32_menu_items[i].text), text ? text : "");
-            return 1;
+// Menus: a real menu bar under the caption plus popups, drawn and
+// hit-tested in win32_render.h / win32_api.h. Selection posts
+// WM_COMMAND with the item id, like Windows.
+static int w32_menu_new(int is_popup) {
+    for (int i = 0; i < W32_MAX_MENUS; ++i) {
+        if (!w32_menus[i].used) {
+            w32_menus[i].used = 1;
+            w32_menus[i].is_popup = is_popup;
+            return i;
         }
     }
-    return 0;
+    return -1;
+}
+static W32_API void* w32_CreateMenu(void) {
+    int menu = w32_menu_new(0);
+    return menu < 0 ? (void*)0 : w32_hmenu_of(menu);
+}
+static W32_API void* w32_CreatePopupMenu(void) {
+    int menu = w32_menu_new(1);
+    return menu < 0 ? (void*)0 : w32_hmenu_of(menu);
+}
+static W32_API int w32_IsMenu(void* menu) {
+    return w32_menu_index_of(menu) >= 0;
+}
+// Insert at position `pos` (-1 = append). Bitmap/owner-draw items
+// have no text pointer, so they get an empty label.
+static int w32_menu_insert(int menu, int pos, w32_u32 flags,
+                           w32_u64 id, const char* text) {
+    if (menu < 0) return 0;
+    int count = w32_menu_item_count(menu);
+    if (pos < 0 || pos > count) pos = count;
+    int slot = -1;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
+        if (!w32_menu_items[i].used) slot = i;
+    if (slot < 0) return 0;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
+        struct W32MenuItem* item = &w32_menu_items[i];
+        if (item->used && item->menu == menu && item->seq >= pos)
+            ++item->seq;
+    }
+    struct W32MenuItem* item = &w32_menu_items[slot];
+    item->used = 1;
+    item->menu = menu;
+    item->seq = pos;
+    item->flags = flags;
+    item->submenu = (flags & W32_MF_POPUP)
+                        ? w32_menu_index_of((void*)(unsigned long)id)
+                        : -1;
+    item->id = item->submenu >= 0 ? 0 : id;
+    if (flags & 0x0104u) text = ""; // MF_BITMAP | MF_OWNERDRAW
+    w32_copy_str(item->text, sizeof(item->text), text ? text : "");
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_AppendMenuA(void* menu, w32_u32 flags,
+                                   w32_u64 id, const char* text) {
+    return w32_menu_insert(w32_menu_index_of(menu), -1, flags, id, text);
+}
+static W32_API int w32_AppendMenuW(void* menu, w32_u32 flags,
+                                   w32_u64 id,
+                                   const unsigned short* text) {
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), text);
+    return w32_AppendMenuA(menu, flags, id, narrow);
+}
+static W32_API int w32_InsertMenuA(void* menu, w32_u32 position,
+                                   w32_u32 flags, w32_u64 id,
+                                   const char* text) {
+    int index = w32_menu_index_of(menu);
+    int pos = (flags & W32_MF_BYPOSITION) ? (int)position : -1;
+    if (!(flags & W32_MF_BYPOSITION) && index >= 0) {
+        // Insert before the item with this command id.
+        int count = w32_menu_item_count(index);
+        for (int i = 0; i < count; ++i) {
+            int at = w32_menu_item_at(index, i);
+            if (at >= 0 && w32_menu_items[at].id == position) pos = i;
+        }
+    }
+    return w32_menu_insert(index, pos, flags, id, text);
+}
+static W32_API int w32_InsertMenuW(void* menu, w32_u32 position,
+                                   w32_u32 flags, w32_u64 id,
+                                   const unsigned short* text) {
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), text);
+    return w32_InsertMenuA(menu, position, flags, id, narrow);
+}
+// Find an item by position (MF_BYPOSITION) or command id, searching
+// submenus for the latter. Returns the item table index or -1.
+static int w32_menu_find(int menu, w32_u32 id, w32_u32 flags) {
+    if (menu < 0) return -1;
+    if (flags & W32_MF_BYPOSITION) return w32_menu_item_at(menu, (int)id);
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        if (item->submenu < 0 && item->id == id) return at;
+        if (item->submenu >= 0) {
+            int found = w32_menu_find(item->submenu, id, flags);
+            if (found >= 0) return found;
+        }
+    }
+    return -1;
+}
+static int w32_menu_remove_at(int at, int destroy_submenu);
+static W32_API int w32_DeleteMenu(void* menu, w32_u32 position,
+                                  w32_u32 flags) {
+    int at = w32_menu_find(w32_menu_index_of(menu), position, flags);
+    return at < 0 ? 0 : w32_menu_remove_at(at, 1);
+}
+static W32_API int w32_RemoveMenu(void* menu, w32_u32 position,
+                                  w32_u32 flags) {
+    int at = w32_menu_find(w32_menu_index_of(menu), position, flags);
+    return at < 0 ? 0 : w32_menu_remove_at(at, 0);
+}
+static W32_API int w32_ModifyMenuA(void* menu, w32_u32 position,
+                                   w32_u32 flags, w32_u64 id,
+                                   const char* text) {
+    int index = w32_menu_index_of(menu);
+    int at = w32_menu_find(index, position, flags);
+    if (at < 0) return 0;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    item->flags = flags & ~W32_MF_BYPOSITION;
+    item->submenu = (flags & W32_MF_POPUP)
+                        ? w32_menu_index_of((void*)(unsigned long)id)
+                        : -1;
+    item->id = item->submenu >= 0 ? 0 : id;
+    if (!(flags & 0x0104u))
+        w32_copy_str(item->text, sizeof(item->text), text ? text : "");
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_ModifyMenuW(void* menu, w32_u32 position,
+                                   w32_u32 flags, w32_u64 id,
+                                   const unsigned short* text) {
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), text);
+    return w32_ModifyMenuA(menu, position, flags, id, narrow);
+}
+static void w32_menu_destroy(int menu) {
+    if (menu < 0 || !w32_menus[menu].used) return;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
+        struct W32MenuItem* item = &w32_menu_items[i];
+        if (item->used && item->menu == menu) {
+            if (item->submenu >= 0) w32_menu_destroy(item->submenu);
+            item->used = 0;
+        }
+    }
+    w32_menus[menu].used = 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (w32_windows[i].used &&
+            w32_menu_index_of(w32_windows[i].menu) == menu)
+            w32_windows[i].menu = (void*)0;
+    }
+    for (int i = 0; i < w32_menu_depth; ++i)
+        if (w32_menu_levels[i].menu == menu) w32_menu_close();
+}
+static int w32_menu_remove_at(int at, int destroy_submenu) {
+    struct W32MenuItem* item = &w32_menu_items[at];
+    int menu = item->menu, seq = item->seq;
+    if (destroy_submenu && item->submenu >= 0)
+        w32_menu_destroy(item->submenu);
+    item->used = 0;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
+        struct W32MenuItem* other = &w32_menu_items[i];
+        if (other->used && other->menu == menu && other->seq > seq)
+            --other->seq;
+    }
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_DestroyMenu(void* menu) {
+    int index = w32_menu_index_of(menu);
+    if (index < 0) return 0;
+    w32_menu_destroy(index);
+    w32_invalidate_all_tops();
+    return 1;
 }
 static W32_API int w32_SetMenu(void* hwnd, void* menu) {
-    struct W32Window* win = w32_win(w32_index_of(hwnd));
-    if (!win) return 0;
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win || win->parent >= 0) return 0;
+    if (menu && w32_menu_index_of(menu) < 0) return 0;
+    int old_h = w32_menu_bar_height(win);
+    if (w32_menu_owner == index) w32_menu_close();
     win->menu = menu;
+    if (w32_menu_bar_height(win) != old_h && !win->minimized) {
+        int cw, ch;
+        w32_client_size(win, &cw, &ch);
+        w32_send(index, WM_SIZE, win->maximized ? 2 : 0,
+                 (w32_i64)(((ch & 0xFFFF) << 16) | (cw & 0xFFFF)));
+    }
+    w32_invalidate_all_tops();
+    w32_present_full();
     return 1;
 }
 static W32_API void* w32_GetMenu(void* hwnd) {
@@ -150,28 +299,127 @@ static W32_API void* w32_GetMenu(void* hwnd) {
     return win ? win->menu : (void*)0;
 }
 static W32_API int w32_DrawMenuBar(void* hwnd) {
-    (void)hwnd;
+    if (!w32_win(w32_index_of(hwnd))) return 0;
+    w32_invalidate_all_tops();
+    w32_present_full();
     return 1;
 }
-static W32_API int w32_DestroyMenu(void* menu) {
-    (void)menu;
-    return 1;
+static W32_API int w32_GetMenuItemCount(void* menu) {
+    int index = w32_menu_index_of(menu);
+    return index < 0 ? -1 : w32_menu_item_count(index);
+}
+static W32_API void* w32_GetSubMenu(void* menu, int position) {
+    int at = w32_menu_item_at(w32_menu_index_of(menu), position);
+    if (at < 0 || w32_menu_items[at].submenu < 0) return (void*)0;
+    return w32_hmenu_of(w32_menu_items[at].submenu);
+}
+static W32_API int w32_GetMenuItemID(void* menu, int position) {
+    int at = w32_menu_item_at(w32_menu_index_of(menu), position);
+    if (at < 0 || w32_menu_items[at].submenu >= 0) return -1;
+    return (int)w32_menu_items[at].id;
+}
+static W32_API w32_u32 w32_GetMenuState(void* menu, w32_u32 id,
+                                        w32_u32 flags) {
+    int at = w32_menu_find(w32_menu_index_of(menu), id, flags);
+    if (at < 0) return 0xFFFFFFFFu;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    w32_u32 state = item->flags;
+    if (item->submenu >= 0)
+        state |= (w32_u32)w32_menu_item_count(item->submenu) << 8;
+    return state;
+}
+static W32_API int w32_GetMenuStringA(void* menu, w32_u32 id,
+                                      char* text, int max, w32_u32 flags) {
+    int at = w32_menu_find(w32_menu_index_of(menu), id, flags);
+    if (at < 0) return 0;
+    const char* src = w32_menu_items[at].text;
+    if (text && max > 0) w32_copy_str(text, max, src);
+    return w32_strlen(src);
+}
+static W32_API int w32_GetMenuStringW(void* menu, w32_u32 id,
+                                      unsigned short* text, int max,
+                                      w32_u32 flags) {
+    char narrow[64];
+    int len = w32_GetMenuStringA(menu, id, narrow, sizeof(narrow), flags);
+    if (text && max > 0) {
+        int i = 0;
+        while (i + 1 < max && narrow[i]) {
+            text[i] = (unsigned char)narrow[i];
+            ++i;
+        }
+        text[i] = 0;
+    }
+    return len;
 }
 static W32_API int w32_EnableMenuItem(void* menu, w32_u32 id,
                                       w32_u32 enable) {
-    (void)menu; (void)id; (void)enable;
-    return 0;
+    int at = w32_menu_find(w32_menu_index_of(menu), id, enable);
+    if (at < 0) return -1;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    int previous = (int)(item->flags &
+                         (W32_MF_GRAYED | W32_MF_DISABLED));
+    item->flags &= ~(W32_MF_GRAYED | W32_MF_DISABLED);
+    item->flags |= enable & (W32_MF_GRAYED | W32_MF_DISABLED);
+    w32_invalidate_all_tops();
+    return previous;
 }
-static W32_API int w32_CheckMenuItem(void* menu, w32_u32 id, w32_u32 check) {
-    (void)menu; (void)id; (void)check;
-    return 0;
+static W32_API int w32_CheckMenuItem(void* menu, w32_u32 id,
+                                     w32_u32 check) {
+    int at = w32_menu_find(w32_menu_index_of(menu), id, check);
+    if (at < 0) return -1;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    int previous = (item->flags & W32_MF_CHECKED) ? (int)W32_MF_CHECKED : 0;
+    if (check & W32_MF_CHECKED)
+        item->flags |= W32_MF_CHECKED;
+    else
+        item->flags &= ~W32_MF_CHECKED;
+    w32_invalidate_all_tops();
+    return previous;
 }
+// Modal popup at screen (= frame) coordinates. Without
+// TPM_RETURNCMD the choice posts WM_COMMAND to the owner window.
 static W32_API int w32_TrackPopupMenu(void* menu, w32_u32 flags, int x,
                                       int y, int reserved, void* hwnd,
                                       const struct W32Rect* rect) {
-    (void)menu; (void)flags; (void)x; (void)y; (void)reserved;
-    (void)hwnd; (void)rect;
-    return 0; // popup menus are not drawn yet (documented)
+    (void)reserved;
+    (void)rect;
+    int index = w32_menu_index_of(menu);
+    int owner = w32_index_of(hwnd);
+    if (owner < 0) owner = w32_top_index;
+    if (index < 0 || !w32_frame_open || owner < 0) return 0;
+    w32_menu_close();
+    w32_menu_owner = owner;
+    w32_menu_bar_pos = -1;
+    w32_menu_track = 1;
+    w32_menu_track_return = (flags & 0x0100u) != 0; // TPM_RETURNCMD
+    w32_menu_track_done = 0;
+    w32_menu_track_result = 0;
+    w32_menu_open_level(0, index, x, y);
+    w32_menu_notify_popup(index, 0);
+    w32_refit_frame();
+    w32_invalidate_all_tops();
+    w32_present_full();
+    while (!w32_menu_track_done && !w32_quit) {
+        if (!w32_poll_input()) {
+            sagami_sleep(5);
+            sagami_yield();
+        } else {
+            w32_invalidate_all_tops();
+            w32_present_full();
+        }
+    }
+    w32_menu_track = 0;
+    w32_menu_close();
+    w32_refit_frame();
+    w32_invalidate_all_tops();
+    w32_present_full();
+    return w32_menu_track_return ? w32_menu_track_result : 1;
+}
+static W32_API int w32_TrackPopupMenuEx(void* menu, w32_u32 flags, int x,
+                                        int y, void* hwnd, void* params) {
+    (void)params;
+    return w32_TrackPopupMenu(menu, flags, x, y, 0, hwnd,
+                              (const struct W32Rect*)0);
 }
 static W32_API int w32_EndDialog(void* hwnd, w32_i64 result) {
     (void)result;

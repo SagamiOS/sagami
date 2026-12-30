@@ -88,11 +88,12 @@ gap is visible instead of hidden.
   are not emulated yet. In practice this means small self-contained
   Win32 programs work, while large C++ applications (for example
   7-Zip's GUI) do not run yet.
-- **One top-level window** is composited (the first visible one);
-  additional top-level windows are tracked but not shown.
-  Minimise/maximise buttons are drawn but do not resize the window.
-- **Menus** are recorded (`CreateMenu`/`AppendMenu`/`SetMenu`
-  succeed) but no menu bar or popup is drawn yet.
+- **Multiple top-level windows** are composited in Z-order with
+  focus switching, minimise (with a taskbar strip to restore),
+  maximise/restore and frame-edge resize.
+- **Menus** are drawn (menu bar, popups, submenus, check marks,
+  disabled items) and deliver `WM_COMMAND`; keyboard menu
+  navigation (Alt+mnemonic, arrows) is not implemented yet.
 - **Resource dialogs** (`.rsrc` templates, `DialogBoxParam`) and
   bitmap/icon resources are not parsed; `LoadBitmap` fails cleanly.
 - **Threads** are not started (`CreateThread` fails honestly);
@@ -104,10 +105,42 @@ gap is visible instead of hidden.
   variants convert through ASCII.
 - Program files are limited to 8 MiB, images to 32 MiB.
 
+## Test programs
+
+`userland/win32/tests/` holds eight small test programs, one per
+feature area, built the same way as the sample
+(`userland/win32/tests/build-tests.sh`, clang + lld-link, no
+Windows SDK; the `.exe` files go to a temporary directory, not
+the repository):
+
+| File | Covers |
+| --- | --- |
+| `hello.c` | Class registration, window creation, first `WM_PAINT` |
+| `gdi_drawing.c` | `Rectangle`/`Ellipse`/`RoundRect`/`Polygon`, pen lines, `FillRect`, `SetPixel` |
+| `button.c` | BUTTON controls and `WM_COMMAND` |
+| `messagebox.c` | `MB_OK` / `MB_YESNO` / `MB_OKCANCEL` return values |
+| `menu.c` | Menu bar construction and `WM_COMMAND` handling |
+| `timer.c` | `SetTimer` / `WM_TIMER` / `KillTimer` |
+| `child_window.c` | Custom-class `WS_CHILD` windows, per-child painting and clicks |
+| `keyboard.c` | `WM_CHAR` typing and `WM_KEYDOWN` arrow keys |
+
+Each test shows `PASS` / `Pending` / `FAIL` on screen and reports
+the same result as its exit code when the window closes
+(`0` = PASS, `1` = setup failure, `2` = closed before passing).
+Run one from the Terminal with `win32 /tmp/<name>.exe` after
+copying it into the filesystem.
+
+Two honest notes: the menu test's bar is recorded but not drawn
+yet (see Limits), so it also provides buttons that post the same
+`WM_COMMAND` messages a menu click would send; and in the
+keyboard test Escape closes the window, as it does for any
+program here, so Escape is not part of that test.
+
 ## Layout
 
 ```text
 userland/win32/                 sample program source + .def files
+userland/win32/tests/           eight Win32 test programs + build script
 userland/apps/terminal/
   win32_command.h               `win32` shell command
   win32_pe.h                    PE loader + import stubs
