@@ -31,7 +31,14 @@ the kernel.
   timer and best times) and the DOOM client window
 - PS/2 keyboard and mouse input, including wheel scrolling
 - Custom cursor assets generated from `.cur` files
-- DejaVu Sans Mono bitmap font data generated from FreeType
+- Two bitmap fonts baked from TrueType at build time with FreeType:
+  M PLUS 1 Medium (proportional) for the desktop UI and tkinter, and
+  Cascadia Mono for terminal text. Cascadia Mono is the open font
+  closest to Consolas, the face Windows cmd uses; Consolas itself
+  cannot be redistributed. Both fonts are SIL OFL 1.1 (see
+  fonts/MPLUS1-OFL.txt and fonts/CascadiaMono-OFL.txt) and are stored
+  base64-encoded in fonts/ so the repository stays text-only.
+  Glyphs cover printable ASCII; Japanese text is not rendered yet
 - Userland ELF loading with a small shell
 - Basic virtual filesystem and device entries
 - Writable ramfs at `/tmp` (create/write/truncate/rename/unlink, lost

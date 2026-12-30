@@ -13,6 +13,10 @@ Third-party material included in this repository:
   Google LLC, licensed under the Apache License, Version 2.0.
   https://github.com/google/material-design-icons
 
-- DejaVu Sans Mono (fonts/DejaVuSansMono.ttf): DejaVu Fonts
-  license (permissive, based on the Bitstream Vera license).
-  https://dejavu-fonts.github.io/
+- M PLUS 1 Medium (fonts/MPLUS1-Medium-subset.ttf.b64), UI font:
+  SIL Open Font License 1.1 (fonts/MPLUS1-OFL.txt).
+  https://github.com/coz-m/MPLUS_FONTS
+
+- Cascadia Mono (fonts/CascadiaMono-subset.ttf.b64), console font:
+  SIL Open Font License 1.1 (fonts/CascadiaMono-OFL.txt).
+  https://github.com/microsoft/cascadia-code
