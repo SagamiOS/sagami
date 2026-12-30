@@ -14,6 +14,8 @@
 #include "win32_explorer_kernel.h"
 #include "win32_explorer_user.h"
 #include "win32_misc.h"
+#include "win32_crt.h"
+#include "win32_notepad.h"
 #include "win32_symbols.h"
 #include "win32_pe.h"
 #include "win32_sample.h"

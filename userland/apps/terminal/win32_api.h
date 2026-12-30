@@ -165,6 +165,8 @@ static int w32_control_kind_of(const char* class_name) {
     if (w32_streq_ci(class_name, "LISTBOX")) return W32_CTRL_LISTBOX;
     if (w32_streq_ci(class_name, "COMBOBOX")) return W32_CTRL_COMBOBOX;
     if (w32_streq_ci(class_name, "SCROLLBAR")) return W32_CTRL_SCROLLBAR;
+    if (w32_streq_ci(class_name, "msctls_statusbar32"))
+        return W32_CTRL_STATUSBAR;
     return W32_CTRL_NONE;
 }
 static struct W32Class* w32_find_class(const char* name) {
@@ -1757,6 +1759,14 @@ static void w32_hit_test(int fx, int fy, struct W32Hit* hit);
 
 // ---- default window procedure / control messages ---------------------
 
+// One-level EDIT undo snapshot (the control it belongs to + text).
+static char w32_edit_undo_text[8192];
+static int w32_edit_undo_window = -1;
+static int w32_edit_undo_valid;
+
+// Status bar part texts live in the window's list_items, the count
+// in list_count, and right-edges in w32_status_edges (render.h).
+
 static w32_i64 w32_control_message(int index, w32_u32 message,
                                    w32_u64 wparam, w32_i64 lparam) {
     struct W32Window* win = w32_win(index);
@@ -1826,25 +1836,77 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             return w32_strlen(win->list_items[at]);
         }
     }
-    // Edit messages (EM_*).
+    // Edit messages (EM_*). Selection, modify flag, limit, line
+    // queries and a one-level undo snapshot are real state, because
+    // a Notepad-class program drives the control through them.
     if (win->control_kind == W32_CTRL_EDIT) {
-        if (message == 0x00B1) return 0; // EM_SETSEL
-        if (message == 0x00B0) {         // EM_GETSEL
-            if (wparam) *(w32_u32*)(unsigned long)wparam = 0;
+        int length = w32_strlen(win->text);
+        if (message == 0x00B1) { // EM_SETSEL
+            int start = (int)wparam;
+            int end = (int)lparam;
+            if (start < 0) {
+                win->edit_sel_start = win->edit_sel_end = length;
+            } else {
+                if (start > length) start = length;
+                if (end < 0 || end > length) end = length;
+                win->edit_sel_start = start;
+                win->edit_sel_end = end;
+            }
+            win->edit_caret = win->edit_sel_end;
+            w32_invalidate_all_tops();
+            return 0;
+        }
+        if (message == 0x00B0) { // EM_GETSEL
+            if (wparam)
+                *(w32_u32*)(unsigned long)wparam =
+                    (w32_u32)win->edit_sel_start;
             if (lparam)
                 *(w32_u32*)(unsigned long)lparam =
-                    (w32_u32)w32_strlen(win->text);
-            return w32_strlen(win->text);
+                    (w32_u32)win->edit_sel_end;
+            return (w32_i64)((w32_u32)win->edit_sel_start |
+                             ((w32_u32)win->edit_sel_end << 16));
         }
         if (message == 0x00C5) { // EM_REPLACESEL
             const char* add = (const char*)(unsigned long)lparam;
-            int len = w32_strlen(win->text);
-            if (add) {
-                int i = 0;
-                while (len + 1 < (int)sizeof(win->text) && add[i])
-                    win->text[len++] = add[i++];
-                win->text[len] = '\0';
+            int start = win->edit_sel_start;
+            int end = win->edit_sel_end;
+            if (start > end) {
+                int swap = start;
+                start = end;
+                end = swap;
             }
+            if (start < 0) start = 0;
+            if (end > length) end = length;
+            int add_length = add ? w32_strlen(add) : 0;
+            int limit = win->edit_limit > 0
+                            ? win->edit_limit
+                            : (int)sizeof(win->text) - 1;
+            int new_length = length - (end - start) + add_length;
+            if (new_length > limit) {
+                add_length -= new_length - limit;
+                if (add_length < 0) add_length = 0;
+                new_length = length - (end - start) + add_length;
+            }
+            // Snapshot for EM_UNDO before mutating.
+            w32_copy_str(w32_edit_undo_text, sizeof(w32_edit_undo_text),
+                         win->text);
+            w32_edit_undo_window = index;
+            w32_edit_undo_valid = 1;
+            // Move the tail, then insert.
+            int tail = length - end;
+            if (add_length > end - start) {
+                for (int i = tail; i >= 0; --i)
+                    win->text[start + add_length + i] = win->text[end + i];
+            } else {
+                for (int i = 0; i <= tail; ++i)
+                    win->text[start + add_length + i] = win->text[end + i];
+            }
+            for (int i = 0; i < add_length; ++i)
+                win->text[start + i] = add[i];
+            win->text[new_length] = '\0';
+            win->edit_sel_start = win->edit_sel_end = start + add_length;
+            win->edit_caret = win->edit_sel_end;
+            win->edit_modified = 1;
             w32_invalidate_all_tops();
             return 0;
         }
@@ -1853,6 +1915,222 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             for (int i = 0; win->text[i]; ++i)
                 if (win->text[i] == '\n') ++lines;
             return lines;
+        }
+        if (message == 0x00BB) { // EM_LINEINDEX
+            int want = (int)wparam;
+            if (want < 0) {
+                // Line containing the caret.
+                int line = 0;
+                int at = 0;
+                for (int i = 0; i < win->edit_caret && win->text[i];
+                     ++i) {
+                    if (win->text[i] == '\n') {
+                        ++line;
+                        at = i + 1;
+                    }
+                }
+                (void)line;
+                return at;
+            }
+            int line = 0;
+            if (want == 0) return 0;
+            for (int i = 0; win->text[i]; ++i) {
+                if (win->text[i] == '\n' && ++line == want)
+                    return i + 1;
+            }
+            return -1;
+        }
+        if (message == 0x00C1) { // EM_LINELENGTH
+            int at = (int)wparam;
+            if (at < 0) at = win->edit_caret;
+            if (at > length) return 0;
+            int start = at;
+            while (start > 0 && win->text[start - 1] != '\n') --start;
+            int end = start;
+            while (win->text[end] && win->text[end] != '\n' &&
+                   win->text[end] != '\r')
+                ++end;
+            return end - start;
+        }
+        if (message == 0x00C4) { // EM_GETLINE
+            int want = (int)wparam;
+            char* out = (char*)(unsigned long)lparam;
+            if (!out) return 0;
+            int capacity = (unsigned char)out[0] |
+                           ((unsigned char)out[1] << 8);
+            int line = 0;
+            int start = 0;
+            if (want > 0) {
+                start = -1;
+                for (int i = 0; win->text[i]; ++i) {
+                    if (win->text[i] == '\n' && ++line == want) {
+                        start = i + 1;
+                        break;
+                    }
+                }
+                if (start < 0) return 0;
+            }
+            int copied = 0;
+            while (win->text[start + copied] &&
+                   win->text[start + copied] != '\n' &&
+                   copied < capacity) {
+                out[copied] = win->text[start + copied];
+                ++copied;
+            }
+            return copied;
+        }
+        if (message == 0x00B8) return win->edit_modified; // EM_GETMODIFY
+        if (message == 0x00B9) {                          // EM_SETMODIFY
+            win->edit_modified = wparam != 0;
+            return 0;
+        }
+        if (message == 0x00C6) return w32_edit_undo_valid &&
+                                      w32_edit_undo_window == index;
+        if (message == 0x00C7) { // EM_UNDO
+            if (!w32_edit_undo_valid || w32_edit_undo_window != index)
+                return 0;
+            static char swap_text[8192];
+            w32_copy_str(swap_text, sizeof(swap_text), win->text);
+            w32_copy_str(win->text, sizeof(win->text),
+                         w32_edit_undo_text);
+            w32_copy_str(w32_edit_undo_text, sizeof(w32_edit_undo_text),
+                         swap_text);
+            win->edit_modified = 1;
+            w32_invalidate_all_tops();
+            return 1;
+        }
+        if (message == 0x00D1) { // EM_EMPTYUNDOBUFFER
+            w32_edit_undo_valid = 0;
+            return 0;
+        }
+        if (message == 0x00D3) return 1; // EM_SCROLLCARET (already shown)
+        if (message == 0x00D5) {                // EM_SETLIMITTEXT
+            win->edit_limit = (int)wparam;
+            return 0;
+        }
+        if (message == 0x00D6) // EM_GETLIMITTEXT
+            return win->edit_limit > 0 ? win->edit_limit
+                                       : (int)sizeof(win->text) - 1;
+        if (message == 0x00BC) { // EM_GETHANDLE: the text block itself
+            return (w32_i64)(unsigned long)win->text;
+        }
+        if (message == 0x00BE) { // EM_SETHANDLE
+            const char* source = (const char*)(unsigned long)wparam;
+            if (source)
+                w32_copy_str(win->text, sizeof(win->text), source);
+            win->edit_modified = 0;
+            w32_invalidate_all_tops();
+            return 0;
+        }
+        if (message == 0x00B2) { // EM_GETRECT
+            int* rect = (int*)(unsigned long)lparam;
+            if (rect) {
+                rect[0] = 0;
+                rect[1] = 0;
+                rect[2] = win->w;
+                rect[3] = win->h;
+            }
+            return 0;
+        }
+        if (message == 0x00B3 || message == 0x00B4) return 0; // SETRECT
+        if (message == 0x00D0) return 0; // EM_SETREADONLY handled by style
+        if (message == 0x00CC) {         // EM_SETPASSWORDCHAR
+            return 0;
+        }
+        if (message == 0x00D2) return 0; // EM_GETPASSWORDCHAR
+        if (message == 0x00BD) return 0; // EM_GETTHUMB
+        if (message == 0x00B6) return 0; // EM_LINESCROLL
+        if (message == 0x00B5) return 0; // EM_SCROLL
+        if (message == 0x00BF) return 0; // EM_FMTLINES
+        if (message == 0x00C8) { // EM_LINEFROMCHAR
+            int at = (int)wparam;
+            if (at < 0) at = win->edit_caret;
+            int line = 0;
+            for (int i = 0; i < at && win->text[i]; ++i)
+                if (win->text[i] == '\n') ++line;
+            return line;
+        }
+        if (message == 0x00D7) {         // EM_POSFROMCHAR
+            return 0;
+        }
+        if (message == 0x00D8) return -1; // EM_CHARFROMPOS
+    }
+    // Status bar messages (SB_* = WM_USER + n).
+    if (win->control_kind == W32_CTRL_STATUSBAR) {
+        if (message == 0x0404) { // SB_SETPARTS
+            int count = (int)wparam;
+            const int* edges = (const int*)(unsigned long)lparam;
+            if (count < 0) count = 0;
+            if (count > 8) count = 8;
+            win->list_count = count;
+            for (int i = 0; i < count; ++i)
+                w32_status_edges[index][i] = edges ? edges[i] : -1;
+            w32_invalidate_all_tops();
+            return 1;
+        }
+        if (message == 0x0406) { // SB_GETPARTS
+            int capacity = (int)wparam;
+            int* edges = (int*)(unsigned long)lparam;
+            int count = win->list_count > 0 ? win->list_count : 1;
+            if (edges) {
+                for (int i = 0; i < count && i < capacity; ++i)
+                    edges[i] = w32_status_edges[index][i];
+            }
+            return count;
+        }
+        if (message == 0x0401) { // SB_SETTEXT (part in low byte)
+            int part = (int)(wparam & 0xFF);
+            const char* text = (const char*)(unsigned long)lparam;
+            if (part >= 0 && part < 8) {
+                if (win->list_count <= part) win->list_count = part + 1;
+                w32_copy_str(win->list_items[part],
+                             sizeof(win->list_items[part]),
+                             text ? text : "");
+                if (part == 0)
+                    w32_copy_str(win->text, sizeof(win->text),
+                                 text ? text : "");
+            }
+            w32_invalidate_all_tops();
+            return 1;
+        }
+        if (message == 0x0402) { // SB_GETTEXT
+            int part = (int)(wparam & 0xFF);
+            char* out = (char*)(unsigned long)lparam;
+            if (part < 0 || part >= 8) return 0;
+            if (out)
+                w32_copy_str(out, 256, win->list_items[part]);
+            return w32_strlen(win->list_items[part]);
+        }
+        if (message == 0x0403) { // SB_GETTEXTLENGTH
+            int part = (int)(wparam & 0xFF);
+            if (part < 0 || part >= 8) return 0;
+            return w32_strlen(win->list_items[part]);
+        }
+        if (message == 0x0400) { // SB_SETMINHEIGHT / SB_SIMPLEID
+            return 0;
+        }
+        if (message == 0x0405) { // SB_GETBORDERS
+            int* borders = (int*)(unsigned long)lparam;
+            if (borders) {
+                borders[0] = 0;
+                borders[1] = 2;
+                borders[2] = 2;
+            }
+            return 1;
+        }
+        if (message == 0x0409) return 0; // SB_ISSIMPLE
+        if (message == 0x0408) return 0; // SB_SIMPLE
+        if (message == 0x040A) {         // SB_GETRECT
+            int part = (int)wparam;
+            int* rect = (int*)(unsigned long)lparam;
+            if (!rect || part < 0 || part >= 8) return 0;
+            rect[0] = part > 0 ? w32_status_edges[index][part - 1] : 0;
+            if (rect[0] < 0) rect[0] = 0;
+            int edge = w32_status_edges[index][part];
+            rect[2] = edge < 0 ? win->w : edge;
+            rect[1] = 0;
+            rect[3] = win->h;
+            return 1;
         }
     }
     // Button messages (BM_*).
@@ -2029,6 +2307,20 @@ static W32_API w32_i64 w32_SendMessageA(void* hwnd, w32_u32 message,
 }
 static W32_API w32_i64 w32_SendMessageW(void* hwnd, w32_u32 message,
                                         w32_u64 wparam, w32_i64 lparam) {
+    // Messages whose lParam is a string arrive as UTF-16 through
+    // the W entry point; the control layer stores UTF-8, so
+    // convert here (WM_SETTEXT, EM_REPLACESEL, LB/CB_ADDSTRING,
+    // LB/CB_INSERTSTRING, SB_SETTEXT).
+    if (lparam && (message == 0x000C || message == 0x00C5 ||
+                   message == 0x0180 || message == 0x0181 ||
+                   message == 0x0143 || message == 0x0144 ||
+                   message == 0x0401)) {
+        static char narrow[8192];
+        w32_copy_wstr(narrow, sizeof(narrow),
+                      (const unsigned short*)(unsigned long)lparam);
+        return w32_SendMessageA(hwnd, message, wparam,
+                                (w32_i64)(unsigned long)narrow);
+    }
     return w32_SendMessageA(hwnd, message, wparam, lparam);
 }
 static W32_API int w32_PostMessageA(void* hwnd, w32_u32 message,
@@ -3492,20 +3784,22 @@ static int w32_poll_input(void) {
                 struct W32Window* win = w32_win(target);
                 if (win && win->control_kind == W32_CTRL_EDIT &&
                     win->enabled) {
-                    int len = w32_strlen(win->text);
-                    if (ch == '\b' && len > 0) {
-                        win->text[len - 1] = '\0';
-                        changed = 1;
-                    } else if (ch >= ' ' && ch <= '~' &&
-                               len + 1 < (int)sizeof(win->text)) {
-                        win->text[len] = ch;
-                        win->text[len + 1] = '\0';
-                        changed = 1;
-                    } else if (ch == '\r' &&
-                               (win->style & 0x0004u) &&
-                               len + 1 < (int)sizeof(win->text)) {
-                        win->text[len] = '\n';
-                        win->text[len + 1] = '\0';
+                    // Insert at the caret, replacing any selection,
+                    // through the same EM_REPLACESEL path programs
+                    // use, so selection/modify/undo stay consistent.
+                    char insert[2] = {0, 0};
+                    if (ch >= ' ' && ch <= '~') insert[0] = ch;
+                    if (ch == '\r' && (win->style & 0x0004u))
+                        insert[0] = '\n';
+                    if (ch == '\b' &&
+                        win->edit_sel_start == win->edit_sel_end &&
+                        win->edit_sel_start > 0) {
+                        win->edit_sel_start -= 1;
+                    }
+                    if (insert[0] || ch == '\b') {
+                        w32_control_message(
+                            target, 0x00C5 /* EM_REPLACESEL */, 0,
+                            (w32_i64)(unsigned long)insert);
                         changed = 1;
                     }
                     if (changed && win->parent >= 0) {
@@ -3579,7 +3873,9 @@ static void w32_fill_msg(struct W32MsgOut* out, const struct W32Msg* m) {
 // like Windows: when any shown window needs paint and the queue
 // is empty, the composite runs here and delivers WM_PAINT to each
 // window's procedure directly.
+static void w32_tp_timers_pump(void); // win32_notepad.h
 static int w32_pump_once(struct W32MsgOut* out) {
+    w32_tp_timers_pump();
     w32_poll_input();
     struct W32Msg m;
     if (w32_queue_pop(&m)) {

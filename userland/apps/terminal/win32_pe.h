@@ -7,10 +7,12 @@
 // Honest limits (also in docs/win32-compatibility.md):
 //  - 64-bit PE only; 32-bit and .NET images are rejected clearly.
 //  - No SEH (.pdata is ignored); a faulting program faults.
-//  - CRT startup that needs deep runtime state (__getmainargs,
-//    _set_app_type, static initialisers through .CRT$XCU via the
-//    CRT's own entry) is not emulated. Programs linked with
-//    /nodefaultlib, or whose entry is WinMain itself, run.
+//  - A TEB/PEB pair is installed through the user GS base while
+//    the program runs (gs:0x30 TEB self, gs:0x60 PEB), because
+//    real CRT startup reads them before anything else. The CRT
+//    private entry points it then calls are implemented in
+//    win32_notepad.h; static initialisers run through the CRT's
+//    own _initterm tables.
 //  - Unimplemented imports get a logging stub that returns 0; the
 //    names are printed so the gap is visible, not hidden.
 
@@ -22,6 +24,95 @@ static int w32_stub_count;
 static char w32_stub_names[W32_MAX_STUBS][64];
 static int w32_stub_reported;
 
+// TEB / PEB / process-parameters blocks installed through the user
+// GS base while a PE program runs. Offsets follow the Windows x64
+// layouts for the fields CRT startup and shell programs read:
+//   TEB+0x08 StackBase, +0x10 StackLimit, +0x30 Self,
+//   TEB+0x40 ClientId (pid, tid), +0x58 TLS pointer,
+//   TEB+0x60 PEB, +0x68 LastErrorValue, +0x1480 TlsSlots[64]
+//   PEB+0x02 BeingDebugged, +0x10 ImageBaseAddress,
+//   PEB+0x20 ProcessParameters, +0x30 ProcessHeap
+//   Params+0x60 ImagePathName, +0x70 CommandLine (UNICODE_STRING),
+//   Params+0x80 Environment
+static unsigned char w32_teb[0x2000] __attribute__((aligned(16)));
+static unsigned char w32_peb[0x400] __attribute__((aligned(16)));
+static unsigned char w32_proc_params[0x200] __attribute__((aligned(16)));
+static unsigned short w32_peb_cmdline_w[256];
+static unsigned short w32_peb_image_w[128];
+static unsigned short w32_peb_env_w[256];
+
+static void w32_put_u64(unsigned char* base, int offset, w32_u64 value) {
+    for (int i = 0; i < 8; ++i)
+        base[offset + i] = (unsigned char)(value >> (i * 8));
+}
+static void w32_put_u32(unsigned char* base, int offset, w32_u32 value) {
+    for (int i = 0; i < 4; ++i)
+        base[offset + i] = (unsigned char)(value >> (i * 8));
+}
+static void w32_put_u16(unsigned char* base, int offset, w32_u16 value) {
+    base[offset] = (unsigned char)value;
+    base[offset + 1] = (unsigned char)(value >> 8);
+}
+
+static void w32_install_teb(void* image) {
+    for (unsigned int i = 0; i < sizeof(w32_teb); ++i) w32_teb[i] = 0;
+    for (unsigned int i = 0; i < sizeof(w32_peb); ++i) w32_peb[i] = 0;
+    for (unsigned int i = 0; i < sizeof(w32_proc_params); ++i)
+        w32_proc_params[i] = 0;
+    // Stack bounds: a window around the current stack pointer. The
+    // CRT startup lock only needs a stable nonzero StackBase, and
+    // stack-usage checks compare against these two values.
+    unsigned long here = (unsigned long)__builtin_frame_address(0);
+    unsigned long stack_base = (here + 0xFFFFul) & ~0xFFFFul;
+    w32_put_u64(w32_teb, 0x00, (w32_u64)-1); // SEH chain end
+    w32_put_u64(w32_teb, 0x08, stack_base);
+    w32_put_u64(w32_teb, 0x10, stack_base - 0x100000ul);
+    w32_put_u64(w32_teb, 0x30, (w32_u64)(unsigned long)w32_teb);
+    w32_put_u64(w32_teb, 0x40, 1); // ClientId.UniqueProcess
+    w32_put_u64(w32_teb, 0x48, 1); // ClientId.UniqueThread
+    w32_put_u64(w32_teb, 0x58,
+                (w32_u64)(unsigned long)(w32_teb + 0x1480));
+    w32_put_u64(w32_teb, 0x60, (w32_u64)(unsigned long)w32_peb);
+    w32_put_u32(w32_teb, 0x68, w32_last_error);
+    w32_peb[0x02] = 0; // BeingDebugged
+    w32_put_u64(w32_peb, 0x10, (w32_u64)(unsigned long)image);
+    w32_put_u64(w32_peb, 0x20,
+                (w32_u64)(unsigned long)w32_proc_params);
+    w32_put_u64(w32_peb, 0x30, 0x2001); // ProcessHeap tag handle
+    w32_put_u32(w32_peb, 0xB8, 1);      // NumberOfProcessors
+    // Process parameters: image path, command line, environment.
+    int cmd_len = w32_copy_to_wstr(w32_peb_cmdline_w, 256, w32_cmdline);
+    int img_len = w32_copy_to_wstr(w32_peb_image_w, 128, w32_exe_path);
+    const char* env_text =
+        "SystemRoot=C:\\Windows\0PATH=C:\\Windows\\System32\0"
+        "TEMP=C:\\Temp\0TMP=C:\\Temp\0USERNAME=user\0"
+        "COMPUTERNAME=SAGAMIOS\0\0";
+    int env_len = 0;
+    for (int i = 0; env_text[i] || env_text[i + 1]; ++i) {
+        if (env_len < 255)
+            w32_peb_env_w[env_len++] = (unsigned char)env_text[i];
+    }
+    w32_peb_env_w[env_len] = 0;
+    w32_put_u32(w32_proc_params, 0x00, sizeof(w32_proc_params));
+    w32_put_u32(w32_proc_params, 0x04, 0x100);
+    w32_put_u64(w32_proc_params, 0x20, (w32_u64)-10); // StdInput
+    w32_put_u64(w32_proc_params, 0x28, (w32_u64)-11); // StdOutput
+    w32_put_u64(w32_proc_params, 0x30, (w32_u64)-12); // StdError
+    // UNICODE_STRING {u16 length, u16 max, u32 pad, ptr}
+    w32_put_u16(w32_proc_params, 0x60, (w32_u16)(img_len * 2));
+    w32_put_u16(w32_proc_params, 0x62, (w32_u16)((img_len + 1) * 2));
+    w32_put_u64(w32_proc_params, 0x68,
+                (w32_u64)(unsigned long)w32_peb_image_w);
+    w32_put_u16(w32_proc_params, 0x70, (w32_u16)(cmd_len * 2));
+    w32_put_u16(w32_proc_params, 0x72, (w32_u16)((cmd_len + 1) * 2));
+    w32_put_u64(w32_proc_params, 0x78,
+                (w32_u64)(unsigned long)w32_peb_cmdline_w);
+    w32_put_u64(w32_proc_params, 0x80,
+                (w32_u64)(unsigned long)w32_peb_env_w);
+    sagami_set_user_gs_base(w32_teb);
+}
+static void w32_remove_teb(void) { sagami_set_user_gs_base((void*)0); }
+
 // One stub per missing import so the log can name it. Each stub is
 // 16 bytes: mov edi, index; jmp w32_stub_handler. The handler is
 // ms_abi-shaped at entry (rcx..r9 hold the caller's arguments) and
@@ -30,7 +121,7 @@ static unsigned char w32_stub_code[W32_MAX_STUBS * 16]
     __attribute__((aligned(4096)));
 
 __attribute__((used)) w32_i64 w32_stub_handler(int index) {
-    if (index >= 0 && index < w32_stub_count && w32_stub_reported < 40) {
+    if (index >= 0 && index < w32_stub_count && w32_stub_reported < 200) {
         ++w32_stub_reported;
         print("win32: unimplemented import called: ");
         print(w32_stub_names[index]);
@@ -60,21 +151,27 @@ __asm__(
 extern void w32_stub_trampoline(void);
 
 static void* w32_make_stub(const char* dll, const char* name) {
-    // Reuse an existing stub for the same name.
+    // Reuse an existing stub for the same "dll!name". The stored
+    // form includes the DLL, so compare the whole recorded string
+    // (comparing only the bare name never matched and burned a
+    // fresh stub slot for every repeated import).
+    char wanted[64];
+    int wpos = 0;
+    const char* parts[3] = {dll, "!", name};
+    for (int part = 0; part < 3; ++part) {
+        for (int i = 0; parts[part][i] && wpos < 62; ++i)
+            wanted[wpos++] = parts[part][i];
+    }
+    wanted[wpos] = '\0';
     for (int i = 0; i < w32_stub_count; ++i) {
-        if (w32_streq_ci(w32_stub_names[i], name))
+        if (w32_streq_ci(w32_stub_names[i], wanted))
             return w32_stub_code + i * 16;
     }
     if (w32_stub_count >= W32_MAX_STUBS) return w32_stub_code;
     int index = w32_stub_count++;
     // Record "dll!name".
-    int pos = 0;
-    const char* parts[3] = {dll, "!", name};
-    for (int part = 0; part < 3; ++part) {
-        for (int i = 0; parts[part][i] && pos < 62; ++i)
-            w32_stub_names[index][pos++] = parts[part][i];
-    }
-    w32_stub_names[index][pos] = '\0';
+    for (int i = 0; i <= wpos; ++i)
+        w32_stub_names[index][i] = wanted[i];
     unsigned char* code = w32_stub_code + index * 16;
     code[0] = 0xBF; // mov edi, imm32
     code[1] = (unsigned char)(index & 0xFF);
@@ -111,6 +208,7 @@ struct W32PeInfo {
     w32_u32 delay_rva, delay_size;
     w32_u32 reloc_rva, reloc_size;
     w32_u32 tls_rva, tls_size;
+    w32_u32 resource_rva, resource_size;
     int section_count;
     const unsigned char* sections; // 40 bytes each
 };
@@ -153,6 +251,11 @@ static int w32_pe_parse(const unsigned char* file, int file_size,
     info->delay_rva = info->delay_size = 0;
     info->reloc_rva = info->reloc_size = 0;
     info->tls_rva = info->tls_size = 0;
+    info->resource_rva = info->resource_size = 0;
+    if (dir_count > 2) {
+        info->resource_rva = w32_pe_u32(dirs + 2 * 8);
+        info->resource_size = w32_pe_u32(dirs + 2 * 8 + 4);
+    }
     if (dir_count > 14) {
         // COM descriptor (.NET) is directory 14.
         if (w32_pe_u32(dirs + 14 * 8) != 0) {
@@ -245,9 +348,17 @@ static int w32_resolve_imports(unsigned char* image,
             w32_u32 name_rva = w32_pe_u32(desc2 + 4);
             w32_u32 iat_rva = w32_pe_u32(desc2 + 12);
             w32_u32 int_rva = w32_pe_u32(desc2 + 16);
+            // The terminating descriptor is all zero. It must be
+            // recognised before the legacy VA adjustment below:
+            // subtracting the image base from zero would turn it
+            // into a bogus descriptor pointing far outside the
+            // image (this is what stopped real delay-load binaries
+            // such as Notepad during import resolution).
+            if (!name_rva && !iat_rva && !int_rva) break;
             if (!(attributes & 1)) {
                 // Legacy VA-based descriptor: fields are virtual
-                // addresses at the preferred image base.
+                // addresses at the preferred image base (truncated
+                // to 32 bits in the descriptor).
                 name_rva -= (w32_u32)info->image_base;
                 iat_rva -= (w32_u32)info->image_base;
                 int_rva -= (w32_u32)info->image_base;
@@ -409,6 +520,12 @@ static int w32_run_pe(const unsigned char* file, int file_size,
         w32_cmdline[pos] = '\0';
     }
     int missing = 0;
+    // Stub code is generated during import resolution, so the stub
+    // page must be writable again first: a previous program in the
+    // same terminal session left it read+execute, and generating
+    // the next program's stubs faulted (the recorded
+    // consecutive-run bug).
+    sagami_mprotect(w32_stub_code, (int)sizeof(w32_stub_code), 1 | 2);
     w32_resolve_imports(image, &info, &missing);
     if (missing > 0) {
         print("win32: ");
@@ -436,6 +553,13 @@ static int w32_run_pe(const unsigned char* file, int file_size,
         if (length > 0)
             sagami_mprotect(image + virtual_address, length, prot);
     }
+
+    // TEB/PEB through GS: CRT startup reads gs:0x30 before calling
+    // any import, so this must be in place before TLS callbacks.
+    w32_crt_reset();
+    w32_install_teb(image);
+    w32_resource_rva = info.resource_rva;
+    w32_resource_size = info.resource_size;
 
     // TLS callbacks run before the entry point (DLL_PROCESS_ATTACH).
     if (info.tls_rva) {
@@ -472,6 +596,9 @@ static int w32_run_pe(const unsigned char* file, int file_size,
         exit_code = w32_exit_code;
     }
 
+    w32_remove_teb();
+    w32_resource_rva = 0;
+    w32_resource_size = 0;
     if (w32_frame_open) {
         sagami_window_set_raw_chrome(&w32_frame, 0);
         sagami_window_close(&w32_frame);

@@ -3,9 +3,11 @@
 // beyond win32_api.h / win32_gdi.h / win32_shell.h. Included after
 // win32_explorer_kernel.h. Same rule as there: real behaviour
 // within the model, or the Windows error code, never a fake
-// success. Resource loading (.rsrc) is not parsed yet, so
-// LoadString/LoadBitmap fail with ERROR_RESOURCE_* like a missing
-// resource would, instead of inventing data.
+// success. Resource loading (.rsrc) is parsed in
+// win32_notepad.h; LoadString below forwards to it, and a missing
+// resource fails with ERROR_RESOURCE_* instead of inventing data.
+static int w32_load_string_w(w32_u32 id, unsigned short* buffer,
+                             int capacity);
 
 // ---- window lookup / enumeration ------------------------------------
 static W32_API void* w32_FindWindowW(const unsigned short* class_name,
@@ -522,18 +524,25 @@ static W32_API int w32_ScrollWindowEx(void* hwnd, int dx, int dy,
 static W32_API int w32_LoadStringA(void* instance, w32_u32 id,
                                    char* buffer, int size) {
     (void)instance;
-    (void)id;
-    if (buffer && size > 0) buffer[0] = '\0';
-    w32_last_error = 1814; // ERROR_RESOURCE_NAME_NOT_FOUND
-    return 0;
+    unsigned short wide[512];
+    int length = w32_load_string_w(id, wide, 512);
+    if (length == 0) {
+        if (buffer && size > 0) buffer[0] = '\0';
+        w32_last_error = 1814; // ERROR_RESOURCE_NAME_NOT_FOUND
+        return 0;
+    }
+    w32_copy_wstr(buffer, size, wide);
+    return buffer ? w32_strlen(buffer) : 0;
 }
 static W32_API int w32_LoadStringW(void* instance, w32_u32 id,
                                    unsigned short* buffer, int size) {
     (void)instance;
-    (void)id;
-    if (buffer && size > 0) buffer[0] = 0;
-    w32_last_error = 1814;
-    return 0;
+    int length = w32_load_string_w(id, buffer, size);
+    if (length == 0) {
+        if (buffer && size > 0) buffer[0] = 0;
+        w32_last_error = 1814;
+    }
+    return length;
 }
 static W32_API void* w32_LoadBitmapW(void* instance,
                                      const unsigned short* name) {

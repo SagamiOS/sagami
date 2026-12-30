@@ -1226,24 +1226,41 @@ static W32_API int w32_EndMenu(void) {
     w32_invalidate_all_tops();
     return 1;
 }
+// Dialog template parsing lives in win32_notepad.h.
+static int w32_end_dialog_impl(void* hwnd, long result);
+static W32_API void* w32_CreateDialogParamW(void* instance,
+                                    const unsigned short* name,
+                                    void* parent, void* proc,
+                                    long init_param);
+static W32_API long w32_DialogBoxParamW(void* instance,
+                                const unsigned short* name, void* parent,
+                                void* proc, long init_param);
 static W32_API int w32_EndDialog(void* hwnd, w32_i64 result) {
-    (void)result;
-    return w32_DestroyWindow(hwnd);
+    return w32_end_dialog_impl(hwnd, (long)result);
 }
 static W32_API void* w32_CreateDialogParamA(void* instance,
                                             const char* templ, void* parent,
                                             void* proc, w32_i64 param) {
-    (void)instance; (void)templ; (void)parent; (void)proc; (void)param;
-    // Resource dialogs need the .rsrc parser (not implemented).
-    w32_last_error = 1812; // ERROR_RESOURCE_DATA_NOT_FOUND
-    return (void*)0;
+    if ((unsigned long)templ < 0x10000)
+        return w32_CreateDialogParamW(
+            instance, (const unsigned short*)templ, parent, proc,
+            (long)param);
+    unsigned short wide[64];
+    w32_copy_to_wstr(wide, 64, templ);
+    return w32_CreateDialogParamW(instance, wide, parent, proc,
+                                  (long)param);
 }
 static W32_API w32_i64 w32_DialogBoxParamA(void* instance,
                                            const char* templ, void* parent,
                                            void* proc, w32_i64 param) {
-    (void)instance; (void)templ; (void)parent; (void)proc; (void)param;
-    w32_last_error = 1812;
-    return -1;
+    if ((unsigned long)templ < 0x10000)
+        return w32_DialogBoxParamW(instance,
+                                   (const unsigned short*)templ, parent,
+                                   proc, (long)param);
+    unsigned short wide[64];
+    w32_copy_to_wstr(wide, 64, templ);
+    return w32_DialogBoxParamW(instance, wide, parent, proc,
+                               (long)param);
 }
 static W32_API int w32_MessageBeep(w32_u32 type) {
     (void)type;

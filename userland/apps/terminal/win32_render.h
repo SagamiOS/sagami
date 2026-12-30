@@ -92,6 +92,7 @@ enum W32ControlKind {
     W32_CTRL_COMBOBOX,
     W32_CTRL_SCROLLBAR,
     W32_CTRL_GROUPBOX,
+    W32_CTRL_STATUSBAR,
 };
 
 struct W32Window {
@@ -107,7 +108,9 @@ struct W32Window {
     int has_painted; // WM_PAINT has been delivered at least once
     char class_name[64];
     char title[128];
-    char text[512];
+    // Control text. Sized for a Notepad-class document, not just a
+    // label: EDIT controls hold the whole file text here.
+    char text[8192];
     w32_u32 style;
     w32_u32 ex_style;
     int x, y, w, h; // top-level: whole window; child: client coords
@@ -126,6 +129,10 @@ struct W32Window {
     int list_sel;
     char list_items[24][64];
     int edit_caret;
+    int edit_sel_start; // EDIT selection (character offsets)
+    int edit_sel_end;
+    int edit_modified;  // EM_GETMODIFY / EM_SETMODIFY
+    int edit_limit;     // EM_SETLIMITTEXT (0 = capacity)
 };
 
 struct W32Class {
@@ -139,6 +146,8 @@ struct W32Class {
 };
 
 static struct W32Window w32_windows[W32_MAX_WINDOWS];
+// Status bar part right-edges per window (SB_SETPARTS).
+static int w32_status_edges[W32_MAX_WINDOWS][8];
 static struct W32Class w32_classes[W32_MAX_CLASSES];
 
 // Menus. HMENU values are 0x6000 + index + 1. Items keep a
@@ -1852,6 +1861,28 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
                            w32_rgb(235, 235, 235), w32_rgb(205, 205, 205));
             w32_frame_rect(c, thumb_x, y + 1, thumb_w, win->h - 2,
                            w32_rgb(160, 160, 160));
+        }
+        break;
+    }
+    case W32_CTRL_STATUSBAR: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(240, 240, 240));
+        w32_fill_rect(c, x, y, win->w, 1, w32_rgb(200, 200, 200));
+        int parts = win->list_count > 0 ? win->list_count : 1;
+        int left = 0;
+        for (int part = 0; part < parts && part < 8; ++part) {
+            int edge = w32_status_edges[index][part];
+            int right = edge < 0 || part == parts - 1 ? win->w : edge;
+            if (right > win->w) right = win->w;
+            if (right > left + 2) {
+                w32_frame_rect(c, x + left + 1, y + 2, right - left - 2,
+                               win->h - 4, w32_rgb(210, 210, 210));
+                const char* part_text =
+                    win->list_items[part][0] ? win->list_items[part]
+                                             : (part == 0 ? label : "");
+                w32_draw_text(c, x + left + 6, y + (win->h - 15) / 2,
+                              part_text, -1, w32_rgb(0, 0, 0), 15);
+            }
+            left = right;
         }
         break;
     }
