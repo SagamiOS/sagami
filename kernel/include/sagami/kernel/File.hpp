@@ -28,6 +28,9 @@ struct File {
     void* private_data = nullptr;
     uint32_t flags = 0;
     bool close_on_close = false;
+    // Descriptors sharing one open file (dup) bump this; the ops close
+    // runs only when the last descriptor goes away.
+    uint32_t ref_count = 1;
 };
 
 class FileDescriptorTable {
