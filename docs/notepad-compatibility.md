@@ -35,17 +35,28 @@ Verification stages, kept separate as required:
 | Process initialisation (CRT startup, TEB/PEB, GS) | PASS |
 | GUI creation (window, edit control, status bar, menu) | PASS |
 | Real Notepad operation (menu open, typing, text display) | PASS in QEMU |
+| Clipboard (Ctrl+A/C/V), multiline scroll | PASS in QEMU |
+| Ctrl+S save dialog, file written | PASS in QEMU |
+| Ctrl+O open dialog, saved content reopened | PASS in QEMU |
+| Save-changes prompt (TaskDialogIndirect, comctl32 #345) | shown in QEMU |
+| Japanese kana display | PASS in QEMU (kanji not yet) |
 | Windows real-hardware run | not verified |
 
 Known differences that remain:
 
-- The window title shows `- Notepad` without "Untitled" in the
-  measured run; the fallback string ids are approximate because
-  the real strings live in `notepad.exe.mui`, which is not
-  present. Menu command ids in the fallback menu/accelerator
-  table are likewise the compatibility layer's own and are not
-  confirmed to match the program's internal command ids, so a
-  menu item may not trigger the intended command yet.
+- The window title shows `- Notepad` without "Untitled" or the
+  file name in the measured run; the fallback string ids are
+  approximate because the real strings live in
+  `notepad.exe.mui`, which is not present. The fallback menu
+  and accelerator command ids now match the program's measured
+  command ids (New/Open/Save/Save As/Page Setup/Print/Exit
+  1-7, Undo 16, Find/Find Next/Replace/Go To/Select All/
+  Time-Date 21-26, Cut/Copy/Paste/Delete as WM_CUT/WM_COPY/
+  WM_PASTE/WM_CLEAR 768-771).
+- Japanese kana and full-width punctuation render with real
+  glyphs (Noto Sans CJK JP subset, U+3000-30FF and
+  U+FF01-FF9F); kanji are not in the subset yet and display
+  as `?`. The text itself round-trips as UTF-16/UTF-8.
 - The status bar is created and receives its parts/text, but its
   on-screen placement is not yet confirmed visually.
 - Printing, property-store and internet-session delay-load APIs
@@ -176,3 +187,23 @@ python3 scripts/verify-win32-qemu.py \
 The harness embeds the program in a temporary ISO, drives it
 (menu click, typing), takes framebuffer screenshots, and
 restores the tree afterwards. That ISO must not be distributed.
+
+## Text rendering and editing follow-up (2026-12-30)
+
+The edit-area text looked dirty because glyphs baked at 17px
+height were nearest-neighbour shrunk to the 15px Win32 text
+height, dropping rows and columns. `w32_draw_text` now
+area-averages the covered source pixels with a mild gamma
+lift, and advance widths round instead of truncating.
+
+Also implemented and verified with the real program in QEMU:
+Ctrl+A-Z keys from PS/2 and USB HID, a real clipboard
+(CF_TEXT/CF_OEMTEXT/CF_UNICODETEXT), EDIT selection highlight,
+caret movement and scrolling, the `#32770`/`Dialog` predefined
+dialog class so the common open/save dialogs appear, and
+`TaskDialogIndirect` (comctl32 ordinal 345, previously
+mis-mapped) for the save-changes prompt with Save / Don't
+Save / Cancel. The verification plan in
+`scripts/verify-win32-qemu.py` drives typing, clipboard,
+scrolling, Ctrl+S save, Ctrl+O reopen, and the save-changes
+prompt, taking a framebuffer screenshot at each stage.
