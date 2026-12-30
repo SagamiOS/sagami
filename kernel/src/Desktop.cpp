@@ -4,6 +4,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/DisplayDevice.hpp"
 
 
 namespace sagami::kernel {
@@ -95,6 +96,11 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                 continue;
             }
             const WindowKind kind = windows_[i].kind;
+            if (kind == WindowKind::Doom) {
+                // Right button belongs to the client, not the menu.
+                focusWindow(static_cast<uint32_t>(i));
+                return true;
+            }
             if (kind == WindowKind::Minesweeper || kind == WindowKind::Paint ||
                 kind == WindowKind::Files) {
                 focusWindow(static_cast<uint32_t>(i));
@@ -602,11 +608,63 @@ void Desktop::requestForceRender() {
 
 void Desktop::showClientWindow() {
     const int32_t index = findWindowByKind(WindowKind::Doom);
-    if (index < 0 || windows_[index].visible) {
+    if (index < 0) {
         return;
     }
-    focusWindowByKind(WindowKind::Doom);
+    const char* title = displayClientTitle();
+    bool title_changed = false;
+    for (uint32_t i = 0; i < sizeof(client_title_); ++i) {
+        if (client_title_[i] != title[i]) title_changed = true;
+        client_title_[i] = title[i];
+        if (title[i] == '\0') break;
+    }
+    client_title_[sizeof(client_title_) - 1] = '\0';
+    windows_[index].title = client_title_;
+    if (!windows_[index].visible) {
+        focusWindowByKind(WindowKind::Doom);
+        title_changed = true;
+    }
+    // Called on every submitted frame; only repaint the chrome when
+    // the window appears or its title changes. Frame damage itself
+    // is handled by the caller.
+    if (title_changed) {
+        requestRender(fullScreenDamageRect());
+    }
+}
+
+void Desktop::hideClientWindow() {
+    const int32_t index = findWindowByKind(WindowKind::Doom);
+    if (index < 0 || !windows_[index].visible) {
+        return;
+    }
+    windows_[index].visible = false;
+    windows_[index].focused = false;
+    windows_[index].minimized = false;
+    focusWindowByKind(WindowKind::Terminal);
     requestRender(fullScreenDamageRect());
+}
+
+bool Desktop::clientPointer(int32_t& x, int32_t& y) const {
+    const int32_t index = findWindowByKind(WindowKind::Doom);
+    if (index < 0 || !windows_[index].visible || !windows_[index].focused ||
+        windows_[index].minimized || windows_[index].closing) {
+        return false;
+    }
+    DisplayClientFrame frame;
+    if (!displayClientFrame(frame)) {
+        return false;
+    }
+    const Rect destination =
+        clientFrameDestination(windows_[index].frame, frame.width, frame.height);
+    if (destination.width <= 0 || destination.height <= 0 ||
+        !containsPoint(destination, cursor_x_, cursor_y_)) {
+        return false;
+    }
+    x = (cursor_x_ - destination.x) * static_cast<int32_t>(frame.width) /
+        destination.width;
+    y = (cursor_y_ - destination.y) * static_cast<int32_t>(frame.height) /
+        destination.height;
+    return true;
 }
 
 bool Desktop::clientWindowFocused() const {

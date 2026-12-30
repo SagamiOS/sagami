@@ -165,13 +165,24 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
                 if (desktop.handleMouse(event.mouse.dx, event.mouse.dy, event.mouse.wheel, event.mouse.left, event.mouse.right)) {
                     dirty = true;
                 }
+                int32_t client_x = 0;
+                int32_t client_y = 0;
+                if (desktop.clientPointer(client_x, client_y)) {
+                    InputEvent pointer = event;
+                    pointer.abs_x = client_x;
+                    pointer.abs_y = client_y;
+                    pointer.absolute = true;
+                    userInputQueue().push(pointer);
+                }
             }
         }
 
         const uint32_t client_sequence = displayClientFrameSequence();
         if (client_sequence != last_client_sequence) {
-            if (last_client_sequence == 0) {
+            if (displayClientActive()) {
                 desktop.showClientWindow();
+            } else {
+                desktop.hideClientWindow();
             }
             last_client_sequence = client_sequence;
             const Rect client_damage = desktop.clientWindowDamageRect();

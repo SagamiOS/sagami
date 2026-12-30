@@ -9,6 +9,9 @@ namespace sagami::kernel {
 enum class UserInputEventType : uint32_t {
     Key = 1,
     Pointer = 2,
+    // Pointer over the client window: code/value are the absolute
+    // position in client-frame coordinates, dx/dy the movement.
+    PointerAbs = 3,
 };
 
 struct UserInputEvent {

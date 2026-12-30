@@ -88,11 +88,15 @@ public:
     [[nodiscard]] bool selectingRegion() const;
     bool consumeVideoModeRequest(uint32_t& width, uint32_t& height, uint32_t& bpp);
     void requestForceRender();
-    // Client window (DOOM): opened on the first submitted frame,
-    // keys are routed to the client while it is focused.
+    // Client window (DOOM, Python GUI, ...): opened on the first
+    // submitted frame, input is routed to the client while focused.
     void showClientWindow();
+    void hideClientWindow();
     [[nodiscard]] bool clientWindowFocused() const;
     [[nodiscard]] Rect clientWindowDamageRect() const;
+    // Cursor position in client-frame coordinates when the pointer
+    // is over the focused client window's frame area.
+    [[nodiscard]] bool clientPointer(int32_t& x, int32_t& y) const;
 
 private:
     enum class AppTheme : uint8_t {
@@ -241,6 +245,7 @@ private:
     Rect selection_frame_;
     int32_t selection_start_x_ = 0;
     int32_t selection_start_y_ = 0;
+    char client_title_[64] = "DOOM";
 };
 
 extern Desktop* g_desktop;

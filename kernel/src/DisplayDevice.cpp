@@ -27,6 +27,8 @@ uint32_t* g_client_pixels = nullptr;
 uint32_t g_client_width = 0;
 uint32_t g_client_height = 0;
 uint32_t g_client_sequence = 0;
+bool g_client_active = false;
+char g_client_title[64] = "DOOM";
 
 constexpr uint32_t kEventCapacity = 32;
 DisplayEvent g_events[kEventCapacity];
@@ -133,6 +135,7 @@ bool storeClientFrame(MemoryObject& source, uint32_t width, uint32_t height) {
     }
     g_client_width = width;
     g_client_height = height;
+    g_client_active = true;
     ++g_client_sequence;
     return true;
 }
@@ -194,6 +197,35 @@ int32_t displayWrite(File&, const char* buffer, uint32_t length) {
             !storeClientFrame(*object, command->width, command->height)) {
             return -22;
         }
+        return static_cast<int32_t>(sizeof(DisplayCommand));
+    }
+
+    if (command->type ==
+        static_cast<uint32_t>(DisplayCommandType::WindowTitle)) {
+        const uint32_t available = length - sizeof(DisplayCommand);
+        uint32_t title_length = command->width;
+        if (title_length > available) {
+            title_length = available;
+        }
+        if (title_length >= sizeof(g_client_title)) {
+            title_length = sizeof(g_client_title) - 1;
+        }
+        const char* text = buffer + sizeof(DisplayCommand);
+        for (uint32_t i = 0; i < title_length; ++i) {
+            const char c = text[i];
+            g_client_title[i] = c >= ' ' && c <= '~' ? c : '?';
+        }
+        g_client_title[title_length] = '\0';
+        ++g_client_sequence;
+        return static_cast<int32_t>(length);
+    }
+
+    if (command->type ==
+        static_cast<uint32_t>(DisplayCommandType::WindowClose)) {
+        g_client_active = false;
+        g_client_width = 0;
+        g_client_height = 0;
+        ++g_client_sequence;
         return static_cast<int32_t>(sizeof(DisplayCommand));
     }
 
@@ -278,7 +310,8 @@ void displayDeviceOnVBlank() {
 }
 
 bool displayClientFrame(DisplayClientFrame& frame) {
-    if (g_client_pixels == nullptr || g_client_sequence == 0) {
+    if (!g_client_active || g_client_pixels == nullptr ||
+        g_client_sequence == 0) {
         return false;
     }
     frame.pixels = g_client_pixels;
@@ -290,6 +323,14 @@ bool displayClientFrame(DisplayClientFrame& frame) {
 
 uint32_t displayClientFrameSequence() {
     return g_client_sequence;
+}
+
+bool displayClientActive() {
+    return g_client_active;
+}
+
+const char* displayClientTitle() {
+    return g_client_title;
 }
 
 } // namespace sagami::kernel

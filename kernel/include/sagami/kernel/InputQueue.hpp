@@ -17,6 +17,11 @@ struct InputEvent {
     InputEventType type = InputEventType::None;
     Key key = Key::None;
     MousePacket mouse;
+    // Absolute position in client-frame coordinates when absolute is
+    // set (pointer over the focused client window).
+    int32_t abs_x = 0;
+    int32_t abs_y = 0;
+    bool absolute = false;
 };
 
 class InputQueue {

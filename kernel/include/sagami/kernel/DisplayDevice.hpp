@@ -21,6 +21,12 @@ enum class DisplayCommandType : uint32_t {
     // desktop to composite inside a window instead of taking over
     // the whole screen (x/y are unused).
     WindowFrame = 2,
+    // Set the client window title. The write buffer is a
+    // DisplayCommand (width = title length in bytes) followed by the
+    // title text itself (not NUL terminated, at most 63 bytes kept).
+    WindowTitle = 3,
+    // The client is done: hide the client window until the next frame.
+    WindowClose = 4,
 };
 
 struct DisplayCommand {
@@ -58,5 +64,9 @@ struct DisplayClientFrame {
 
 bool displayClientFrame(DisplayClientFrame& frame);
 uint32_t displayClientFrameSequence();
+// True between the first frame and a WindowClose command.
+bool displayClientActive();
+// Title set with WindowTitle ("DOOM" until a client sets one).
+const char* displayClientTitle();
 
 } // namespace sagami::kernel

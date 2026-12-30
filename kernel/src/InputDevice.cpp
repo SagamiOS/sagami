@@ -25,7 +25,11 @@ int32_t inputRead(File&, char* buffer, uint32_t length) {
         out.code = static_cast<int32_t>(event.key);
         out.value = 1;
     } else if (event.type == InputEventType::Mouse) {
-        out.type = static_cast<uint32_t>(UserInputEventType::Pointer);
+        out.type = static_cast<uint32_t>(event.absolute
+                                             ? UserInputEventType::PointerAbs
+                                             : UserInputEventType::Pointer);
+        out.code = event.abs_x;
+        out.value = event.abs_y;
         out.dx = event.mouse.dx;
         out.dy = event.mouse.dy;
         out.buttons = (event.mouse.left ? 1u : 0u) |

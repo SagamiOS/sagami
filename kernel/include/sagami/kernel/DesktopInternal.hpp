@@ -180,6 +180,35 @@ inline uint32_t clampUint(uint32_t value, uint32_t max_value) {
     return value > max_value ? max_value : value;
 }
 
+// Where a client frame (DOOM, Python GUI, ...) lands inside its
+// window: aspect-fitted into the content area above the status bar.
+// Rendering and pointer mapping share this so clicks line up with
+// the pixels the client submitted.
+inline Rect clientFrameDestination(Rect window_frame, uint32_t frame_width,
+                                   uint32_t frame_height) {
+    const Rect content {
+        window_frame.x + 6,
+        window_frame.y + kTitlebarHeight,
+        window_frame.width - 12,
+        window_frame.height - kTitlebarHeight - 6 - kStatusBarHeight,
+    };
+    if (content.width <= 0 || content.height <= 0 || frame_width == 0 ||
+        frame_height == 0) {
+        return {content.x, content.y, 0, 0};
+    }
+    int32_t out_width = content.width;
+    int32_t out_height = static_cast<int32_t>(
+        static_cast<uint32_t>(content.width) * frame_height / frame_width);
+    if (out_height > content.height) {
+        out_height = content.height;
+        out_width = static_cast<int32_t>(
+            static_cast<uint32_t>(content.height) * frame_width / frame_height);
+    }
+    return {content.x + (content.width - out_width) / 2,
+            content.y + (content.height - out_height) / 2,
+            out_width, out_height};
+}
+
 inline Rect windowDamageRect(Rect frame) {
     return {frame.x - 2, frame.y - 2, frame.width + 14, frame.height + 14};
 }

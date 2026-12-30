@@ -185,28 +185,16 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
         drawMaterialIcon(framebuffer, MaterialIcon::SportsEsports,
                          content.x + 16, content.y + 18, 28, pal.muted);
         font.drawText(framebuffer, content.x + 60, content.y + 20,
-                      "Waiting for DOOM client...", pal.text);
+                      "Waiting for client...", pal.text);
         font.drawText(framebuffer, content.x + 60, content.y + 40,
-                      "Build with USER_PROGRAM=doom and a WAD module.", pal.muted);
+                      "DOOM or a Python GUI program submits frames here.",
+                      pal.muted);
         drawStatusBar(framebuffer, full_content, pal, "no client frame yet",
                       "640x400 native");
         return;
     }
-    // Fit the client frame into the content area, keeping aspect.
-    int32_t out_width = content.width;
-    int32_t out_height = static_cast<int32_t>(
-        static_cast<uint32_t>(content.width) * frame.height / frame.width);
-    if (out_height > content.height) {
-        out_height = content.height;
-        out_width = static_cast<int32_t>(
-            static_cast<uint32_t>(content.height) * frame.width / frame.height);
-    }
-    const Rect destination {
-        content.x + (content.width - out_width) / 2,
-        content.y + (content.height - out_height) / 2,
-        out_width,
-        out_height,
-    };
+    const Rect destination =
+        clientFrameDestination(window.frame, frame.width, frame.height);
     const BitmapSprite sprite {frame.width, frame.height, frame.pixels, false};
     framebuffer.drawSpriteScaled(sprite, destination);
     char left[64];
@@ -216,7 +204,7 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
     index = appendText(left, sizeof(left), index, "  frame ");
     appendNum(left, sizeof(left), index, frame.sequence);
     drawStatusBar(framebuffer, full_content, pal, left,
-                  window.focused ? "keys go to DOOM" : "click to focus");
+                  window.focused ? "input goes to client" : "click to focus");
 }
 
 void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowModel& window) {
