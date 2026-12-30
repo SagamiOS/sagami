@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the eight Win32 test programs in this directory as real
+# Build the eighteen Win32 test programs in this directory as real
 # PE32+ .exe files, the same way ../build-sample.sh builds the
 # sample: clang + lld-link, no Windows SDK, import libraries
 # generated from the .def files one directory up.
@@ -20,7 +20,9 @@ lld="${LLD_LINK:-$(command -v lld-link || command -v lld-link-23)}"
 for dll in user32 gdi32 kernel32; do
     "$dlltool" -m i386:x86-64 -d "../$dll.def" -l "$work/$dll.lib"
 done
-tests="hello gdi_drawing button messagebox menu timer child_window keyboard"
+tests="hello gdi_drawing button messagebox menu timer child_window keyboard
+menu_basic menu_nested menu_checked menu_disabled menu_keyboard
+menu_context menu_dynamic menu_icon menu_radio menu_unicode"
 for name in $tests; do
     # -fno-builtin: no CRT is linked, so clang must not turn the
     # hand-written copy loops into memcpy/memset calls.
