@@ -18,6 +18,8 @@ enum class Key {
     Slash, Dot, Comma, Minus, Equals, LeftBracket, RightBracket, Semicolon, Quote, Backslash, Grave,
     Exclamation, At, Hash, Dollar, Percent, Caret, Ampersand, Star, LeftParen, RightParen,
     Underscore, Plus, LeftBrace, RightBrace, Colon, DoubleQuote, Pipe, LessThan, GreaterThan, Question, Tilde,
+    Tab, Alt, Home, End, PageUp, PageDown, Delete, Insert,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
 };
 
 class Ps2Keyboard {
@@ -34,6 +36,8 @@ private:
     bool left_shift_down_ = false;
     bool right_shift_down_ = false;
     bool control_down_ = false;
+    bool left_alt_down_ = false;
+    bool right_alt_down_ = false;
     bool caps_lock_down_ = false;
     bool uppercase_enabled_ = false;
 };

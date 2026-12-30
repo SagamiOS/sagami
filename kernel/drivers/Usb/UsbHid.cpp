@@ -30,10 +30,15 @@ Key keyForUsage(uint8_t usage, bool shift, bool caps_lock) {
         };
         return kShifted[usage - 0x1E];
     }
+    if (usage >= 0x3A && usage <= 0x45) { // F1..F12
+        const uint32_t base = static_cast<uint32_t>(Key::F1);
+        return static_cast<Key>(base + (usage - 0x3A));
+    }
     switch (usage) {
     case 0x28: return Key::Return;
     case 0x29: return Key::Escape;
     case 0x2A: return Key::Backspace;
+    case 0x2B: return Key::Tab;
     case 0x2C: return Key::Space;
     case 0x2D: return shift ? Key::Underscore : Key::Minus;
     case 0x2E: return shift ? Key::Plus : Key::Equals;
@@ -46,6 +51,12 @@ Key keyForUsage(uint8_t usage, bool shift, bool caps_lock) {
     case 0x36: return shift ? Key::LessThan : Key::Comma;
     case 0x37: return shift ? Key::GreaterThan : Key::Dot;
     case 0x38: return shift ? Key::Question : Key::Slash;
+    case 0x49: return Key::Insert;
+    case 0x4A: return Key::Home;
+    case 0x4B: return Key::PageUp;
+    case 0x4C: return Key::Delete;
+    case 0x4D: return Key::End;
+    case 0x4E: return Key::PageDown;
     case 0x4F: return Key::Right;
     case 0x50: return Key::Left;
     case 0x51: return Key::Down;
@@ -53,6 +64,11 @@ Key keyForUsage(uint8_t usage, bool shift, bool caps_lock) {
     default: return Key::None;
     }
 }
+
+// Alt is a modifier bit, not a usage, so its press is reported on
+// the 0 -> held transition only. The previous state is kept here,
+// indexed by device slot, mirroring previous_keys in UsbDevice.
+bool g_alt_down[kUsbMaxDevices] = {};
 
 void decodeKeyboardReport(UsbDevice& device, const uint8_t* report,
                           uint32_t length) {
@@ -62,6 +78,17 @@ void decodeKeyboardReport(UsbDevice& device, const uint8_t* report,
     const uint8_t modifiers = report[0];
     const bool shift = (modifiers & 0x22u) != 0;   // left/right shift
     const bool control = (modifiers & 0x11u) != 0; // left/right control
+    const bool alt = (modifiers & 0x44u) != 0;     // left/right alt
+    if (device.index >= 0 &&
+        device.index < static_cast<int32_t>(kUsbMaxDevices)) {
+        if (alt && !g_alt_down[device.index]) {
+            InputEvent event {};
+            event.type = InputEventType::Key;
+            event.key = Key::Alt;
+            inputQueue().push(event);
+        }
+        g_alt_down[device.index] = alt;
+    }
     for (uint32_t i = 0; i < 6; ++i) {
         const uint8_t usage = report[2 + i];
         if (usage == 0 || usage == 1) { // empty slot / rollover error

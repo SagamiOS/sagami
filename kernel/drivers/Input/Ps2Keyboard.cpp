@@ -88,6 +88,14 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
         control_down_ = !released;
         return Key::None;
     }
+    if (code == 0x38) { // left Alt, or right Alt with the E0 prefix
+        bool& alt_down = was_extended ? right_alt_down_ : left_alt_down_;
+        const bool was_down = left_alt_down_ || right_alt_down_;
+        alt_down = !released;
+        // Report the press once (typematic repeats stay silent);
+        // keys pressed while Alt is held decode normally below.
+        return !released && !was_down ? Key::Alt : Key::None;
+    }
     if (!was_extended && code == 0x3A) {
         caps_lock_down_ = !released;
         if (!released && (left_shift_down_ || right_shift_down_)) {
@@ -106,6 +114,12 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
         case 0x50: return Key::Down;
         case 0x4B: return Key::Left;
         case 0x4D: return Key::Right;
+        case 0x47: return Key::Home;
+        case 0x4F: return Key::End;
+        case 0x49: return Key::PageUp;
+        case 0x51: return Key::PageDown;
+        case 0x53: return Key::Delete;
+        case 0x52: return Key::Insert;
         default: return Key::None;
         }
     }
@@ -116,6 +130,10 @@ Key Ps2Keyboard::handleByte(uint8_t scancode) {
     case 0x1C: return Key::Return;
     case 0x39: return Key::Space;
     case 0x0E: return Key::Backspace;
+    case 0x0F: return Key::Tab;
+    case 0x3B: return Key::F1; case 0x3C: return Key::F2; case 0x3D: return Key::F3; case 0x3E: return Key::F4;
+    case 0x3F: return Key::F5; case 0x40: return Key::F6; case 0x41: return Key::F7; case 0x42: return Key::F8;
+    case 0x43: return Key::F9; case 0x44: return Key::F10; case 0x57: return Key::F11; case 0x58: return Key::F12;
     case 0x1E: return applyLetterCase(Key::A); case 0x30: return applyLetterCase(Key::B); case 0x2E: return applyLetterCase(Key::C); case 0x20: return applyLetterCase(Key::D);
     case 0x12: return applyLetterCase(Key::E); case 0x21: return applyLetterCase(Key::F); case 0x22: return applyLetterCase(Key::G); case 0x23: return applyLetterCase(Key::H);
     case 0x17: return applyLetterCase(Key::I); case 0x24: return applyLetterCase(Key::J); case 0x25: return applyLetterCase(Key::K); case 0x26: return applyLetterCase(Key::L);

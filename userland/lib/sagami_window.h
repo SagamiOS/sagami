@@ -233,6 +233,7 @@ static inline char sagami_key_char(int code) {
         case 102: return '>';
         case 103: return '?';
         case 104: return '~';
+        case 105: return '\t'; // Tab
         default: return 0;
     }
 }
@@ -249,6 +250,26 @@ static inline const char* sagami_key_name(int code) {
         case 10: return "Escape";
         case 1: return "Control-q";
         case 2: return "Control-s";
+        case 105: return "Tab";
+        case 106: return "Alt";
+        case 107: return "Home";
+        case 108: return "End";
+        case 109: return "PageUp";
+        case 110: return "PageDown";
+        case 111: return "Delete";
+        case 112: return "Insert";
+        case 113: return "F1";
+        case 114: return "F2";
+        case 115: return "F3";
+        case 116: return "F4";
+        case 117: return "F5";
+        case 118: return "F6";
+        case 119: return "F7";
+        case 120: return "F8";
+        case 121: return "F9";
+        case 122: return "F10";
+        case 123: return "F11";
+        case 124: return "F12";
         default: return "";
     }
 }
