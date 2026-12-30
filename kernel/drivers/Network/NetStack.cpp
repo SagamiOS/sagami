@@ -1,5 +1,6 @@
 #include "NetInternal.hpp"
 
+#include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/Pit.hpp"
 
@@ -113,23 +114,59 @@ uint64_t nowMs() {
     return timerTicks() * 1000 / 120;
 }
 
+uint64_t readTsc() {
+    uint32_t low = 0;
+    uint32_t high = 0;
+    asm volatile("rdtsc" : "=a"(low), "=d"(high));
+    return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+// TSC cycles per millisecond, calibrated once against PIT channel 2
+// (10 ms one-shot) because the tick timer only starts with the
+// desktop loop, after early-boot DHCP already needs real timeouts.
+uint64_t cyclesPerMs() {
+    static uint64_t cached = 0;
+    if (cached != 0) {
+        return cached;
+    }
+    cached = 2000000; // fallback if calibration cannot run
+    const uint8_t port61 = in8(0x61);
+    out8(0x61, static_cast<uint8_t>((port61 & 0xFCu) | 0x01u)); // gate on
+    out8(0x43, 0xB0); // channel 2, lo/hi byte, mode 0
+    constexpr uint16_t kCount = 11932; // 10 ms at 1.193182 MHz
+    out8(0x42, static_cast<uint8_t>(kCount & 0xFF));
+    out8(0x42, static_cast<uint8_t>(kCount >> 8));
+    const uint64_t start = readTsc();
+    bool finished = false;
+    for (uint32_t i = 0; i < 100000000u; ++i) {
+        if ((in8(0x61) & 0x20u) != 0) {
+            finished = true;
+            break;
+        }
+    }
+    const uint64_t elapsed = readTsc() - start;
+    out8(0x61, port61);
+    if (finished && elapsed > 100000) {
+        cached = elapsed / 10;
+    }
+    return cached;
+}
+
 bool waitFor(bool (*condition)(void*), void* context, uint32_t timeout_ms) {
-    const uint64_t deadline = nowMs() + timeout_ms;
-    // Iteration budget for when the timer has not started yet (early
-    // boot): roughly one nominal millisecond per 50000 poll rounds.
-    uint64_t budget = static_cast<uint64_t>(timeout_ms) * 50000u;
+    const uint64_t tick_deadline = nowMs() + timeout_ms;
+    const uint64_t tsc_deadline =
+        readTsc() + static_cast<uint64_t>(timeout_ms) * cyclesPerMs();
     for (;;) {
         netStackPoll();
         if (condition(context)) {
             return true;
         }
-        if (nowMs() >= deadline && timerTicks() != 0) {
+        if (timerTicks() != 0 && nowMs() >= tick_deadline) {
             return condition(context);
         }
-        if (budget == 0) {
+        if (readTsc() >= tsc_deadline) {
             return condition(context);
         }
-        --budget;
         asm volatile("pause");
     }
 }
