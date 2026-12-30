@@ -160,6 +160,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Usb/Uhci.cpp \
 	kernel/drivers/Usb/UsbCore.cpp \
 	kernel/drivers/Usb/UsbHid.cpp \
+	kernel/drivers/Usb/UsbHub.cpp \
 	kernel/drivers/Storage/Ahci.cpp \
 	kernel/drivers/Audio/Hda.cpp
 

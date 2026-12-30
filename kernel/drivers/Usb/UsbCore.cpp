@@ -588,7 +588,7 @@ int32_t usbEnumerate(int32_t controller_index, int32_t parent, uint8_t port,
         claimed = usbHidClaim(device);
         break;
     case UsbClaim::Hub:
-        usbLogDevice(device, "hub enumerated; hub support is not implemented yet\n");
+        claimed = usbHubClaim(device);
         break;
     case UsbClaim::MassStorage:
         usbLogDevice(device, "mass storage enumerated; BOT driver is not implemented yet\n");
@@ -704,6 +704,10 @@ uint32_t usbPoll() {
     uint32_t reports = 0;
     for (UsbDevice& device : g_devices) {
         if (!device.present) {
+            continue;
+        }
+        if (device.claim == UsbClaim::Hub) {
+            usbHubPoll(device);
             continue;
         }
         if (device.claim == UsbClaim::HidKeyboard ||

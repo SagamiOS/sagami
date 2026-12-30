@@ -81,7 +81,8 @@ struct UsbDevice {
     // Hub state.
     uint8_t hub_ports = 0;
     uint32_t hub_power_delay_ms = 0;
-    uint32_t hub_poll_divider = 0;
+    uint32_t hub_last_poll_tick = 0;
+    uint32_t hub_poll_calls = 0;
     bool hub_port_blocked[kUsbMaxHubPorts] = {}; // unsupported child speed
 
     // Mass-storage state.
@@ -94,7 +95,8 @@ struct UsbDevice {
     uint8_t cdc_rx[kUsbCdcRxCapacity] = {};
     uint32_t cdc_rx_head = 0;
     uint32_t cdc_rx_tail = 0;
-    uint32_t cdc_poll_divider = 0;
+    uint32_t cdc_last_poll_tick = 0;
+    uint32_t cdc_poll_calls = 0;
 
     // Controller-private state (xHCI slot id, OHCI/EHCI queue links...).
     uint32_t ctrl_private[4] = {};
