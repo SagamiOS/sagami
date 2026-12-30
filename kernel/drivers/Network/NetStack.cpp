@@ -231,6 +231,25 @@ uint32_t formatNetConfig(char* out, uint32_t capacity) {
     out[0] = '\0';
     if (!g_config.configured) {
         writer.text("IPv4: unconfigured\n");
+        writer.text("DHCP: ");
+        switch (dhcpState()) {
+        case DhcpState::Discovering:
+            writer.text("discovering\n");
+            break;
+        case DhcpState::Requesting:
+            writer.text("requesting\n");
+            break;
+        case DhcpState::Renewing:
+            writer.text("renewing\n");
+            break;
+        case DhcpState::Bound:
+            writer.text("bound\n");
+            break;
+        case DhcpState::Idle:
+        default:
+            writer.text("idle\n");
+            break;
+        }
     } else {
         writer.text("IPv4: ");
         writer.ip(g_config.address);
@@ -301,6 +320,14 @@ uint32_t formatNetConfig(char* out, uint32_t capacity) {
     writer.uint(g_stats.tcp_tx);
     writer.text(" retrans ");
     writer.uint(g_stats.tcp_retransmits);
+    writer.text(", dhcp tx ");
+    writer.uint(g_stats.dhcp_tx);
+    writer.text(" rx ");
+    writer.uint(g_stats.dhcp_rx);
+    writer.text(", dns q ");
+    writer.uint(g_stats.dns_queries);
+    writer.text(" fail ");
+    writer.uint(g_stats.dns_failures);
     writer.character('\n');
     return writer.length;
 }
