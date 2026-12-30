@@ -92,9 +92,12 @@ OBJS := \
 	$(BUILD_DIR)/Audio.o \
 	$(BUILD_DIR)/Bga.o \
 	$(BUILD_DIR)/main.o \
+	$(BUILD_DIR)/BootInfo.o \
 	$(GENERATED_CURSOR_OBJ) \
 	$(GENERATED_WALLPAPER_OBJ) \
 	$(BUILD_DIR)/Desktop.o \
+	$(BUILD_DIR)/DesktopLoop.o \
+	$(BUILD_DIR)/DirtyRegion.o \
 	$(BUILD_DIR)/DisplayDevice.o \
 	$(BUILD_DIR)/File.o \
 	$(BUILD_DIR)/Framebuffer.o \
@@ -212,6 +215,15 @@ $(BUILD_DIR)/Bga.o: kernel/drivers/Video/Bga.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main.o: kernel/src/main.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/BootInfo.o: kernel/src/BootInfo.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/DesktopLoop.o: kernel/src/DesktopLoop.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/DirtyRegion.o: kernel/src/DirtyRegion.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Desktop.o: kernel/src/Desktop.cpp | $(BUILD_DIR)
