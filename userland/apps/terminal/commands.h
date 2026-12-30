@@ -361,3 +361,26 @@ static void command_sort(const char* args) {
     }
     for (int i = 0; i < count; ++i) { printn(lines[i], lens[i]); print("\n"); }
 }
+
+static void command_uniq(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: uniq path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("uniq: no such file\n"); return; }
+    int start = 0; int prev_start = -1; int prev_len = 0;
+    for (int i = 0; i <= length; ++i) {
+        if (i == length || buffer[i] == '\n') {
+            int len = i - start;
+            int same = prev_start >= 0 && len == prev_len;
+            for (int k = 0; same && k < len; ++k) {
+                if (buffer[start + k] != buffer[prev_start + k]) same = 0;
+            }
+            if (!same && (len > 0 || i < length)) { printn(buffer + start, len); print("\n"); }
+            prev_start = start; prev_len = len;
+            start = i + 1;
+        }
+    }
+}
