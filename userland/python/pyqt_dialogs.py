@@ -224,7 +224,7 @@ class QToolBar(QWidget):
             action = QAction(action, self)
             if slot is not None:
                 action.triggered.connect(slot)
-        button = tk.Button(self._w, text=action.text(),
+        button = tk.Button(self._w, text=action.text(), relief="qtflat",
                            command=action.trigger)
         button.pack(side="left", padx=2, pady=2)
         return action
@@ -774,9 +774,9 @@ class QFileDialog(QDialog):
         listbox.bind("<Double-Button-1>", lambda event: confirm())
         buttons = tk.Frame(dialog._body)
         buttons.pack(fill="x", padx=8, pady=6)
-        tk.Button(buttons, text="Cancel", command=cancel).pack(
+        tk.Button(buttons, text="Cancel", relief="qt", command=cancel).pack(
             side="right", padx=4)
-        tk.Button(buttons, text="Save" if save else "Open",
+        tk.Button(buttons, text="Save" if save else "Open", relief="qt",
                   command=confirm).pack(side="right", padx=4)
         refresh()
         dialog.exec()
@@ -852,9 +852,9 @@ class QInputDialog(QDialog):
 
         buttons = tk.Frame(dialog._body)
         buttons.pack(fill="x", padx=10, pady=6)
-        tk.Button(buttons, text="Cancel",
+        tk.Button(buttons, text="Cancel", relief="qt",
                   command=dialog.reject).pack(side="right", padx=4)
-        tk.Button(buttons, text="OK", command=confirm).pack(
+        tk.Button(buttons, text="OK", relief="qt", command=confirm).pack(
             side="right", padx=4)
         dialog.exec()
         return state["value"], state["ok"]
@@ -931,7 +931,7 @@ class QProgressDialog(QDialog):
         self._bar._w.pack(in_=self._body, fill="x", padx=10, pady=4)
         self._bar.setRange(int(minimum), int(maximum))
         if cancel_text:
-            tk.Button(self._body, text=str(cancel_text),
+            tk.Button(self._body, text=str(cancel_text), relief="qt",
                       command=self.cancel).pack(pady=6)
 
     def setValue(self, value):

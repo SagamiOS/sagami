@@ -949,15 +949,35 @@ class QAbstractButton(QWidget):
         self._text = str(text)
         self._checked = False
         self._checkable = False
+        self._down = False
+        self._default = False
+        self._flat = False
         QWidget.__init__(self, parent)
 
     def _make_tk_widget(self, parent):
-        return tk.Button(_parent_tk(parent), text=self._text,
+        return tk.Button(_parent_tk(parent), text=self._text, relief="qt",
                          command=self._on_click)
+
+    def _sync_face(self):
+        # Checked/down buttons sink like real Qt; tool buttons stay
+        # flat until hovered or pressed.
+        if self._checked or self._down:
+            relief = "qtsunken"
+        elif self._flat:
+            relief = "qtflat"
+        else:
+            relief = "qt"
+        try:
+            self._w.config(relief=relief,
+                           default="active" if self._default
+                           else "normal")
+        except Exception:
+            pass
 
     def _on_click(self):
         if self._checkable:
             self._checked = not self._checked
+            self._sync_checked()
             self.toggled.emit(self._checked)
         self.pressed.emit()
         self.clicked.emit(self._checked)
@@ -990,7 +1010,14 @@ class QAbstractButton(QWidget):
         return self._checked
 
     def _sync_checked(self):
-        pass
+        self._sync_face()
+
+    def setDown(self, down):
+        self._down = bool(down)
+        self._sync_face()
+
+    def isDown(self):
+        return self._down
 
     def click(self):
         self._on_click()
@@ -1006,6 +1033,17 @@ class QAbstractButton(QWidget):
 
     def setDefault(self, default):
         self._default = bool(default)
+        self._sync_face()
+
+    def isDefault(self):
+        return self._default
+
+    def setFlat(self, flat):
+        self._flat = bool(flat)
+        self._sync_face()
+
+    def isFlat(self):
+        return self._flat
 
 
 class QPushButton(QAbstractButton):
@@ -1013,7 +1051,10 @@ class QPushButton(QAbstractButton):
 
 
 class QToolButton(QAbstractButton):
-    pass
+    def __init__(self, parent=None):
+        QAbstractButton.__init__(self, "", parent)
+        self._flat = True
+        self._sync_face()
 
 
 class QCheckBox(QAbstractButton):
@@ -1504,7 +1545,7 @@ class QComboBox(QWidget):
         self._entry = tk.Entry(frame, textvariable=self._var)
         self._entry.pack(side="left", fill="x", expand=True)
         self._entry.bind("<KeyRelease>", self._on_edit)
-        button = tk.Button(frame, text="v", width=2,
+        button = tk.Button(frame, text="v", width=2, relief="qt",
                            command=self._toggle_popup)
         button.pack(side="right")
         return frame
@@ -1611,9 +1652,9 @@ class QSpinBox(QWidget):
         entry.pack(side="left")
         entry.bind("<Return>", self._on_commit)
         entry.bind("<FocusOut>", self._on_commit)
-        up = tk.Button(frame, text="+", width=2, command=self.stepUp)
+        up = tk.Button(frame, text="+", width=2, relief="qt", command=self.stepUp)
         up.pack(side="left")
-        down = tk.Button(frame, text="-", width=2, command=self.stepDown)
+        down = tk.Button(frame, text="-", width=2, relief="qt", command=self.stepDown)
         down.pack(side="left")
         return frame
 
@@ -1865,7 +1906,7 @@ class QTabWidget(QWidget):
         index = len(self._pages)
         self._pages.append((widget, str(label)))
         button = tk.Button(
-            self._tab_bar, text=str(label),
+            self._tab_bar, text=str(label), relief="qt",
             command=lambda i=index: self.setCurrentIndex(i))
         button.pack(side="left")
         if self._current < 0:
@@ -2341,7 +2382,7 @@ class QCalendarWidget(QWidget):
             row = (day - 1) // 7
             column = (day - 1) % 7
             button = tk.Button(
-                grid, text=str(day), width=3,
+                grid, text=str(day), width=3, relief="qt",
                 command=lambda d=day: self._pick(d))
             button.grid(row=row, column=column)
         return frame
