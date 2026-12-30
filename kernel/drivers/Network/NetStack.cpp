@@ -143,6 +143,7 @@ void netStackInitialize() {
     netdetail::arpReset();
     netdetail::udpReset();
     netdetail::dhcpInitialize();
+    netdetail::dnsReset();
 }
 
 void netStackPoll() {

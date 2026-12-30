@@ -130,4 +130,7 @@ void dhcpInitialize();
 void dhcpCancel();
 void dhcpTick();
 
+// Dns.cpp
+void dnsReset();
+
 } // namespace sagami::kernel::netdetail

@@ -119,4 +119,9 @@ void netDhcpStart();
 // (timeout); on timeout the state machine keeps retrying via poll.
 int32_t netDhcpAcquire(uint32_t timeout_ms);
 
+// Resolves a hostname to an IPv4 address (A record) using the
+// configured DNS server; IP literals pass through. Returns 0, -2
+// (no such name/record), -101 (no DNS configured) or -110 (timeout).
+int32_t dnsResolve(const char* hostname, Ipv4Address& out, uint32_t timeout_ms);
+
 } // namespace sagami::kernel
