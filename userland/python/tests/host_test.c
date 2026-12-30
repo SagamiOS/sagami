@@ -78,7 +78,9 @@ static int host_poll_interrupt(void* ctx) {
 }
 static double host_now(void* ctx) {
     (void)ctx;
-    return (double)time(NULL);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 static void host_sleep(void* ctx, int milliseconds) {
     (void)ctx;
@@ -705,6 +707,111 @@ int main(void) {
              "App().mainloop()\n"
              "print('done')\n",
              "panel hello True\ndone\n");
+
+
+    gui_event_count = 0;
+    run_case("PyQt6 main window and signals",
+             "import sys\n"
+             "from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject\n"
+             "from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget,\n"
+             "    QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,\n"
+             "    QCheckBox, QListWidget, QComboBox, QSpinBox, QSlider,\n"
+             "    QProgressBar, QMessageBox)\n"
+             "class Counter(QObject):\n"
+             "    changed = pyqtSignal(int)\n"
+             "    def __init__(self):\n"
+             "        super().__init__()\n"
+             "        self.value = 0\n"
+             "    def bump(self):\n"
+             "        self.value += 1\n"
+             "        self.changed.emit(self.value)\n"
+             "app = QApplication(sys.argv)\n"
+             "window = QMainWindow()\n"
+             "window.setWindowTitle('PyQt Counter')\n"
+             "window.resize(480, 360)\n"
+             "central = QWidget(window)\n"
+             "layout = QVBoxLayout(central)\n"
+             "label = QLabel('Count: 0', central)\n"
+             "label.setAlignment(Qt.AlignmentFlag.AlignCenter)\n"
+             "layout.addWidget(label)\n"
+             "edit = QLineEdit('sagami', central)\n"
+             "layout.addWidget(edit)\n"
+             "counter = Counter()\n"
+             "counter.changed.connect(lambda v: label.setText('Count: %d' % v))\n"
+             "button = QPushButton('Increment', central)\n"
+             "button.clicked.connect(counter.bump)\n"
+             "layout.addWidget(button)\n"
+             "check = QCheckBox('Enabled', central)\n"
+             "check.setChecked(True)\n"
+             "layout.addWidget(check)\n"
+             "items = QListWidget(central)\n"
+             "items.addItems(['alpha', 'beta'])\n"
+             "items.setCurrentRow(1)\n"
+             "layout.addWidget(items)\n"
+             "combo = QComboBox(central)\n"
+             "combo.addItems(['one', 'two'])\n"
+             "combo.setCurrentIndex(1)\n"
+             "layout.addWidget(combo)\n"
+             "spin = QSpinBox(central)\n"
+             "spin.setRange(0, 10)\n"
+             "spin.setValue(7)\n"
+             "layout.addWidget(spin)\n"
+             "bar = QProgressBar(central)\n"
+             "bar.setValue(40)\n"
+             "layout.addWidget(bar)\n"
+             "window.setCentralWidget(central)\n"
+             "window.menuBar().addMenu('File').addAction('Quit', app.quit)\n"
+             "window.statusBar().showMessage('ready')\n"
+             "window.show()\n"
+             "button.click()\n"
+             "button.click()\n"
+             "print(label.text(), edit.text(), check.isChecked())\n"
+             "print(items.currentItem().text(), combo.currentText(), spin.value(), bar.value())\n"
+             "print(window.windowTitle(), QMessageBox.StandardButton.Ok == 1024)\n"
+             "QTimer.singleShot(30, app.quit)\n"
+             "print('exec', app.exec())\n",
+             "Count: 2 sagami True\n"
+             "beta two 7 40\n"
+             "PyQt Counter True\n"
+             "exec 0\n");
+
+    gui_event_count = 0;
+    run_case("PyQt5 imports enums and dialog",
+             "import sys\n"
+             "from PyQt5.QtCore import Qt, QTimer, PYQT_VERSION_STR\n"
+             "from PyQt5.QtWidgets import *\n"
+             "app = QApplication(sys.argv)\n"
+             "window = QWidget()\n"
+             "window.setWindowTitle('PyQt5')\n"
+             "layout = QGridLayout(window)\n"
+             "layout.addWidget(QLabel('Name'), 0, 0)\n"
+             "edit = QLineEdit('qt5')\n"
+             "layout.addWidget(edit, 0, 1)\n"
+             "form = QFormLayout()\n"
+             "form.addRow('City', QLineEdit('Sagami'))\n"
+             "layout.addLayout(form, 1, 0, 1, 2)\n"
+             "table = QTableWidget(1, 2)\n"
+             "table.setHorizontalHeaderLabels(['A', 'B'])\n"
+             "table.setItem(0, 0, QTableWidgetItem('cell'))\n"
+             "layout.addWidget(table, 2, 0, 1, 2)\n"
+             "tabs = QTabWidget()\n"
+             "tabs.addTab(QLabel('first'), 'One')\n"
+             "tabs.addTab(QLabel('second'), 'Two')\n"
+             "tabs.setCurrentIndex(1)\n"
+             "layout.addWidget(tabs, 3, 0, 1, 2)\n"
+             "window.show()\n"
+             "print(PYQT_VERSION_STR, Qt.AlignCenter == 132, edit.text())\n"
+             "print(table.item(0, 0).text(), tabs.currentIndex(), tabs.tabText(1))\n"
+             "dialog = QDialog(window)\n"
+             "dialog.setWindowTitle('Dialog')\n"
+             "QTimer.singleShot(30, dialog.accept)\n"
+             "print('dialog', dialog.exec())\n"
+             "QTimer.singleShot(30, app.quit)\n"
+             "print('exec_', app.exec_())\n",
+             "5.15.0 True qt5\n"
+             "cell 1 Two\n"
+             "dialog 1\n"
+             "exec_ 0\n");
 
     run_case("os mutation and wall clock",
              "import os, time\n"
