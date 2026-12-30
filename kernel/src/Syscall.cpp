@@ -364,6 +364,13 @@ uintptr_t sysGetPid(SyscallRegisters&) {
     return current != nullptr ? current->pid : 1;
 }
 
+
+uintptr_t sysDup(SyscallRegisters& registers) {
+    File* file = kernelFdTable().duplicate(static_cast<uint32_t>(registers.rbx));
+    if (file == nullptr) return static_cast<uintptr_t>(-9);
+    return static_cast<uintptr_t>(kernelFdTable().install(file));
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -437,6 +444,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Dup)] = sysDup;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetPid)] = sysGetPid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Rename)] = sysRename;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Unlink)] = sysUnlink;
