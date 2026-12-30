@@ -328,6 +328,54 @@ File* createUptimeFile() {
     return &slot->file;
 }
 
+File* createCpuinfoFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) return nullptr;
+    char brand[49] {};
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    auto cpuid = [&](uint32_t leaf, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(0u));
+    };
+    cpuid(0x80000000u, eax, ebx, ecx, edx);
+    if (eax >= 0x80000004u) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(brand);
+        for (uint32_t leaf = 0; leaf < 3; ++leaf) {
+            cpuid(0x80000002u + leaf, words[leaf*4], words[leaf*4+1], words[leaf*4+2], words[leaf*4+3]);
+        }
+    } else {
+        cpuid(0, eax, ebx, ecx, edx);
+        uint32_t* words = reinterpret_cast<uint32_t*>(brand);
+        words[0] = ebx; words[1] = edx; words[2] = ecx;
+    }
+    for (uint32_t i = 0; i < 48; ++i) {
+        if (brand[i] != '\0' && (brand[i] < 32 || brand[i] > 126)) brand[i] = ' ';
+    }
+    cpuid(1, eax, ebx, ecx, edx);
+    uint32_t index = 0;
+    appendText(slot->content, index, sizeof(slot->content), "processor\t: 0\nmodel name\t: ");
+    appendText(slot->content, index, sizeof(slot->content), brand);
+    appendText(slot->content, index, sizeof(slot->content), "\ncpu family\t: ");
+    appendUint(slot->content, index, sizeof(slot->content), (eax >> 8) & 0xF);
+    appendText(slot->content, index, sizeof(slot->content), "\nmodel\t\t: ");
+    appendUint(slot->content, index, sizeof(slot->content), (eax >> 4) & 0xF);
+    appendText(slot->content, index, sizeof(slot->content), "\nstepping\t: ");
+    appendUint(slot->content, index, sizeof(slot->content), eax & 0xF);
+    appendText(slot->content, index, sizeof(slot->content), "\nflags\t\t:");
+    if (edx & (1u << 0)) appendText(slot->content, index, sizeof(slot->content), " fpu");
+    if (edx & (1u << 4)) appendText(slot->content, index, sizeof(slot->content), " tsc");
+    if (edx & (1u << 5)) appendText(slot->content, index, sizeof(slot->content), " msr");
+    if (edx & (1u << 6)) appendText(slot->content, index, sizeof(slot->content), " pae");
+    if (edx & (1u << 9)) appendText(slot->content, index, sizeof(slot->content), " apic");
+    if (edx & (1u << 25)) appendText(slot->content, index, sizeof(slot->content), " sse");
+    if (edx & (1u << 26)) appendText(slot->content, index, sizeof(slot->content), " sse2");
+    if (ecx & (1u << 0)) appendText(slot->content, index, sizeof(slot->content), " sse3");
+    if (ecx & (1u << 28)) appendText(slot->content, index, sizeof(slot->content), " avx");
+    if (ecx & (1u << 31)) appendText(slot->content, index, sizeof(slot->content), " hypervisor");
+    appendText(slot->content, index, sizeof(slot->content), "\n");
+    slot->length = index;
+    return &slot->file;
+}
+
 File* createMeminfoFile() {
     VirtualFileSlot* slot = allocateVirtualFileSlot();
     if (slot == nullptr) {
@@ -447,7 +495,7 @@ File* vfsOpen(const char* path, uint32_t) {
     if (stringEquals(path, "/dev/mixer")) {
         return createAudioFile();
     }
-    if (stringEquals(path, "/proc/net") || stringEquals(path, "/proc/uptime")) {
+    if (stringEquals(path, "/proc/net") || stringEquals(path, "/proc/uptime") || stringEquals(path, "/proc/cpuinfo")) {
         return createNetworkFile();
     }
 
@@ -459,6 +507,9 @@ File* vfsOpen(const char* path, uint32_t) {
 
     if (stringEquals(path, "/proc/uptime")) {
         return createUptimeFile();
+    }
+    if (stringEquals(path, "/proc/cpuinfo")) {
+        return createCpuinfoFile();
     }
     if (stringEquals(path, "/etc/motd")) {
         return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
@@ -617,7 +668,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};
     const char* home_names[] = {"local", "guest"};
-    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime"};
+    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo"};
     const char* iso_names[] = {"boot"};
     const char* iso_boot_names[] = {"grub", "sagami-os.elf"};
     const char* iso_boot_grub_names[] = {"grub.cfg"};
