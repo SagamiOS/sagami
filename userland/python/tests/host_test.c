@@ -106,6 +106,45 @@ static int host_list_dir(void* ctx, const char* path, char* buffer, int capacity
     return 0;
 }
 
+// Fake GUI window for tkinter cases: records the frame and replays
+// queued pointer/key events.
+static unsigned int gui_pixels[1280 * 800];
+static struct PyGuiEvent gui_events[128];
+static int gui_event_count;
+static int gui_event_index;
+static char gui_title[64];
+static int gui_open_count;
+
+static int host_gui_open(void* ctx, int width, int height, const char* title,
+                         unsigned int** pixels) {
+    (void)ctx;
+    (void)width;
+    (void)height;
+    *pixels = gui_pixels;
+    strncpy(gui_title, title, sizeof(gui_title) - 1);
+    gui_open_count++;
+    return 0;
+}
+static int host_gui_present(void* ctx) { (void)ctx; return 0; }
+static void host_gui_set_title(void* ctx, const char* title) {
+    (void)ctx;
+    strncpy(gui_title, title, sizeof(gui_title) - 1);
+}
+static void host_gui_close(void* ctx) { (void)ctx; }
+static int host_gui_poll(void* ctx, struct PyGuiEvent* event) {
+    (void)ctx;
+    if (gui_event_index >= gui_event_count) return 0;
+    *event = gui_events[gui_event_index++];
+    return 1;
+}
+static void gui_click(int x, int y) {
+    gui_events[gui_event_count++] = (struct PyGuiEvent){3, 0, x, y, 1};
+    gui_events[gui_event_count++] = (struct PyGuiEvent){3, 0, x, y, 0};
+}
+static void gui_key(int code) {
+    gui_events[gui_event_count++] = (struct PyGuiEvent){1, code, 0, 0, 0};
+}
+
 static struct PyPlatform platform = {
     .ctx = NULL,
     .write_text = host_write,
@@ -119,6 +158,11 @@ static struct PyPlatform platform = {
     .sleep_ms = host_sleep,
     .cwd = "/tmp",
     .list_dir = host_list_dir,
+    .gui_open = host_gui_open,
+    .gui_present = host_gui_present,
+    .gui_set_title = host_gui_set_title,
+    .gui_close = host_gui_close,
+    .gui_poll = host_gui_poll,
 };
 
 static int failures;
@@ -128,6 +172,7 @@ static void run_case(const char* name, const char* source, const char* expected)
     captured_len = 0;
     captured[0] = '\0';
     input_index = 0;
+    gui_event_index = 0;
     py_session_begin(&platform, "test.py", NULL, 0);
     printf("--- %s ---\n", name);
     int result = py_run_source(source, 0);
@@ -365,6 +410,76 @@ int main(void) {
              "0 0\n1 1\n2 2\n"
              "no break\n"
              "[[0, 1, 2], [3, 4, 5], [6, 7, 8]]\n");
+
+    // tkinter: click the button, type into the entry, quit via after.
+    gui_event_count = 0;
+    gui_click(200, 48);          // Increment button
+    gui_click(200, 48);          // again
+    gui_click(200, 95);          // entry (focus)
+    gui_key(23);                 // 'm' (Key ordinal: A=11)
+    gui_key(7);                  // Return
+    run_case("tkinter counter",
+             "import tkinter as tk\n"
+             "root = tk.Tk()\n"
+             "root.title('Counter')\n"
+             "root.geometry('400x300')\n"
+             "count = tk.IntVar(value=0)\n"
+             "tk.Label(root, textvariable=count).pack(pady=10)\n"
+             "def inc():\n"
+             "    count.set(count.get() + 1)\n"
+             "    print('count', count.get())\n"
+             "tk.Button(root, text='Increment', command=inc).pack()\n"
+             "entry = tk.Entry(root)\n"
+             "entry.insert(0, 'hello')\n"
+             "entry.pack(pady=10)\n"
+             "def on_return(event):\n"
+             "    print('entry', entry.get(), event.keysym)\n"
+             "entry.bind('<Return>', on_return)\n"
+             "root.after(50, root.destroy)\n"
+             "root.mainloop()\n"
+             "print('done')\n",
+             "count 1\ncount 2\nentry hellom Return\ndone\n");
+
+    gui_event_count = 0;
+    run_case("tkinter grid and widgets",
+             "from tkinter import *\n"
+             "root = Tk()\n"
+             "root.geometry('400x300')\n"
+             "Label(root, text='Name').grid(row=0, column=0, sticky='e')\n"
+             "e = Entry(root)\n"
+             "e.grid(row=0, column=1)\n"
+             "e.insert(END, 'sagami')\n"
+             "flag = IntVar(value=1)\n"
+             "Checkbutton(root, text='On', variable=flag).grid(row=1, column=1)\n"
+             "lb = Listbox(root, height=3)\n"
+             "for item in ['a', 'b', 'c']:\n"
+             "    lb.insert(END, item)\n"
+             "lb.selection_set(1)\n"
+             "lb.grid(row=2, column=1)\n"
+             "cv = Canvas(root, width=100, height=50, bg='white')\n"
+             "cv.create_rectangle(5, 5, 50, 40, fill='blue')\n"
+             "cv.create_oval(55, 5, 95, 40, fill='red')\n"
+             "cv.grid(row=3, column=1)\n"
+             "sc = Scale(root, from_=0, to=10)\n"
+             "sc.set(7)\n"
+             "sc.grid(row=4, column=1)\n"
+             "print(e.get(), flag.get(), lb.get(lb.curselection()[0]), sc.get())\n"
+             "root.after(20, root.destroy)\n"
+             "root.mainloop()\n"
+             "print('grid done')\n",
+             "sagami 1 b 7.0\ngrid done\n");
+
+    gui_event_count = 0;
+    gui_click(320, 196); // dialog OK button (400x300 frame, centered)
+    run_case("tkinter messagebox",
+             "import tkinter as tk\n"
+             "from tkinter import messagebox\n"
+             "root = tk.Tk()\n"
+             "root.geometry('400x300')\n"
+             "tk.Label(root, text='hi').pack()\n"
+             "print(messagebox.showinfo('Title', 'hello'))\n"
+             "root.destroy()\n",
+             "ok\n");
 
     run_error_case("name error", "print(undefined_name)\n",
                    "NameError: name 'undefined_name' is not defined");
