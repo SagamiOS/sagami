@@ -935,7 +935,7 @@ static void run_command(const char* line) {
             print("\n");
         }
     } else if (streq(line, "uname")) {
-        print("sagamios 0.1 i386\n");
+        print("sagamios 0.1 x86_64\n");
     } else if (streq(line, "date")) {
         command_date();
     } else if (streq(line, "pwd")) {
