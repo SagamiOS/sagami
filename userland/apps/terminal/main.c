@@ -926,8 +926,10 @@ static void run_command(const char* line) {
     } else if (streq(line, "echo") || starts_with(line, "echo ")) {
         const char* args = line + 4;
         args = skip_spaces(args);
-        print(args);
-        print("\n");
+        if (!echo_redirect(args)) {
+            print(args);
+            print("\n");
+        }
     } else if (streq(line, "uname")) {
         print("sagamios 0.1 i386\n");
     } else if (streq(line, "date")) {

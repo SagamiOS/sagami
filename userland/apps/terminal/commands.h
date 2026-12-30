@@ -28,6 +28,28 @@ __attribute__((unused)) static void split_two_args(const char* args, char* first
     copy_text(second, args + i, second_cap);
 }
 
+static int echo_redirect(const char* args) {
+    // Returns 1 when args contain "> path" or ">> path" and were handled.
+    int length = strlen_s(args);
+    for (int i = 0; i < length; ++i) {
+        if (args[i] != '>') continue;
+        int append = (i + 1 < length && args[i + 1] == '>');
+        const char* path_text = skip_spaces(args + i + (append ? 2 : 1));
+        if (*path_text == '\0') { print("echo: missing redirect target\n"); return 1; }
+        char path[64];
+        resolve_path(path_text, path, sizeof(path));
+        int fd = sagami_open(path, 0100 | (append ? 02000 : 01000));
+        if (fd < 0) { print("echo: cannot open redirect target (writable: /tmp)\n"); return 1; }
+        int text_end = i;
+        while (text_end > 0 && args[text_end - 1] == ' ') --text_end;
+        sagami_write(fd, args, text_end);
+        sagami_write(fd, "\n", 1);
+        sagami_close(fd);
+        return 1;
+    }
+    return 0;
+}
+
 static void command_hostname(void) {
     char buffer[64];
     if (read_whole_file("/etc/hostname", buffer, sizeof(buffer)) > 0) {
