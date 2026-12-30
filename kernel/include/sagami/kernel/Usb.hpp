@@ -45,7 +45,8 @@ struct UsbDeviceInfo {
     bool hid_mouse = false;
     bool hub = false;
     bool mass_storage = false;
-    bool cdc_acm = false;
+    bool cdc_acm = false; // CDC-ACM serial (FTDI sets serial only)
+    bool serial = false;  // any claimed USB serial device
     uint32_t storage_block_size = 0;  // mass storage only
     uint64_t storage_block_count = 0; // mass storage only
 };

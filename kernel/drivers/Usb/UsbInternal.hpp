@@ -24,7 +24,7 @@ enum class UsbClaim : uint8_t {
     HidMouse,
     Hub,
     MassStorage,
-    CdcAcm,
+    Serial,
 };
 
 struct UsbEndpoint {
@@ -91,7 +91,8 @@ struct UsbDevice {
     uint32_t storage_block_size = 0;
     uint64_t storage_block_count = 0;
 
-    // CDC-ACM state: receive ring filled by usbPoll().
+    // Serial (CDC-ACM / FTDI) state: receive ring filled by usbPoll().
+    bool serial_ftdi = false;
     uint8_t cdc_rx[kUsbCdcRxCapacity] = {};
     uint32_t cdc_rx_head = 0;
     uint32_t cdc_rx_tail = 0;
@@ -197,9 +198,9 @@ void usbHubPoll(UsbDevice& device);
 // UsbStorage.cpp
 bool usbStorageClaim(UsbDevice& device);
 
-// UsbCdc.cpp
-bool usbCdcClaim(UsbDevice& device);
-void usbCdcPoll(UsbDevice& device);
+// UsbSerial.cpp
+bool usbSerialClaim(UsbDevice& device);
+void usbSerialPoll(UsbDevice& device);
 
 // --- Host controllers -----------------------------------------------------
 // Each scans PCI for its own prog-if, registers every instance found,

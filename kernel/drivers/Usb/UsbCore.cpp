@@ -87,7 +87,8 @@ void fillInfo(const UsbDevice& device, UsbDeviceInfo& out) {
     out.hid_mouse = device.claim == UsbClaim::HidMouse;
     out.hub = device.claim == UsbClaim::Hub;
     out.mass_storage = device.claim == UsbClaim::MassStorage;
-    out.cdc_acm = device.claim == UsbClaim::CdcAcm;
+    out.serial = device.claim == UsbClaim::Serial;
+    out.cdc_acm = out.serial && !device.serial_ftdi;
     out.storage_block_size = device.storage_block_size;
     out.storage_block_count = device.storage_block_count;
 }
@@ -207,7 +208,14 @@ UsbClaim classify(UsbDevice& device, int32_t& interface_index) {
         }
         if (iface.class_code == 2 && iface.subclass == 2) { // CDC ACM
             interface_index = static_cast<int32_t>(i);
-            return UsbClaim::CdcAcm;
+            return UsbClaim::Serial;
+        }
+        if (device.vendor_id == 0x0403 && iface.class_code == 0xFF &&
+            (device.product_id == 0x6001 || device.product_id == 0x6010 ||
+             device.product_id == 0x6011 || device.product_id == 0x6014 ||
+             device.product_id == 0x6015)) { // FTDI FT232/FT2232/FT4232/FT-X
+            interface_index = static_cast<int32_t>(i);
+            return UsbClaim::Serial;
         }
         if (iface.class_code == 3 && iface.protocol == 1) {
             interface_index = static_cast<int32_t>(i);
@@ -228,7 +236,7 @@ void logUnclaimedInterfaces(const UsbDevice& device) {
         }
         const UsbInterface& iface = device.interfaces[i];
         // CDC data interfaces and hub companions are part of a claim.
-        if (device.claim == UsbClaim::CdcAcm && iface.class_code == 10) {
+        if (device.claim == UsbClaim::Serial && iface.class_code == 10) {
             continue;
         }
         usbLog("usb:   interface ");
@@ -593,8 +601,8 @@ int32_t usbEnumerate(int32_t controller_index, int32_t parent, uint8_t port,
     case UsbClaim::MassStorage:
         claimed = usbStorageClaim(device);
         break;
-    case UsbClaim::CdcAcm:
-        usbLogDevice(device, "CDC-ACM enumerated; serial driver is not implemented yet\n");
+    case UsbClaim::Serial:
+        claimed = usbSerialClaim(device);
         break;
     case UsbClaim::None:
         break;
@@ -710,6 +718,10 @@ uint32_t usbPoll() {
             usbHubPoll(device);
             continue;
         }
+        if (device.claim == UsbClaim::Serial) {
+            usbSerialPoll(device);
+            continue;
+        }
         if (device.claim == UsbClaim::HidKeyboard ||
             device.claim == UsbClaim::HidMouse) {
             UsbController* controller = usbControllerAt(device.controller);
@@ -783,7 +795,8 @@ bool uhciDeviceAt(uint32_t index, UhciDeviceInfo& out) {
             out.hid_mouse = device.claim == UsbClaim::HidMouse;
             out.hub = device.claim == UsbClaim::Hub;
             out.mass_storage = device.claim == UsbClaim::MassStorage;
-            out.cdc_acm = device.claim == UsbClaim::CdcAcm;
+            out.cdc_acm = device.claim == UsbClaim::Serial &&
+                          !device.serial_ftdi;
             return true;
         }
         --index;
