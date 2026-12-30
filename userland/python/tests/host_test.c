@@ -1,0 +1,397 @@
+// Host-side test for the SagamiOS Python subset interpreter.
+// Builds with the host C compiler and runs script cases, comparing
+// captured output with the expected text (same output CPython gives
+// for these programs). Run via run-host-test.sh.
+#define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../sagami_python.h"
+
+static char captured[65536];
+static int captured_len;
+static const char* input_lines[16];
+static int input_count;
+static int input_index;
+static FILE* open_files[32];
+
+static void host_write(void* ctx, const char* text, int length) {
+    (void)ctx;
+    if (captured_len + length < (int)sizeof(captured)) {
+        memcpy(captured + captured_len, text, length);
+        captured_len += length;
+        captured[captured_len] = '\0';
+    }
+    fwrite(text, 1, length, stdout);
+}
+
+static int host_read_line(void* ctx, char* buffer, int capacity) {
+    (void)ctx;
+    if (input_index >= input_count) return -1;
+    const char* line = input_lines[input_index++];
+    int length = (int)strlen(line);
+    if (length >= capacity) length = capacity - 1;
+    memcpy(buffer, line, length);
+    buffer[length] = '\0';
+    return length;
+}
+
+static int host_file_open(void* ctx, const char* path, int mode) {
+    (void)ctx;
+    const char* fopen_mode = mode == 1 ? "w" : mode == 2 ? "a" : "r";
+    FILE* file = fopen(path, fopen_mode);
+    if (file == NULL) return -1;
+    for (int i = 0; i < 32; ++i) {
+        if (open_files[i] == NULL) {
+            open_files[i] = file;
+            return i;
+        }
+    }
+    fclose(file);
+    return -1;
+}
+static int host_file_read(void* ctx, int handle, char* buffer, int capacity) {
+    (void)ctx;
+    if (handle < 0 || handle >= 32 || open_files[handle] == NULL) return -1;
+    return (int)fread(buffer, 1, capacity, open_files[handle]);
+}
+static int host_file_write(void* ctx, int handle, const char* text, int length) {
+    (void)ctx;
+    if (handle < 0 || handle >= 32 || open_files[handle] == NULL) return -1;
+    return (int)fwrite(text, 1, length, open_files[handle]);
+}
+static void host_file_close(void* ctx, int handle) {
+    (void)ctx;
+    if (handle >= 0 && handle < 32 && open_files[handle] != NULL) {
+        fclose(open_files[handle]);
+        open_files[handle] = NULL;
+    }
+}
+static int host_poll_interrupt(void* ctx) {
+    (void)ctx;
+    return 0;
+}
+static double host_now(void* ctx) {
+    (void)ctx;
+    return (double)time(NULL);
+}
+static void host_sleep(void* ctx, int milliseconds) {
+    (void)ctx;
+    struct timespec ts;
+    ts.tv_sec = milliseconds / 1000;
+    ts.tv_nsec = (milliseconds % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+static int host_list_dir(void* ctx, const char* path, char* buffer, int capacity) {
+    (void)ctx;
+    DIR* dir = opendir(path);
+    if (dir == NULL) return -1;
+    int pos = 0;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        int length = (int)strlen(entry->d_name);
+        if (pos + length + 2 >= capacity) break;
+        memcpy(buffer + pos, entry->d_name, length + 1);
+        pos += length + 1;
+    }
+    buffer[pos] = '\0';
+    closedir(dir);
+    return 0;
+}
+
+static struct PyPlatform platform = {
+    .ctx = NULL,
+    .write_text = host_write,
+    .read_line = host_read_line,
+    .file_open = host_file_open,
+    .file_read = host_file_read,
+    .file_write = host_file_write,
+    .file_close = host_file_close,
+    .poll_interrupt = host_poll_interrupt,
+    .now_seconds = host_now,
+    .sleep_ms = host_sleep,
+    .cwd = "/tmp",
+    .list_dir = host_list_dir,
+};
+
+static int failures;
+static int checks;
+
+static void run_case(const char* name, const char* source, const char* expected) {
+    captured_len = 0;
+    captured[0] = '\0';
+    input_index = 0;
+    py_session_begin(&platform, "test.py", NULL, 0);
+    printf("--- %s ---\n", name);
+    int result = py_run_source(source, 0);
+    checks++;
+    if (result != 0) {
+        printf("FAIL %s: interpreter returned %d\n", name, result);
+        failures++;
+        return;
+    }
+    if (strcmp(captured, expected) != 0) {
+        printf("FAIL %s:\n  expected: [%s]\n  actual:   [%s]\n", name, expected,
+               captured);
+        failures++;
+    } else {
+        printf("ok %s\n", name);
+    }
+}
+
+static void run_error_case(const char* name, const char* source,
+                           const char* expected_fragment) {
+    captured_len = 0;
+    captured[0] = '\0';
+    input_index = 0;
+    py_session_begin(&platform, "test.py", NULL, 0);
+    printf("--- %s ---\n", name);
+    int result = py_run_source(source, 0);
+    checks++;
+    if (result == 0 || strstr(captured, expected_fragment) == NULL) {
+        printf("FAIL %s: result=%d output=[%s], wanted fragment [%s]\n", name,
+               result, captured, expected_fragment);
+        failures++;
+    } else {
+        printf("ok %s\n", name);
+    }
+}
+
+int main(void) {
+    run_case("hello and arithmetic",
+             "print('hello, sagami')\n"
+             "x = 6\n"
+             "y = 7\n"
+             "print(x * y, x + y, y - x, y / x, y // x, y % x, x ** 2)\n"
+             "print(1 + 2 * 3, (1 + 2) * 3, -2 ** 2, 2 ** 3 ** 2)\n"
+             "print(10 / 4, 1 / 3, 0.1 + 0.2)\n",
+             "hello, sagami\n"
+             "42 13 1 1.1666666666666667 1 1 36\n"
+             "7 9 -4 512\n"
+             "2.5 0.3333333333333333 0.30000000000000004\n");
+
+    run_case("variables and strings",
+             "name = 'Sagami'\n"
+             "print(name.upper(), name.lower(), len(name))\n"
+             "print(name[0], name[-1], name[1:4], name[::-1])\n"
+             "print('ab' * 3, 'a' + 'b', f'{name} OS {1 + 1}')\n"
+             "words = 'the quick brown fox'.split()\n"
+             "print(words, '-'.join(words))\n"
+             "print('  pad  '.strip(), 'hello'.replace('l', 'L'))\n"
+             "print('abc'.startswith('a'), 'x' in 'xyz', '%s=%d' % ('n', 5))\n"
+             "print('{} and {1} and {who}'.format('a', 'b', who='c'))\n",
+             "SAGAMI sagami 6\n"
+             "S i aga imagaS\n"
+             "ababab ab Sagami OS 2\n"
+             "['the', 'quick', 'brown', 'fox'] the-quick-brown-fox\n"
+             "pad heLLo\n"
+             "True True n=5\n"
+             "a and b and c\n");
+
+    run_case("if for while",
+             "total = 0\n"
+             "for i in range(1, 11):\n"
+             "    if i % 2 == 0:\n"
+             "        total += i\n"
+             "    elif i == 5:\n"
+             "        total += 100\n"
+             "    else:\n"
+             "        pass\n"
+             "print(total)\n"
+             "n = 0\n"
+             "while n < 5:\n"
+             "    n += 1\n"
+             "    if n == 3:\n"
+             "        continue\n"
+             "    print(n, end=' ')\n"
+             "print()\n"
+             "for ch in 'abc':\n"
+             "    print(ch, end='.')\n"
+             "print()\n",
+             "130\n"
+             "1 2 4 5 \n"
+             "a.b.c.\n");
+
+    run_case("functions and recursion",
+             "def fib(n):\n"
+             "    if n < 2:\n"
+             "        return n\n"
+             "    return fib(n - 1) + fib(n - 2)\n"
+             "print([fib(i) for i in range(10)])\n"
+             "def greet(name, greeting='hello'):\n"
+             "    return f'{greeting}, {name}!'\n"
+             "print(greet('world'), greet('os', greeting='hi'))\n"
+             "def total(*args, **kwargs):\n"
+             "    return sum(args) + kwargs.get('bonus', 0)\n"
+             "print(total(1, 2, 3, bonus=10))\n"
+             "square = lambda x: x * x\n"
+             "print(square(9), list(map(square, [1, 2, 3])))\n"
+             "counter = 0\n"
+             "def bump():\n"
+             "    global counter\n"
+             "    counter += 1\n"
+             "bump(); bump()\n"
+             "print(counter)\n",
+             "[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]\n"
+             "hello, world! hi, os!\n"
+             "16\n"
+             "81 [1, 4, 9]\n"
+             "2\n");
+
+    run_case("lists dicts sets tuples",
+             "xs = [3, 1, 4, 1, 5]\n"
+             "xs.append(9)\n"
+             "xs.sort()\n"
+             "print(xs, xs.pop(), len(xs), sum(xs), min(xs), max(xs))\n"
+             "print([x * x for x in xs if x > 2])\n"
+             "print(sorted(['bb', 'a', 'ccc'], key=len))\n"
+             "d = {'a': 1, 'b': 2}\n"
+             "d['c'] = 3\n"
+             "print(d, d.get('z', -1), list(d.keys()))\n"
+             "for k, v in d.items():\n"
+             "    print(k, v)\n"
+             "print({1, 2, 2, 3}, {1, 2} | {2, 3}, {1, 2} & {2, 3})\n"
+             "a, b = 1, 2\n"
+             "a, b = b, a\n"
+             "print(a, b)\n"
+             "print(list(enumerate('ab')), list(zip([1, 2], 'xy')))\n",
+             "[1, 1, 3, 4, 5] 9 5 14 1 5\n"
+             "[9, 16, 25]\n"
+             "['a', 'bb', 'ccc']\n"
+             "{'a': 1, 'b': 2, 'c': 3} -1 ['a', 'b', 'c']\n"
+             "a 1\n"
+             "b 2\n"
+             "c 3\n"
+             "{1, 2, 3} {1, 2, 3} {2}\n"
+             "2 1\n"
+             "[(0, 'a'), (1, 'b')] [(1, 'x'), (2, 'y')]\n");
+
+    run_case("comparisons and logic",
+             "print(1 < 2 < 3, 3 <= 3, 'a' < 'b', [1, 2] == [1, 2])\n"
+             "print(True and False, True or False, not False)\n"
+             "print(0 or 'fallback', 5 and 6, None is None)\n"
+             "x = 10\n"
+             "print('big' if x > 5 else 'small')\n"
+             "print(5 in [1, 5], 'k' in {'k': 1}, 9 not in range(5))\n",
+             "True True True True\n"
+             "False True True\n"
+             "fallback 6 True\n"
+             "big\n"
+             "True True True\n");
+
+    run_case("try except and modules",
+             "import math\n"
+             "print(math.sqrt(144), math.floor(3.7), math.ceil(3.2), math.pi > 3.14)\n"
+             "print(math.gcd(12, 18), math.factorial(5))\n"
+             "from math import sqrt\n"
+             "print(sqrt(2) > 1.41)\n"
+             "try:\n"
+             "    x = 1 / 0\n"
+             "except ZeroDivisionError as e:\n"
+             "    print('caught', e)\n"
+             "finally:\n"
+             "    print('finally')\n"
+             "import sys\n"
+             "print(sys.platform, sys.argv[0])\n"
+             "import random\n"
+             "random.seed(42)\n"
+             "print(1 <= random.randint(1, 6) <= 6)\n",
+             "12.0 3 4 True\n"
+             "6 120\n"
+             "True\n"
+             "caught ZeroDivisionError: float division by zero\n"
+             "finally\n"
+             "sagamios test.py\n"
+             "True\n");
+
+    run_case("conversions and misc builtins",
+             "print(int('42'), int('ff', 16), float('2.5'), str(99), bool(0))\n"
+             "print(abs(-3), round(2.5), round(3.5), round(3.14159, 2))\n"
+             "print(chr(65), ord('A'), hex(255), bin(5), oct(8))\n"
+             "print(type(1), type('s'), isinstance(1, int), isinstance('s', (int, str)))\n"
+             "print(divmod(17, 5), pow(2, 10), pow(2, 10, 100))\n"
+             "print(any([0, 1]), all([1, 2]), repr('a\\nb'))\n"
+             "print(format(3.14159, '.2f'), f'{255:04x}', f'{42:>5}')\n",
+             "42 255 2.5 99 False\n"
+             "3 2 4 3.14\n"
+             "A 65 0xff 0b101 0o10\n"
+             "<class 'int'> <class 'str'> True True\n"
+             "(3, 2) 1024 24\n"
+             "True True 'a\\nb'\n"
+             "3.14 00ff    42\n");
+
+    input_lines[0] = "Sagami";
+    input_lines[1] = "21";
+    input_count = 2;
+    run_case("input",
+             "name = input('name? ')\n"
+             "age = int(input('age? '))\n"
+             "print(name, age + 1)\n",
+             "name? age? Sagami 22\n");
+    input_count = 0;
+
+    run_case("file io",
+             "f = open('/tmp/sagami_python_host_test.txt', 'w')\n"
+             "f.write('line one\\nline two\\n')\n"
+             "f.close()\n"
+             "with open('/tmp/sagami_python_host_test.txt') as f:\n"
+             "    print(f.read())\n"
+             "with open('/tmp/sagami_python_host_test.txt') as f:\n"
+             "    for line in f:\n"
+             "        print(line.strip().upper())\n",
+             "line one\nline two\n"
+             "\n"
+             "LINE ONE\nLINE TWO\n");
+
+    run_case("nested loops and break else",
+             "for i in range(3):\n"
+             "    for j in range(3):\n"
+             "        if i == j:\n"
+             "            print(i, j)\n"
+             "for i in range(5):\n"
+             "    if i == 10:\n"
+             "        break\n"
+             "else:\n"
+             "    print('no break')\n"
+             "grid = [[r * 3 + c for c in range(3)] for r in range(3)]\n"
+             "print(grid)\n",
+             "0 0\n1 1\n2 2\n"
+             "no break\n"
+             "[[0, 1, 2], [3, 4, 5], [6, 7, 8]]\n");
+
+    run_error_case("name error", "print(undefined_name)\n",
+                   "NameError: name 'undefined_name' is not defined");
+    run_error_case("index error", "xs = [1]\nprint(xs[5])\n",
+                   "IndexError: index out of range");
+    run_error_case("key error", "d = {}\nprint(d['x'])\n", "KeyError: 'x'");
+    run_error_case("type error", "print(1 + 'a')\n", "TypeError");
+    run_error_case("syntax error", "def broken(:\n", "SyntaxError");
+    run_error_case("class unsupported", "class Foo:\n    pass\n",
+                   "class definitions are not supported");
+    run_error_case("module not found", "import nonexistent_module_xyz\n",
+                   "ModuleNotFoundError");
+
+    // REPL echo behaviour.
+    captured_len = 0;
+    captured[0] = '\0';
+    py_session_begin(&platform, "", NULL, 0);
+    printf("--- repl echo ---\n");
+    checks++;
+    int repl_result = py_run_source("1 + 2\nx = 5\nx * 3\nprint(x)\nNone\n", 1);
+    if (repl_result != 0 || strcmp(captured, "3\n15\n5\n") != 0) {
+        printf("FAIL repl echo: result=%d output=[%s]\n", repl_result, captured);
+        failures++;
+    } else {
+        printf("ok repl echo\n");
+    }
+
+    printf("\n%d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}
