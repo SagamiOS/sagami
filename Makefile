@@ -82,6 +82,7 @@ endif
 
 KERNEL_ASM_SOURCES := \
 	kernel/arch/x86/boot.S \
+	kernel/arch/x86/ap_trampoline.S \
 	kernel/arch/x86/gdt_load.S \
 	kernel/arch/x86/interrupts.S \
 	kernel/arch/x86/syscall.S \
@@ -92,8 +93,14 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Acpi.cpp \
 	kernel/src/Apic.cpp \
 	kernel/src/BootInfo.cpp \
+	kernel/src/BootModule.cpp \
 	kernel/src/Desktop.cpp \
+	kernel/src/DesktopApps.cpp \
+	kernel/src/DesktopInput.cpp \
 	kernel/src/DesktopLoop.cpp \
+	kernel/src/DesktopRender.cpp \
+	kernel/src/DesktopTerminal.cpp \
+	kernel/src/DesktopWindows.cpp \
 	kernel/src/DirtyRegion.cpp \
 	kernel/src/DisplayDevice.cpp \
 	kernel/src/ElfLoader.cpp \
@@ -116,8 +123,8 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Rtc.cpp \
 	kernel/src/Scheduler.cpp \
 	kernel/src/Serial.cpp \
+	kernel/src/Smp.cpp \
 	kernel/src/Syscall.cpp \
-	kernel/src/UsbHci.cpp \
 	kernel/src/UserAccess.cpp \
 	kernel/src/UserMode.cpp \
 	kernel/src/UserModeTest.cpp \
@@ -137,7 +144,10 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Network/Socket.cpp \
 	kernel/drivers/Storage/Ata.cpp \
 	kernel/drivers/Storage/Fat32.cpp \
-	kernel/drivers/Video/Bga.cpp
+	kernel/drivers/Video/Bga.cpp \
+	kernel/drivers/Usb/Uhci.cpp \
+	kernel/drivers/Storage/Ahci.cpp \
+	kernel/drivers/Audio/Hda.cpp
 
 OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(notdir $(KERNEL_ASM_SOURCES))) \
@@ -148,7 +158,7 @@ OBJS := \
 	$(INIT_ELF_OBJ)
 
 vpath %.S kernel/arch/x86
-vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video
+vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video kernel/drivers/Usb kernel/drivers/Audio
 
 .PHONY: all iso run-qemu run-qemu-uefi test-qemu clean
 
@@ -221,8 +231,16 @@ $(USERLAND_BUILD_DIR)/start.o: userland/lib/start.S | $(USERLAND_BUILD_DIR)
 $(USERLAND_BUILD_DIR)/main.o: $(USER_MAIN_DEPS) | $(USERLAND_BUILD_DIR)
 	$(CC) $(CFLAGS) -Iuserland/lib -c $(USER_MAIN_SOURCE) -o $@
 
+ifeq ($(USER_PROGRAM),doom)
+# DOOM is ~90 translation units; its own Makefile builds doom.elf.
+# Sources are fetched (GPL, not vendored): userland/doom/README.md.
+$(INIT_ELF):
+	./userland/doom/fetch-doomgeneric.sh
+	$(MAKE) -C userland/doom
+else
 $(INIT_ELF): $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o $(USER_LINKER_SCRIPT) Makefile
 	ld -m elf_x86_64 -z max-page-size=0x1000 -T $(USER_LINKER_SCRIPT) -nostdlib $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o -o $@
+endif
 
 $(INIT_ELF_OBJ): $(INIT_ELF) | $(BUILD_DIR)
 	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 $(INIT_ELF) $@
@@ -248,6 +266,12 @@ $(ISO): $(KERNEL) grub/grub.cfg
 	mkdir -p $(ISO_DIR)/boot/grub
 	cp $(KERNEL) $(ISO_DIR)/boot/sagami-os.elf
 	cp grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
+	@if [ -n "$(DOOM_WAD)" ]; then \
+		test -f "$(DOOM_WAD)" || { echo "DOOM_WAD not found: $(DOOM_WAD)"; exit 1; }; \
+		cp "$(DOOM_WAD)" $(ISO_DIR)/boot/doom.wad; \
+		printf '\nmenuentry "SagamiOS (DOOM)" {\n    set gfxmode=auto\n    set gfxpayload=keep\n    multiboot2 /boot/sagami-os.elf\n    module2 /boot/doom.wad doom.wad\n    boot\n}\n' >> $(ISO_DIR)/boot/grub/grub.cfg; \
+		sed -i 's/set default=0/set default=1/' $(ISO_DIR)/boot/grub/grub.cfg; \
+	fi
 	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_DIR)
 
 clean:

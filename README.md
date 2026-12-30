@@ -22,6 +22,11 @@ the kernel.
 - Userland ELF loading with a small shell
 - Basic virtual filesystem and device entries
 - RTC-backed date/time display
+- SMP application-processor startup (APs park; scheduler is BSP-only)
+- SMEP/SMAP with stac/clac user-copy windows where the CPU supports them
+- UHCI USB boot keyboard/mouse, AHCI SATA disk read/write, HD Audio
+  output (48 kHz s16 stereo) drivers, all polling-based
+- DOOM (doomgeneric) as a userland program; see `userland/doom/`
 
 ## Repository Layout
 
@@ -158,6 +163,23 @@ sysinfo    show system summary
 reboot     reboot the system
 whoami     show current user
 ```
+
+## DOOM
+
+DOOM runs as the embedded userland program with a WAD supplied as a
+Multiboot2 module. No WAD is bundled: use Freedoom (freely licensed)
+or your own IWAD.
+
+```sh
+make USER_PROGRAM=doom DOOM_WAD=/path/to/freedoom1.wad iso
+make run-qemu
+```
+
+The first build fetches the doomgeneric sources (GPL-2.0-or-later,
+not vendored in this Apache-2.0 tree) into `build/doomgeneric/`.
+See `userland/doom/README.md` for licensing and controls. Verified
+in QEMU with Freedoom Phase 1 reaching gameplay; sound and
+savegames are not wired up yet.
 
 ## Clean
 

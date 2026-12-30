@@ -1,6 +1,9 @@
 #include "sagami/kernel/DesktopLoop.hpp"
 
 #include "sagami/kernel/Apic.hpp"
+#include "sagami/kernel/Audio.hpp"
+#include "sagami/kernel/Hda.hpp"
+#include "sagami/kernel/Uhci.hpp"
 #include "sagami/kernel/Bga.hpp"
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/DirtyRegion.hpp"
@@ -98,6 +101,9 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
     initializeIdt();
     initializeSyscalls();
     initializeVfs();
+    if (hdaAvailable()) {
+        registerAudioSink("hda", 48000);
+    }
     initializeScheduler();
     kernelFdTable().initializeStandardFiles();
 
@@ -133,6 +139,19 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
         const uint32_t tick = static_cast<uint32_t>(timerTicks());
         desktop.setAnimationTick(tick);
 
+        uhciPoll();
+        if (hdaAvailable()) {
+            hdaPoll();
+            uint8_t audio_buffer[4096];
+            const uint32_t writable = hdaWritableBytes();
+            const uint32_t chunk = writable < sizeof(audio_buffer) ? writable : static_cast<uint32_t>(sizeof(audio_buffer));
+            if (chunk >= 4) {
+                const uint32_t produced = audioRequestSamples(audio_buffer, chunk);
+                if (produced > 0) {
+                    hdaPlaySamples(audio_buffer, produced);
+                }
+            }
+        }
         InputEvent event;
         while (inputQueue().pop(event)) {
             if (event.type == InputEventType::Key) {

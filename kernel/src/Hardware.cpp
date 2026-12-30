@@ -1,6 +1,9 @@
 #include "sagami/kernel/Hardware.hpp"
 
+#include "sagami/kernel/Ahci.hpp"
+#include "sagami/kernel/Hda.hpp"
 #include "sagami/kernel/Serial.hpp"
+#include "sagami/kernel/Uhci.hpp"
 
 namespace sagami::kernel {
 namespace {
@@ -66,6 +69,7 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         } else if (pci.subclass == 0x06 && pci.prog_if == 0x01) {
             device.driver = "ahci";
             device.description = "AHCI SATA storage controller";
+            device.supported = ahciAvailable();
         } else if (pci.subclass == 0x06) {
             device.driver = "sata";
             device.description = "SATA storage controller";
@@ -100,6 +104,7 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         if (pci.subclass == 0x03) {
             device.driver = "hda";
             device.description = "High Definition Audio controller";
+            device.supported = hdaAvailable();
         } else if (pci.subclass == 0x01) {
             device.driver = "audio";
             device.description = "Multimedia audio controller";
@@ -121,6 +126,7 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
                             pci.prog_if == 0x10 ? "ohci" :
                             pci.prog_if == 0x00 ? "uhci" : "usb";
             device.description = usbControllerName(pci.prog_if);
+            device.supported = pci.prog_if == 0x00 && uhciAvailable();
         }
         break;
     default:
