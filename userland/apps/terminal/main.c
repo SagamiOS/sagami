@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  df          show filesystem usage\n");
     print("  dirname p   strip last component\n");
     print("  basename p  strip directory part\n");
     print("  rev text    reverse text\n");
@@ -992,6 +993,8 @@ static void run_command(const char* line) {
         command_basename(line + 8);
     } else if (streq(line, "dirname") || starts_with(line, "dirname ")) {
         command_dirname(line + 7);
+    } else if (streq(line, "df")) {
+        command_df();
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

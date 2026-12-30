@@ -211,3 +211,17 @@ static void command_dirname(const char* args) {
     printn(args, last_slash);
     print("\n");
 }
+
+static void command_df(void) {
+    struct sagami_system_info info;
+    sagami_system_info(&info);
+    print("Filesystem     1K-blocks    Used Available Use% Mounted on\n");
+    print("rootfs           ");
+    print_uint(info.total_memory_kib);
+    print("   ");
+    print_uint(info.used_memory_kib);
+    print("   ");
+    print_uint(info.total_memory_kib > info.used_memory_kib ? info.total_memory_kib - info.used_memory_kib : 0);
+    print("   - / (memory)\n");
+    print("tmpfs                256       0       256   0% /tmp\n");
+}
