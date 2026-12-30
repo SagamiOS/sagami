@@ -16,6 +16,7 @@ enum class WindowKind {
     TaskManager,
     Minesweeper,
     Paint,
+    Doom,
 };
 
 struct WindowModel {
@@ -87,6 +88,11 @@ public:
     [[nodiscard]] bool selectingRegion() const;
     bool consumeVideoModeRequest(uint32_t& width, uint32_t& height, uint32_t& bpp);
     void requestForceRender();
+    // Client window (DOOM): opened on the first submitted frame,
+    // keys are routed to the client while it is focused.
+    void showClientWindow();
+    [[nodiscard]] bool clientWindowFocused() const;
+    [[nodiscard]] Rect clientWindowDamageRect() const;
 
 private:
     enum class AppTheme : uint8_t {
@@ -123,6 +129,7 @@ private:
     void drawAbout(Framebuffer& framebuffer, const WindowModel& window);
     void drawTaskManager(Framebuffer& framebuffer, const WindowModel& window);
     void drawPaint(Framebuffer& framebuffer, const WindowModel& window);
+    void drawDoom(Framebuffer& framebuffer, const WindowModel& window);
     void drawMinesweeper(Framebuffer& framebuffer, const WindowModel& window);
     void drawDesktopIcons(Framebuffer& framebuffer);
     void drawTaskbar(Framebuffer& framebuffer);
@@ -168,7 +175,7 @@ private:
     int32_t cursor_y_ = 0;
     int32_t cursor_target_x_ = 0;
     int32_t cursor_target_y_ = 0;
-    static constexpr uint32_t window_count = 7;
+    static constexpr uint32_t window_count = 8;
     WindowModel windows_[window_count];
     uint32_t terminal_col_offset_ = 0;
     uint32_t terminal_row_offset_ = 0;

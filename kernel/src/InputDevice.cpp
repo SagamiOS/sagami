@@ -15,7 +15,7 @@ int32_t inputRead(File&, char* buffer, uint32_t length) {
     }
 
     InputEvent event;
-    if (!inputQueue().pop(event)) {
+    if (!userInputQueue().pop(event)) {
         return -11; // EAGAIN
     }
 
@@ -41,7 +41,7 @@ int32_t inputRead(File&, char* buffer, uint32_t length) {
 }
 
 uint32_t inputPoll(File&) {
-    return inputQueue().hasEvents() ? kPollIn : 0;
+    return userInputQueue().hasEvents() ? kPollIn : 0;
 }
 
 const FileOps g_input_ops {

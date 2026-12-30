@@ -33,5 +33,9 @@ private:
 };
 
 InputQueue& inputQueue();
+// Events routed to the focused userland client (/dev/input/event0),
+// kept separate so the desktop loop and the client do not race for
+// the same queue.
+InputQueue& userInputQueue();
 
 } // namespace sagami::kernel

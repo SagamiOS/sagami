@@ -28,6 +28,8 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
           WindowModel {{200, 120, 420, 270}, {200, 120, 420, 270}, {}, 0, "System Monitor", WindowKind::TaskManager, false, false, false, false},
           WindowModel {{250, 150, 320, 280}, {250, 150, 320, 280}, {}, 0, "Minesweeper", WindowKind::Minesweeper, false, false, false, false},
           WindowModel {{180, 100, 480, 280}, {180, 100, 480, 280}, {}, 0, "Paint", WindowKind::Paint, false, false, false, false},
+          // Client area fits DOOM's native 640x400 frame.
+          WindowModel {{186, 110, 652, 446}, {186, 110, 652, 446}, {}, 0, "DOOM", WindowKind::Doom, false, false, false, false},
       } {
     clearTerminal();
 }
@@ -152,7 +154,12 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                 focusWindow(static_cast<uint32_t>(i));
                 scene_dirty = true;
 
-                if (target == HitTarget::ButtonClose) {
+                if (target == HitTarget::ButtonClose &&
+                    windows_[window_count - 1].kind == WindowKind::Doom) {
+                    // The client keeps running; minimize so the
+                    // taskbar entry can bring the window back.
+                    minimizeWindow(windows_[window_count - 1]);
+                } else if (target == HitTarget::ButtonClose) {
                     beginCloseAnimation(windows_[window_count - 1]);
                 } else if (target == HitTarget::ButtonMinimize) {
                     minimizeWindow(windows_[window_count - 1]);
@@ -532,6 +539,28 @@ bool Desktop::consumeVideoModeRequest(uint32_t& width, uint32_t& height, uint32_
 
 void Desktop::requestForceRender() {
     requestRender(fullScreenDamageRect());
+}
+
+void Desktop::showClientWindow() {
+    const int32_t index = findWindowByKind(WindowKind::Doom);
+    if (index < 0 || windows_[index].visible) {
+        return;
+    }
+    focusWindowByKind(WindowKind::Doom);
+    requestRender(fullScreenDamageRect());
+}
+
+bool Desktop::clientWindowFocused() const {
+    const int32_t index = findWindowByKind(WindowKind::Doom);
+    return index >= 0 && windows_[index].visible && windows_[index].focused;
+}
+
+Rect Desktop::clientWindowDamageRect() const {
+    const int32_t index = findWindowByKind(WindowKind::Doom);
+    if (index < 0 || !windows_[index].visible || windows_[index].minimized) {
+        return {0, 0, 0, 0};
+    }
+    return windowDamageRect(windows_[index].frame);
 }
 
 

@@ -131,6 +131,7 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
     uint32_t last_caret_tick = last_render_tick;
     uint32_t last_bga_watch_tick = last_render_tick;
     bool dirty = false;
+    uint32_t last_client_sequence = 0;
     DirtyRegion dirty_region;
     dirty_region.reset(framebuffer.width(), framebuffer.height());
     asm volatile("sti");
@@ -155,11 +156,28 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
         InputEvent event;
         while (inputQueue().pop(event)) {
             if (event.type == InputEventType::Key) {
-                desktop.handleKey(event.key);
+                if (desktop.clientWindowFocused()) {
+                    userInputQueue().push(event);
+                } else {
+                    desktop.handleKey(event.key);
+                }
             } else if (event.type == InputEventType::Mouse) {
                 if (desktop.handleMouse(event.mouse.dx, event.mouse.dy, event.mouse.wheel, event.mouse.left, event.mouse.right)) {
                     dirty = true;
                 }
+            }
+        }
+
+        const uint32_t client_sequence = displayClientFrameSequence();
+        if (client_sequence != last_client_sequence) {
+            if (last_client_sequence == 0) {
+                desktop.showClientWindow();
+            }
+            last_client_sequence = client_sequence;
+            const Rect client_damage = desktop.clientWindowDamageRect();
+            if (client_damage.width > 0 && client_damage.height > 0) {
+                dirty = true;
+                dirty_region.add(client_damage);
             }
         }
 

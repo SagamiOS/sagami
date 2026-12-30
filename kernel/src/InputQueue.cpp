@@ -4,6 +4,7 @@ namespace sagami::kernel {
 
 namespace {
 InputQueue g_input_queue;
+InputQueue g_user_input_queue;
 }
 
 bool InputQueue::push(const InputEvent& event) {
@@ -33,6 +34,10 @@ bool InputQueue::hasEvents() const {
 
 InputQueue& inputQueue() {
     return g_input_queue;
+}
+
+InputQueue& userInputQueue() {
+    return g_user_input_queue;
 }
 
 } // namespace sagami::kernel

@@ -1,5 +1,6 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/DesktopInternal.hpp"
+#include "sagami/kernel/DisplayDevice.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
@@ -146,7 +147,47 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
         drawMinesweeper(framebuffer, rendered_window);
     } else if (rendered_window.kind == WindowKind::Paint) {
         drawPaint(framebuffer, rendered_window);
+    } else if (rendered_window.kind == WindowKind::Doom) {
+        drawDoom(framebuffer, rendered_window);
     }
+}
+
+void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
+    const Rect content {
+        window.frame.x + 6,
+        window.frame.y + kTitlebarHeight,
+        window.frame.width - 12,
+        window.frame.height - kTitlebarHeight - 6,
+    };
+    if (content.width <= 0 || content.height <= 0) {
+        return;
+    }
+    framebuffer.fillRect(content, {0, 0, 0, 255});
+
+    DisplayClientFrame frame;
+    if (!displayClientFrame(frame)) {
+        BitmapFont font;
+        font.drawText(framebuffer, content.x + 12, content.y + 12,
+                      "Waiting for DOOM...", {220, 220, 220, 255});
+        return;
+    }
+    // Fit the client frame into the content area, keeping aspect.
+    int32_t out_width = content.width;
+    int32_t out_height = static_cast<int32_t>(
+        static_cast<uint32_t>(content.width) * frame.height / frame.width);
+    if (out_height > content.height) {
+        out_height = content.height;
+        out_width = static_cast<int32_t>(
+            static_cast<uint32_t>(content.height) * frame.width / frame.height);
+    }
+    const Rect destination {
+        content.x + (content.width - out_width) / 2,
+        content.y + (content.height - out_height) / 2,
+        out_width,
+        out_height,
+    };
+    const BitmapSprite sprite {frame.width, frame.height, frame.pixels, false};
+    framebuffer.drawSpriteScaled(sprite, destination);
 }
 
 void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowModel& window) {
