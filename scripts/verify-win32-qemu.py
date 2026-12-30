@@ -67,10 +67,31 @@ PLANS = {
     # NO-EXIT with the typed screenshot as the evidence.
     "notepad": [("wait", 2.0), ("click", 215, 154), ("wait", 1.0),
                 ("shot", "menu"), ("click", 215, 154), ("wait", 0.5),
+                ("click", 300, 200), ("wait", 0.5),
                 ("keys", "hello sagami"), ("key", "ret"),
-                ("keys", "notepad works"), ("wait", 1.0),
-                ("regs",), ("wait", 1.0), ("regs",),
-                ("shot", "typed")],
+                ("keys", "notepad works"), ("wait", 0.5),
+                ("shot", "typed"),
+                # Clipboard: select all, copy, go to end, paste.
+                ("key", "ctrl-a"), ("key", "ctrl-c"),
+                ("key", "right"), ("key", "ret"), ("key", "ctrl-v"),
+                ("wait", 0.5), ("shot", "clipboard"),
+                # Multiline scroll: type past the visible area.
+                ("key", "ctrl-end")] +
+               [item for n in range(1, 21)
+                for item in (("key", "ret"), ("keys", "line"))] +
+               [("wait", 0.5), ("shot", "scroll"),
+                # Save through the file dialog (Ctrl+S).
+                ("key", "ctrl-s"), ("wait", 1.0),
+                ("shot", "save-dialog"),
+                ("keys", "sagami-note.txt"), ("wait", 0.5),
+                ("key", "ret"), ("wait", 1.0), ("shot", "saved"),
+                # Reopen the saved file through Ctrl+O (unmodified,
+                # so no save-changes prompt): content must return.
+                ("key", "ctrl-o"), ("wait", 1.0),
+                ("shot", "open-dialog"),
+                ("keys", "sagami-note.txt"), ("wait", 0.5),
+                ("key", "ret"), ("wait", 1.0), ("shot", "reopened"),
+                ("regs",)],
     # Self-driving tests: they pass on their own, then Escape closes.
     "hello": [("wait", 2.0)],
     "gdi_drawing": [("wait", 2.0)],

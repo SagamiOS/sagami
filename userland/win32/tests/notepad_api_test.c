@@ -75,6 +75,19 @@ __declspec(dllimport) int SetMapMode(HDC, int);
 __declspec(dllimport) BOOL LPtoDP(HDC, POINT*, int);
 __declspec(dllimport) HMENU GetSystemMenu(HWND, BOOL);
 __declspec(dllimport) int GetDlgCtrlID(HWND);
+__declspec(dllimport) BOOL OpenClipboard(HWND);
+__declspec(dllimport) BOOL CloseClipboard(void);
+__declspec(dllimport) BOOL EmptyClipboard(void);
+__declspec(dllimport) void* SetClipboardData(UINT, void*);
+__declspec(dllimport) void* GetClipboardData(UINT);
+__declspec(dllimport) BOOL IsClipboardFormatAvailable(UINT);
+__declspec(dllimport) BOOL SetWindowTextW(HWND, const unsigned short*);
+__declspec(dllimport) int GetWindowTextW(HWND, unsigned short*, int);
+#define WM_CUT 0x0300
+#define WM_COPY 0x0301
+#define WM_PASTE 0x0302
+#define EM_LINESCROLL 0x00B6
+#define EM_SCROLLCARET 0x00D3
 
 static int g_failures;
 static int g_painted;
@@ -86,9 +99,14 @@ static int str_eq(const char* a, const char* b) {
     while (a[i] && a[i] == b[i]) ++i;
     return a[i] == b[i];
 }
-static void check(int condition) {
-    if (!condition) ++g_failures;
+static int g_first_failure_line;
+static void check_line(int condition, int line) {
+    if (!condition) {
+        if (!g_first_failure_line) g_first_failure_line = line;
+        ++g_failures;
+    }
 }
+#define check(condition) check_line((condition), __LINE__)
 
 static void run_checks(HWND hwnd, HINSTANCE instance) {
     // DLL loading + dynamic resolution, including ntdll (the module
@@ -171,6 +189,56 @@ static void run_checks(HWND hwnd, HINSTANCE instance) {
     check(SendMessageA(g_edit, EM_CANUNDO, 0, 0) != 0);
     check(SendMessageA(g_edit, EM_UNDO, 0, 0) != 0);
 
+    // Clipboard: EDIT copy -> CF_TEXT/CF_UNICODETEXT -> paste,
+    // and the clipboard APIs directly.
+    SetWindowTextA(g_edit, "copy me");
+    SendMessageA(g_edit, EM_SETSEL, 0, 4);
+    SendMessageA(g_edit, WM_COPY, 0, 0);
+    check(IsClipboardFormatAvailable(1));  // CF_TEXT
+    check(IsClipboardFormatAvailable(13)); // CF_UNICODETEXT
+    check(OpenClipboard(hwnd));
+    const char* clip = (const char*)GetClipboardData(1);
+    check(clip && str_eq(clip, "copy"));
+    const unsigned short* clip_w =
+        (const unsigned short*)GetClipboardData(13);
+    check(clip_w && clip_w[0] == 'c' && clip_w[3] == 'y' &&
+          clip_w[4] == 0);
+    CloseClipboard();
+    SendMessageA(g_edit, EM_SETSEL, 7, 7);
+    SendMessageA(g_edit, WM_PASTE, 0, 0);
+    char edit_text[64];
+    GetWindowTextA(g_edit, edit_text, sizeof(edit_text));
+    check(str_eq(edit_text, "copy mecopy"));
+    SendMessageA(g_edit, EM_SETSEL, 0, 4);
+    SendMessageA(g_edit, WM_CUT, 0, 0);
+    GetWindowTextA(g_edit, edit_text, sizeof(edit_text));
+    check(str_eq(edit_text, " mecopy"));
+
+    // Unicode text round-trips through the W window-text APIs
+    // (Japanese: U+3053 U+3093 U+306B U+3061 U+306F).
+    static const unsigned short japanese[] = {
+        0x3053, 0x3093, 0x306B, 0x3061, 0x306F, 0};
+    check(SetWindowTextW(g_edit, japanese));
+    unsigned short wide_back[32];
+    check(GetWindowTextW(g_edit, wide_back, 32) == 5);
+    check(wide_back[0] == 0x3053 && wide_back[4] == 0x306F &&
+          wide_back[5] == 0);
+
+    // Multiline scrolling: many lines, scroll down and back to
+    // the caret.
+    SetWindowTextA(g_edit, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n"
+                           "l9\nl10\nl11\nl12");
+    check(SendMessageA(g_edit, EM_GETLINECOUNT, 0, 0) == 12);
+    check(SendMessageA(g_edit, EM_LINESCROLL, 0, 5) != 0);
+    SendMessageA(g_edit, EM_SETSEL, 0, 0);
+    check(SendMessageA(g_edit, EM_SCROLLCARET, 0, 0) != 0);
+    // Leave Japanese text on screen so the screenshot shows the
+    // kana glyphs, not '?' placeholders.
+    static const unsigned short japanese_line[] = {
+        0x3053, 0x3093, 0x306B, 0x3061, 0x306F, 0x3001,
+        0x30B5, 0x30AC, 0x30DF, 0xFF01, 0};
+    check(SetWindowTextW(g_edit, japanese_line));
+
     // Status bar with parts.
     g_status = CreateStatusWindowA(WS_CHILD | WS_VISIBLE, "Ready", hwnd,
                                    102);
@@ -215,9 +283,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         check(LPtoDP(hdc, &point, 1));
         check(point.x == 10 && point.y == 20);
         SetBkMode(hdc, TRANSPARENT);
-        const char* status =
+        char status[96];
+        const char* base =
             g_failures ? "FAIL: a Notepad-class check failed"
                        : "PASS: Notepad-class APIs work";
+        int at = 0;
+        while (base[at]) { status[at] = base[at]; ++at; }
+        if (g_failures) {
+            const char* tag = " line ";
+            for (int i = 0; tag[i]; ++i) status[at++] = tag[i];
+            char digits[8];
+            int n = 0, value = g_first_failure_line;
+            if (!value) digits[n++] = '0';
+            while (value) { digits[n++] = (char)('0' + value % 10); value /= 10; }
+            while (n) status[at++] = digits[--n];
+        }
+        status[at] = '\0';
         TextOutA(hdc, 12, 164, status, test_len(status));
         if (old) SelectObject(hdc, old);
         EndPaint(hwnd, &ps);
