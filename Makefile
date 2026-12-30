@@ -65,6 +65,7 @@ endif
 
 USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h userland/apps/terminal/commands.h \
 	userland/apps/terminal/python_command.h $(wildcard userland/python/*.h) \
+	$(wildcard userland/apps/terminal/win32_*.h) \
 	$(GENERATED_PYTHON_APPS_HPP)
 ifneq ($(filter $(USER_PROGRAM),terminal swm),)
 USER_MAIN_DEPS += userland/apps/terminal/main.c

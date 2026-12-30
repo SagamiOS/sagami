@@ -484,6 +484,7 @@ static void command_help(void) {
     print("  todo        bundled tkinter Todo\n");
     print("  clock       bundled tkinter Clock / stopwatch / timer\n");
     print("  pyfiles     bundled tkinter file manager\n");
+    print("  win32 [exe] run a 64-bit Win32 program (sample if no path)\n");
     print("  cat /proc/audio show audio mixer status\n");
     print("  cat /proc/net show network/e1000 status\n");
     print("  stat path   show file metadata\n");
@@ -869,6 +870,7 @@ static void command_cd(const char* args) {
 
 #include "commands.h"
 #include "python_command.h"
+#include "win32_command.h"
 
 static void run_command(const char* line);
 
@@ -1047,6 +1049,8 @@ static void run_command(const char* line) {
         command_python("--app clock");
     } else if (streq(line, "pyfiles")) {
         command_python("--app files");
+    } else if (streq(line, "win32") || starts_with(line, "win32 ")) {
+        command_win32(line + 5);
     } else if (streq(line, "python") || starts_with(line, "python ") ||
                streq(line, "python3") || starts_with(line, "python3 ")) {
         command_python(line + (starts_with(line, "python3") ? 7 : 6));
