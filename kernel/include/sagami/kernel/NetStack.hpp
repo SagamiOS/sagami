@@ -82,4 +82,10 @@ bool netRouteNextHop(Ipv4Address destination, Ipv4Address& next_hop);
 // /proc/net style display. Polls the stack first so the values are fresh.
 uint32_t formatNetConfig(char* out, uint32_t capacity);
 
+// ARP cache lookup without sending anything.
+bool arpLookup(Ipv4Address ip, uint8_t mac_out[6]);
+// Blocking ARP resolution; retransmits while polling for the reply.
+bool arpResolve(Ipv4Address ip, uint8_t mac_out[6], uint32_t timeout_ms);
+uint32_t formatArpCache(char* out, uint32_t capacity);
+
 } // namespace sagami::kernel

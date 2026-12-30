@@ -147,6 +147,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Network/Socket.cpp \
 	kernel/drivers/Network/NetUtil.cpp \
 	kernel/drivers/Network/NetStack.cpp \
+	kernel/drivers/Network/Arp.cpp \
 	kernel/drivers/Storage/Ata.cpp \
 	kernel/drivers/Storage/Fat32.cpp \
 	kernel/drivers/Video/Bga.cpp \

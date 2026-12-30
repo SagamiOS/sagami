@@ -92,4 +92,14 @@ struct TextWriter {
     void mac(const uint8_t address[6]);
 };
 
+// Arp.cpp
+void arpReset();
+void arpHandle(const uint8_t source_mac[6], const uint8_t* payload, uint32_t length);
+void arpSendRequest(Ipv4Address target_ip);
+// Route + ARP: MAC of the next hop toward a destination. With
+// blocking=false (receive dispatch) a cache miss sends a request and
+// returns false instead of waiting.
+bool resolveDestinationMac(Ipv4Address destination, uint8_t mac[6], bool blocking);
+void writeArpCache(TextWriter& writer);
+
 } // namespace sagami::kernel::netdetail

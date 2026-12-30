@@ -37,12 +37,13 @@ void dispatchFrame(const uint8_t* frame, uint32_t length) {
     const uint8_t* payload = frame + 14;
     const uint32_t payload_length = length - 14;
     switch (ether_type) {
+    case netdetail::kEtherTypeArp:
+        netdetail::arpHandle(frame + 6, payload, payload_length);
+        break;
     default:
         ++g_stats.eth_unknown_type;
         break;
     }
-    (void)payload;
-    (void)payload_length;
 }
 
 } // namespace
@@ -136,6 +137,7 @@ void netStackInitialize() {
     g_config = {};
     g_stats = {};
     g_polling = false;
+    netdetail::arpReset();
 }
 
 void netStackPoll() {
@@ -259,6 +261,7 @@ uint32_t formatNetConfig(char* out, uint32_t capacity) {
             writer.text(" dev eth0\n");
         }
     }
+    netdetail::writeArpCache(writer);
     writer.text("Counters: eth rx ");
     writer.uint(g_stats.eth_rx);
     writer.text(" tx ");
