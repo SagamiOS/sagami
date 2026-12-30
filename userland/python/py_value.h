@@ -53,6 +53,14 @@ struct PyPlatform {
     const char* cwd;
     // Fill names (NUL separated, double NUL at end) for os.listdir.
     int (*list_dir)(void* ctx, const char* path, char* buffer, int capacity);
+    // Filesystem mutation for os.remove/mkdir/rename: 0 on success.
+    int (*file_remove)(void* ctx, const char* path);
+    int (*file_mkdir)(void* ctx, const char* path);
+    int (*file_rename)(void* ctx, const char* old_path, const char* new_path);
+    // Broken-down wall clock (RTC) for time.localtime/strftime.
+    // Fill fields[0..5] = year, month, day, hour, minute, second;
+    // return 0 on success, -1 when no clock is available.
+    int (*wall_clock)(void* ctx, int* fields);
     // GUI window for the tkinter module. gui_open allocates the frame
     // and returns its pixel buffer (tightly packed 0xAARRGGBB);
     // gui_poll returns 1 when an event was read. All may be PY_NONE

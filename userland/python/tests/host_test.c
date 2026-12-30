@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -106,6 +107,26 @@ static int host_list_dir(void* ctx, const char* path, char* buffer, int capacity
     return 0;
 }
 
+static int host_file_remove(void* ctx, const char* path) {
+    (void)ctx;
+    return remove(path);
+}
+static int host_file_mkdir(void* ctx, const char* path) {
+    (void)ctx;
+    return mkdir(path, 0755);
+}
+static int host_file_rename(void* ctx, const char* old_path,
+                            const char* new_path) {
+    (void)ctx;
+    return rename(old_path, new_path);
+}
+static int host_wall_clock(void* ctx, int* fields) {
+    (void)ctx;
+    fields[0] = 2026; fields[1] = 12; fields[2] = 30;
+    fields[3] = 14; fields[4] = 5; fields[5] = 9;
+    return 0;
+}
+
 // Fake GUI window for tkinter cases: records the frame and replays
 // queued pointer/key events.
 static unsigned int gui_pixels[1280 * 800];
@@ -158,6 +179,10 @@ static struct PyPlatform platform = {
     .sleep_ms = host_sleep,
     .cwd = "/tmp",
     .list_dir = host_list_dir,
+    .file_remove = host_file_remove,
+    .file_mkdir = host_file_mkdir,
+    .file_rename = host_file_rename,
+    .wall_clock = host_wall_clock,
     .gui_open = host_gui_open,
     .gui_present = host_gui_present,
     .gui_set_title = host_gui_set_title,
@@ -673,6 +698,21 @@ int main(void) {
              "App().mainloop()\n"
              "print('done')\n",
              "panel hello True\ndone\n");
+
+    run_case("os mutation and wall clock",
+             "import os, time\n"
+             "f = open('/tmp/sagami-host-test.txt', 'w')\n"
+             "f.write('x')\n"
+             "f.close()\n"
+             "os.rename('/tmp/sagami-host-test.txt',"
+             " '/tmp/sagami-host-test2.txt')\n"
+             "print(os.path.exists('/tmp/sagami-host-test2.txt'))\n"
+             "os.remove('/tmp/sagami-host-test2.txt')\n"
+             "print(os.path.exists('/tmp/sagami-host-test2.txt'))\n"
+             "print(time.strftime('%Y-%m-%d %H:%M:%S'))\n"
+             "print(time.localtime()[:6])\n",
+             "True\nFalse\n2026-12-30 14:05:09\n"
+             "(2026, 12, 30, 14, 5, 9)\n");
 
     run_error_case("name error", "print(undefined_name)\n",
                    "NameError: name 'undefined_name' is not defined");

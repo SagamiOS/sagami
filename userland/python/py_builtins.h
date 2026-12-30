@@ -614,12 +614,14 @@ static int py_module_has_function(const char* module, const char* name, int leng
         "isinf", "isnan", "fmod", "copysign", "prod"
     };
     static const char* const sys_funcs[] = {"exit"};
-    static const char* const os_funcs[] = {"getcwd", "listdir", "remove", "unlink"};
+    static const char* const os_funcs[] = {"getcwd", "listdir", "remove", "unlink",
+                                           "mkdir", "rename"};
     static const char* const path_funcs[] = {
         "join", "basename", "dirname", "exists", "isfile", "isdir", "splitext"
     };
     static const char* const stdout_funcs[] = {"write", "flush"};
-    static const char* const time_funcs[] = {"time", "sleep", "monotonic"};
+    static const char* const time_funcs[] = {"time", "sleep", "monotonic",
+                                             "localtime", "gmtime", "strftime"};
     static const char* const random_funcs[] = {
         "seed", "random", "randint", "randrange", "choice", "shuffle", "uniform"
     };
@@ -627,10 +629,10 @@ static int py_module_has_function(const char* module, const char* name, int leng
     int count = 0;
     if (py_streq(module, "math")) { table = math_funcs; count = 31; }
     else if (py_streq(module, "sys")) { table = sys_funcs; count = 1; }
-    else if (py_streq(module, "os")) { table = os_funcs; count = 4; }
+    else if (py_streq(module, "os")) { table = os_funcs; count = 6; }
     else if (py_streq(module, "os.path")) { table = path_funcs; count = 7; }
     else if (py_streq(module, "sys.stdout")) { table = stdout_funcs; count = 2; }
-    else if (py_streq(module, "time")) { table = time_funcs; count = 3; }
+    else if (py_streq(module, "time")) { table = time_funcs; count = 6; }
     else if (py_streq(module, "random")) { table = random_funcs; count = 7; }
     else if (py_streq(module, "tkinter") || py_streq(module, "tkinter.ttk") ||
              py_streq(module, "tkinter.messagebox")) {
@@ -815,6 +817,70 @@ static PyValue py_call_module_function(PyValue module, const char* name, PyValue
             }
             return py_none();
         }
+        if (py_streq(name, "localtime") || py_streq(name, "gmtime") ||
+            py_streq(name, "strftime")) {
+            // The RTC fields are the only wall clock; gmtime and
+            // localtime therefore return the same broken-down time.
+            int fields[6] = {1970, 1, 1, 0, 0, 0};
+            if (py_platform == PY_NONE ||
+                py_platform->wall_clock == PY_NONE ||
+                py_platform->wall_clock(py_platform->ctx, fields) != 0) {
+                py_set_error("OSError", "wall clock is not available", line);
+                return py_none();
+            }
+            if (py_streq(name, "strftime")) {
+                if (!py_check_argc(name, argc, 1, 2, line)) return py_none();
+                if (args[0].type != PY_T_STR) {
+                    py_set_error("TypeError", "strftime format must be a string",
+                                 line);
+                    return py_none();
+                }
+                if (argc >= 2 && args[1].type == PY_T_TUPLE &&
+                    args[1].o->count >= 6) {
+                    for (int i = 0; i < 6; ++i) {
+                        fields[i] = (int)args[1].o->items[i].i;
+                    }
+                }
+                char* out = (char*)py_alloc(256);
+                int pos = 0;
+                const char* fmt = args[0].o->text;
+                for (int i = 0; fmt[i] != '\0' && pos < 240; ++i) {
+                    if (fmt[i] != '%' || fmt[i + 1] == '\0') {
+                        out[pos++] = fmt[i];
+                        continue;
+                    }
+                    char code = fmt[++i];
+                    int value = -1;
+                    int width = 2;
+                    if (code == 'Y') { value = fields[0]; width = 4; }
+                    else if (code == 'y') value = fields[0] % 100;
+                    else if (code == 'm') value = fields[1];
+                    else if (code == 'd') value = fields[2];
+                    else if (code == 'H') value = fields[3];
+                    else if (code == 'M') value = fields[4];
+                    else if (code == 'S') value = fields[5];
+                    else if (code == '%') { out[pos++] = '%'; continue; }
+                    if (value < 0) {
+                        out[pos++] = '%';
+                        out[pos++] = code;
+                        continue;
+                    }
+                    char digits[16];
+                    py_format_int(value, digits, (int)sizeof(digits));
+                    int len = py_str_len(digits);
+                    for (int k = len; k < width; ++k) out[pos++] = '0';
+                    for (int k = 0; k < len; ++k) out[pos++] = digits[k];
+                }
+                out[pos] = '\0';
+                return py_strn(out, pos);
+            }
+            PyValue out = py_new_seq(PY_T_TUPLE, 9);
+            for (int i = 0; i < 6; ++i) py_seq_push(out, py_int(fields[i]));
+            py_seq_push(out, py_int(0)); // tm_wday: not tracked
+            py_seq_push(out, py_int(1)); // tm_yday: not tracked
+            py_seq_push(out, py_int(0)); // tm_isdst
+            return out;
+        }
         double now = 0;
         if (py_platform != PY_NONE && py_platform->now_seconds != PY_NONE) {
             now = py_platform->now_seconds(py_platform->ctx);
@@ -917,8 +983,37 @@ static PyValue py_call_module_function(PyValue module, const char* name, PyValue
             }
             return out;
         }
-        if (py_streq(name, "remove") || py_streq(name, "unlink")) {
-            py_set_error("OSError", "remove is not available in this subset", line);
+        if (py_streq(name, "remove") || py_streq(name, "unlink") ||
+            py_streq(name, "mkdir") || py_streq(name, "rename")) {
+            int is_rename = py_streq(name, "rename");
+            if (!py_check_argc(name, argc, is_rename ? 2 : 1,
+                               is_rename ? 2 : 1, line)) {
+                return py_none();
+            }
+            if (args[0].type != PY_T_STR ||
+                (is_rename && args[1].type != PY_T_STR)) {
+                py_set_error("TypeError", "path must be a string", line);
+                return py_none();
+            }
+            int result = -1;
+            if (py_platform != PY_NONE) {
+                if (is_rename && py_platform->file_rename != PY_NONE) {
+                    result = py_platform->file_rename(
+                        py_platform->ctx, args[0].o->text, args[1].o->text);
+                } else if (py_streq(name, "mkdir") &&
+                           py_platform->file_mkdir != PY_NONE) {
+                    result = py_platform->file_mkdir(py_platform->ctx,
+                                                     args[0].o->text);
+                } else if (!is_rename && !py_streq(name, "mkdir") &&
+                           py_platform->file_remove != PY_NONE) {
+                    result = py_platform->file_remove(py_platform->ctx,
+                                                      args[0].o->text);
+                }
+            }
+            if (result != 0) {
+                py_set_error("OSError", "filesystem operation failed", line);
+                return py_none();
+            }
             return py_none();
         }
     }

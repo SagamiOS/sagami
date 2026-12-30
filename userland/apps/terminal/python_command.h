@@ -139,6 +139,44 @@ static void python_sleep_ms(void* ctx, int milliseconds) {
     if (milliseconds > 0) sagami_sleep(milliseconds);
 }
 
+static int python_file_remove(void* ctx, const char* path) {
+    (void)ctx;
+    char resolved[128];
+    resolve_path(path, resolved, sizeof(resolved));
+    return sagami_unlink(resolved);
+}
+
+static int python_file_mkdir(void* ctx, const char* path) {
+    (void)ctx;
+    char resolved[128];
+    resolve_path(path, resolved, sizeof(resolved));
+    return sagami_mkdir(resolved);
+}
+
+static int python_file_rename(void* ctx, const char* old_path,
+                              const char* new_path) {
+    (void)ctx;
+    char resolved_old[128];
+    char resolved_new[128];
+    resolve_path(old_path, resolved_old, sizeof(resolved_old));
+    resolve_path(new_path, resolved_new, sizeof(resolved_new));
+    return sagami_rename(resolved_old, resolved_new);
+}
+
+static int python_wall_clock(void* ctx, int* fields) {
+    (void)ctx;
+    struct sagami_system_info info;
+    sagami_system_info(&info);
+    if (info.year == 0) return -1;
+    fields[0] = (int)info.year;
+    fields[1] = (int)info.month;
+    fields[2] = (int)info.day;
+    fields[3] = (int)info.hour;
+    fields[4] = (int)info.minute;
+    fields[5] = (int)info.second;
+    return 0;
+}
+
 static int python_list_dir(void* ctx, const char* path, char* buffer, int capacity) {
     (void)ctx;
     char resolved[128];
@@ -228,6 +266,10 @@ static struct PyPlatform python_platform = {
     .sleep_ms = python_sleep_ms,
     .cwd = (const char*)0, // set from current_directory per invocation
     .list_dir = python_list_dir,
+    .file_remove = python_file_remove,
+    .file_mkdir = python_file_mkdir,
+    .file_rename = python_file_rename,
+    .wall_clock = python_wall_clock,
     .gui_open = python_gui_open,
     .gui_present = python_gui_present,
     .gui_set_title = python_gui_set_title,
