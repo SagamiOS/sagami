@@ -20,8 +20,8 @@ typedef long long w32_i64;
 
 #define W32_MAX_WINDOWS 64
 #define W32_MAX_CLASSES 32
-#define W32_BORDER 8
-#define W32_CAPTION 30
+#define W32_BORDER 10
+#define W32_CAPTION 38
 #define W32_FRAME_MAX_W 1024
 #define W32_FRAME_MAX_H 720
 
@@ -420,20 +420,54 @@ static w32_u32 w32_sys_color(int index) {
 // Caption button rects in frame coords: 0 min, 1 max, 2 close.
 static void w32_caption_button_rect(int which, int* x, int* y, int* w,
                                     int* h) {
+    // Measured from a Windows 7 Aero reference window: the three
+    // caption buttons are the same width, inset from the top and
+    // right edges of the glass instead of flush with them.
     int fw = (int)w32_frame.width;
-    int close_w = 45, btn_w = 29, btn_h = 19;
-    *y = 0;
+    int btn_w = 42, btn_h = 24, gap = 3;
+    *y = 9;
     *h = btn_h;
-    if (which == 2) {
-        *x = fw - W32_BORDER - close_w;
-        *w = close_w;
-    } else if (which == 1) {
-        *x = fw - W32_BORDER - close_w - btn_w;
-        *w = btn_w;
-    } else {
-        *x = fw - W32_BORDER - close_w - btn_w * 2;
-        *w = btn_w;
+    *w = btn_w;
+    *x = fw - 12 - btn_w - (2 - which) * (btn_w + gap);
+}
+
+// One row of a caption button: Aero buttons are not a plain
+// two-stop gradient. They have a light top band, a darker glass
+// band across the middle, and a light bottom edge (the close
+// button is the same shape in red). Colours below are sampled
+// from a Windows 7 Aero reference window.
+static w32_u32 w32_caption_button_row(int which, int hover, int pressed,
+                                      int enabled, int j, int h) {
+    // Stops as {position 0..255, r, g, b}.
+    static const int normal_stops[5][4] = {
+        {0, 205, 216, 234}, {90, 193, 211, 231}, {140, 158, 178, 202},
+        {190, 176, 196, 222}, {255, 203, 217, 238}};
+    static const int close_stops[5][4] = {
+        {0, 226, 178, 168}, {90, 211, 152, 138}, {140, 172, 78, 58},
+        {190, 182, 92, 72}, {255, 206, 150, 142}};
+    const int (*stops)[4] = which == 2 ? close_stops : normal_stops;
+    int t = h <= 1 ? 0 : j * 255 / (h - 1);
+    int seg = 0;
+    while (seg < 3 && t > stops[seg + 1][0]) ++seg;
+    int span = stops[seg + 1][0] - stops[seg][0];
+    int f = span <= 0 ? 0 : (t - stops[seg][0]) * 255 / span;
+    int r = stops[seg][1] + (stops[seg + 1][1] - stops[seg][1]) * f / 255;
+    int g = stops[seg][2] + (stops[seg + 1][2] - stops[seg][2]) * f / 255;
+    int b = stops[seg][3] + (stops[seg + 1][3] - stops[seg][3]) * f / 255;
+    if (!enabled) {
+        r = (r + 205) / 2;
+        g = (g + 215) / 2;
+        b = (b + 228) / 2;
+    } else if (pressed) {
+        r = r * 72 / 100;
+        g = g * 78 / 100;
+        b = b * 88 / 100;
+    } else if (hover) {
+        r += (255 - r) * 28 / 100;
+        g += (255 - g) * 28 / 100;
+        b += (255 - b) * 28 / 100;
     }
+    return w32_rgba(r, g, b, 255);
 }
 
 static void w32_draw_caption_button(struct W32Canvas* c, int which,
@@ -442,68 +476,46 @@ static void w32_draw_caption_button(struct W32Canvas* c, int which,
     w32_caption_button_rect(which, &x, &y, &w, &h);
     int hover = w32_hover_caption == which;
     int pressed = w32_press_caption == which;
-    w32_u32 top, bottom, border;
-    if (which == 2) {
-        top = pressed ? w32_rgba(150, 40, 30, 235)
-              : hover ? w32_rgba(240, 120, 100, 235)
-                      : w32_rgba(220, 90, 75, 225);
-        bottom = pressed ? w32_rgba(190, 60, 45, 235)
-                 : hover ? w32_rgba(215, 70, 55, 235)
-                         : w32_rgba(185, 55, 45, 225);
-        border = w32_rgba(120, 35, 30, 255);
-    } else {
-        top = pressed ? w32_rgba(90, 140, 180, 220)
-              : hover ? w32_rgba(190, 225, 250, 225)
-                      : w32_rgba(165, 205, 235, 200);
-        bottom = pressed ? w32_rgba(60, 110, 155, 220)
-                 : hover ? w32_rgba(110, 175, 225, 225)
-                         : w32_rgba(105, 160, 205, 200);
-        border = w32_rgba(70, 105, 140, 255);
-    }
-    if (!enabled) {
-        top = w32_rgba(175, 195, 215, 170);
-        bottom = w32_rgba(140, 170, 200, 170);
-    }
-    // Rounded bottom corners only: fill, then clear top corners by
-    // repainting with the glass above is unnecessary (button sits at
-    // the very top edge, inside the frame border).
+    w32_u32 border = which == 2 ? w32_rgba(110, 60, 52, 255)
+                                : w32_rgba(106, 125, 150, 255);
+    if (!enabled) border = w32_rgba(140, 155, 175, 255);
+    // Rounded on all four corners (radius 3), gradient per row.
     for (int j = 0; j < h; ++j) {
-        int t = h == 1 ? 0 : j * 255 / (h - 1);
-        int r = (int)((top >> 16) & 0xFF) +
-                ((int)((bottom >> 16) & 0xFF) - (int)((top >> 16) & 0xFF)) * t / 255;
-        int g = (int)((top >> 8) & 0xFF) +
-                ((int)((bottom >> 8) & 0xFF) - (int)((top >> 8) & 0xFF)) * t / 255;
-        int b = (int)(top & 0xFF) +
-                ((int)(bottom & 0xFF) - (int)(top & 0xFF)) * t / 255;
-        int a = (int)(top >> 24) +
-                ((int)(bottom >> 24) - (int)(top >> 24)) * t / 255;
-        int inset = 0;
-        if (j >= h - 4) inset = (j - (h - 4)) * (j - (h - 4)) / 4;
-        w32_fill_rect(c, x + inset, y + j, w - inset * 2, 1,
-                      w32_rgba(r, g, b, a));
+        w32_u32 col = w32_caption_button_row(which, hover, pressed,
+                                             enabled, j, h);
+        for (int i = 0; i < w; ++i) {
+            if (!w32_rounded_inside(i, j, w, h, 3)) continue;
+            int edge = !w32_rounded_inside(i - 1, j, w, h, 3) ||
+                       !w32_rounded_inside(i + 1, j, w, h, 3) ||
+                       !w32_rounded_inside(i, j - 1, w, h, 3) ||
+                       !w32_rounded_inside(i, j + 1, w, h, 3);
+            w32_canvas_put(c, x + i, y + j, edge ? border : col);
+        }
     }
-    // Top highlight + border.
-    w32_fill_rect(c, x + 1, y + 1, w - 2, 1, w32_rgba(255, 255, 255, 120));
-    w32_fill_rect(c, x, y, 1, h - 3, border);
-    w32_fill_rect(c, x + w - 1, y, 1, h - 3, border);
-    w32_fill_rect(c, x + 3, y + h - 1, w - 6, 1, border);
-    // Glyph with a soft shadow, Win7 style.
+    // Inner top highlight, just inside the border.
+    w32_fill_rect(c, x + 3, y + 1, w - 6, 1, w32_rgba(255, 255, 255, 110));
+    // Glyph: white with a dark outline on every side, as in Aero.
     int cx = x + w / 2, cy = y + h / 2;
-    w32_u32 glyph = w32_rgba(255, 255, 255, enabled ? 255 : 150);
-    w32_u32 shadow = w32_rgba(30, 50, 75, 160);
-    for (int pass = 0; pass < 2; ++pass) {
-        w32_u32 col = pass == 0 ? shadow : glyph;
-        int ox = pass == 0 ? 1 : 0, oy = pass == 0 ? 1 : 0;
-        if (which == 0) { // minimize: bar
-            w32_fill_rect(c, cx - 5 + ox, cy + 3 + oy, 10, 3, col);
-        } else if (which == 1) { // maximize: square
-            w32_frame_rect(c, cx - 5 + ox, cy - 4 + oy, 10, 9, col);
-            w32_fill_rect(c, cx - 5 + ox, cy - 4 + oy, 10, 2, col);
-        } else { // close: X
-            w32_line(c, cx - 4 + ox, cy - 4 + oy, cx + 4 + ox, cy + 4 + oy,
-                     col, 2);
-            w32_line(c, cx + 4 + ox, cy - 4 + oy, cx - 4 + ox, cy + 4 + oy,
-                     col, 2);
+    w32_u32 glyph = w32_rgba(255, 255, 255, enabled ? 255 : 170);
+    w32_u32 outline = w32_rgba(52, 64, 80, 220);
+    static const int offsets[5][2] = {
+        {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {0, 0}};
+    for (int pass = 0; pass < 5; ++pass) {
+        w32_u32 col = pass == 4 ? glyph : outline;
+        int ox = offsets[pass][0], oy = offsets[pass][1];
+        if (which == 0) { // minimize: wide bar below centre
+            w32_fill_rect(c, cx - 7 + ox, cy + 3 + oy, 15, 3, col);
+        } else if (which == 1) { // maximize: thick square
+            w32_frame_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 13, col);
+            w32_fill_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 3, col);
+            w32_fill_rect(c, cx - 6 + ox, cy + 5 + oy, 13, 2, col);
+            w32_fill_rect(c, cx - 6 + ox, cy - 6 + oy, 2, 13, col);
+            w32_fill_rect(c, cx + 5 + ox, cy - 6 + oy, 2, 13, col);
+        } else { // close: bold X
+            w32_line(c, cx - 6 + ox, cy - 6 + oy, cx + 6 + ox,
+                     cy + 6 + oy, col, 3);
+            w32_line(c, cx + 6 + ox, cy - 6 + oy, cx - 6 + ox,
+                     cy + 6 + oy, col, 3);
         }
     }
 }
@@ -516,70 +528,83 @@ static void w32_draw_aero_frame(struct W32Canvas* c, struct W32Window* win,
     int fh = (int)w32_frame.height;
     // Clear to transparent so rounded corners show the desktop.
     for (int i = 0; i < fw * fh; ++i) c->pixels[i] = 0;
-    // Glass: vertical gradient with real alpha, plus a diagonal
-    // shine in the caption like Aero.
-    w32_u32 glass_top = active ? w32_rgba(205, 230, 250, 190)
-                               : w32_rgba(220, 230, 240, 175);
-    w32_u32 glass_mid = active ? w32_rgba(150, 195, 232, 185)
-                               : w32_rgba(195, 210, 225, 170);
-    w32_u32 glass_bot = active ? w32_rgba(120, 175, 220, 190)
-                               : w32_rgba(175, 195, 215, 175);
+    // Glass colours sampled from a Windows 7 Aero reference window.
+    // The caption is a pale blue that lightens towards the client
+    // area; the side and bottom frame below it is paler still.
+    // (An earlier, much more saturated blue did not match.)
+    static const int caption_stops[4][4] = {
+        {0, 162, 184, 209}, {110, 168, 189, 215},
+        {190, 185, 203, 228}, {255, 201, 214, 230}};
+    static const int frame_stops[2][4] = {
+        {0, 206, 222, 239}, {255, 197, 208, 225}};
     for (int j = 0; j < fh; ++j) {
-        w32_u32 col;
+        const int (*stops)[4];
+        int count, t;
         if (j < W32_CAPTION) {
-            int t = j * 255 / W32_CAPTION;
-            int r = (int)((glass_top >> 16) & 0xFF) +
-                    ((int)((glass_mid >> 16) & 0xFF) -
-                     (int)((glass_top >> 16) & 0xFF)) * t / 255;
-            int g = (int)((glass_top >> 8) & 0xFF) +
-                    ((int)((glass_mid >> 8) & 0xFF) -
-                     (int)((glass_top >> 8) & 0xFF)) * t / 255;
-            int b = (int)(glass_top & 0xFF) +
-                    ((int)(glass_mid & 0xFF) - (int)(glass_top & 0xFF)) * t / 255;
-            int a = (int)(glass_top >> 24) +
-                    ((int)(glass_mid >> 24) - (int)(glass_top >> 24)) * t / 255;
-            col = w32_rgba(r, g, b, a);
+            stops = caption_stops;
+            count = 4;
+            t = j * 255 / W32_CAPTION;
         } else {
-            col = glass_bot;
+            stops = frame_stops;
+            count = 2;
+            int span = fh - W32_CAPTION;
+            t = span <= 0 ? 255 : (j - W32_CAPTION) * 255 / span;
         }
+        int seg = 0;
+        while (seg < count - 2 && t > stops[seg + 1][0]) ++seg;
+        int span = stops[seg + 1][0] - stops[seg][0];
+        int f = span <= 0 ? 0 : (t - stops[seg][0]) * 255 / span;
+        int r = stops[seg][1] + (stops[seg + 1][1] - stops[seg][1]) * f / 255;
+        int g = stops[seg][2] + (stops[seg + 1][2] - stops[seg][2]) * f / 255;
+        int b = stops[seg][3] + (stops[seg + 1][3] - stops[seg][3]) * f / 255;
+        if (!active) {
+            r = (r + 228) / 2;
+            g = (g + 234) / 2;
+            b = (b + 240) / 2;
+        }
+        w32_u32 col = w32_rgba(r, g, b, 255);
         for (int i = 0; i < fw; ++i) {
-            if (!w32_rounded_inside(i, j, fw, fh, 9)) continue;
+            if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
             w32_canvas_put(c, i, j, col);
         }
     }
-    // Diagonal shine across the caption.
+    // Very subtle diagonal shine in the caption (Aero has one, but
+    // it is barely visible; a strong band looks wrong).
     for (int j = 0; j < W32_CAPTION; ++j) {
         for (int i = 0; i < fw; ++i) {
             int d = i - j * 2;
             if (d > fw / 3 && d < fw / 3 + 130) {
-                int a = 36 - (d - fw / 3) * 36 / 130;
+                int a = 12 - (d - fw / 3) * 12 / 130;
                 if (a > 0)
                     w32_canvas_put(c, i, j, w32_rgba(255, 255, 255, a));
             }
         }
     }
-    // Outer border + inner highlight.
-    w32_rounded_border(c, 0, 0, fw, fh, 9,
-                       active ? w32_rgba(52, 84, 120, 255)
-                              : w32_rgba(120, 140, 165, 255));
-    w32_rounded_border(c, 1, 1, fw - 2, fh - 2, 8,
-                       w32_rgba(255, 255, 255, 110));
-    // Icon placeholder: small blue window glyph.
-    int ix = 9, iy = 7;
-    w32_rounded_fill(c, ix, iy, 16, 16, 3, w32_rgba(70, 140, 210, 255));
-    w32_fill_rect(c, ix + 2, iy + 2, 12, 4, w32_rgba(200, 230, 250, 255));
-    w32_fill_rect(c, ix + 2, iy + 8, 12, 6, w32_rgba(240, 248, 255, 255));
-    // Title with Aero glow (white halo, dark text).
+    // Outer border (near-black thin line) + inner highlight.
+    w32_rounded_border(c, 0, 0, fw, fh, 6,
+                       active ? w32_rgba(32, 42, 54, 255)
+                              : w32_rgba(110, 125, 145, 255));
+    w32_rounded_border(c, 1, 1, fw - 2, fh - 2, 5,
+                       w32_rgba(255, 255, 255, 90));
+    // Icon placeholder: pale generic application icon, like the
+    // reference (white page, grey border, small coloured panes).
+    int ix = 10, iy = 11;
+    w32_rounded_fill(c, ix, iy, 16, 16, 2, w32_rgba(246, 248, 250, 255));
+    w32_rounded_border(c, ix, iy, 16, 16, 2, w32_rgba(120, 135, 155, 255));
+    w32_fill_rect(c, ix + 2, iy + 2, 5, 5, w32_rgba(120, 175, 165, 255));
+    w32_fill_rect(c, ix + 8, iy + 2, 4, 5, w32_rgba(205, 220, 235, 255));
+    w32_fill_rect(c, ix + 2, iy + 10, 12, 3, w32_rgba(220, 228, 238, 255));
+    // Title with a faint Aero glow (white halo, black text).
     const char* title = win->title;
-    int tx = 32, ty = 7;
+    int tx = 34, ty = 12;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
             if (!dx && !dy) continue;
             w32_draw_text(c, tx + dx, ty + dy, title, -1,
-                          w32_rgba(255, 255, 255, 120), 15);
+                          w32_rgba(255, 255, 255, 45), 15);
         }
     w32_draw_text(c, tx, ty, title, -1,
-                  active ? w32_rgb(16, 32, 54) : w32_rgb(90, 105, 125), 15);
+                  active ? w32_rgb(0, 0, 0) : w32_rgb(90, 105, 125), 15);
     // Caption buttons (respect WS_MINIMIZEBOX / WS_MAXIMIZEBOX /
     // WS_SYSMENU roughly: always show close, grey the others when
     // the style bits are absent).
@@ -859,7 +884,7 @@ static void w32_render_background(void) {
     w32_fill_rect(&c, ox, oy, cw, ch, bg);
     // Client edge.
     w32_frame_rect(&c, ox - 1, oy - 1, cw + 2, ch + 2,
-                   w32_rgba(90, 120, 155, 200));
+                   w32_rgba(140, 165, 190, 220));
 }
 
 // Render controls + caption again (after WM_PAINT), then present.
