@@ -247,3 +247,11 @@ static void command_df(void) {
     print("   - / (memory)\n");
     print("tmpfs                256       0       256   0% /tmp\n");
 }
+
+static void command_id(void) {
+    print("uid=");
+    print_uint((unsigned int)sagami_getuid());
+    print("(root) gid=");
+    print_uint((unsigned int)sagami_getgid());
+    print("(root) groups=0(root),10(wheel)\n");
+}
