@@ -1201,18 +1201,16 @@ static W32_API int w32_SetMenuInfo(void* menu,
     w32_menu_refresh_open();
     return 1;
 }
-// Resource menus need the .rsrc parser, which does not exist yet:
-// fail honestly instead of inventing an empty menu.
-static W32_API void* w32_LoadMenuA(void* instance, const char* name) {
-    (void)instance; (void)name;
-    w32_last_error = 1812; // ERROR_RESOURCE_DATA_NOT_FOUND
-    return (void*)0;
-}
+// Resource menus are parsed in win32_notepad.h (RT_MENU), with a
+// built-in fallback menu for MUI-only programs.
 static W32_API void* w32_LoadMenuW(void* instance,
-                                   const unsigned short* name) {
-    (void)instance; (void)name;
-    w32_last_error = 1812;
-    return (void*)0;
+                                   const unsigned short* name);
+static W32_API void* w32_LoadMenuA(void* instance, const char* name) {
+    if ((unsigned long)name < 0x10000)
+        return w32_LoadMenuW(instance, (const unsigned short*)name);
+    unsigned short wide[64];
+    w32_copy_to_wstr(wide, 64, name);
+    return w32_LoadMenuW(instance, wide);
 }
 static W32_API int w32_EndMenu(void) {
     if (w32_menu_depth == 0 && !w32_menu_track) return 0;

@@ -844,6 +844,8 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("user32", "DrawTextExW", w32_DrawTextExW),
     W32_SYM("user32", "DrawTextExA", w32_DrawTextExA),
     W32_SYM("user32", "LoadImageW", w32_LoadImageW),
+    W32_SYM("user32", "LoadMenuIndirectW", w32_LoadMenuIndirectW),
+    W32_SYM("user32", "LoadMenuIndirectA", w32_LoadMenuIndirectW),
     // gdi32 additions
     W32_SYM("gdi32", "SetMapMode", w32_SetMapMode),
     W32_SYM("gdi32", "GetMapMode", w32_GetMapMode),
@@ -939,6 +941,9 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shlwapi", "SHStrDupW", w32_SHStrDupW),
     W32_SYM("shcore", "#170", w32_shcore_ordinal_170),
     W32_SYM("shcore", "GetDpiForMonitor", w32_GetDpiForMonitor),
+    W32_SYM("shell32", "SHAddToRecentDocs", w32_SHAddToRecentDocs),
+    W32_SYM("winspool", "GetPrinterDriverW", w32_GetPrinterDriverW),
+    W32_SYM("urlmon", "FindMimeFromData", w32_FindMimeFromData),
 };
 #undef W32_SYM
 

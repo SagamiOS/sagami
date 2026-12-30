@@ -160,6 +160,33 @@ static W32_API int w32_FreeResource(void* loaded) {
     return 1;
 }
 
+// Built-in UI strings for MUI-only programs (see w32_load_string_w).
+// Indexed by string id; ids outside the table stay "not found".
+static const char* w32_mui_fallback_string(w32_u32 id) {
+    static const char* table[] = {
+        "Untitled",   "Untitled",  "Notepad",   "Text Documents",
+        "All Files",  "%1 - Notepad", "Open",   "File",
+        "Edit",       "Format",    "View",      "Help",
+        "New",        "Save As",   "Page Setup", "Print",
+        "Exit",       "Undo",      "Cut",       "Copy",
+        "Paste",      "Delete",    "Find",      "Find Next",
+        "Replace",    "Go To",     "Select All", "Time/Date",
+        "Word Wrap",  "Font",      "Status Bar", "View Help",
+        "About Notepad", "Ln %d, Col %d", "Cannot find \"%s\"",
+        "The text in the %s file has changed.", "Do you want to save?",
+        "Save changes?", "Cannot create the %s file.",
+        "Make sure that the path and file name are correct.",
+        "This file is too large for Notepad.", "Encoding",
+        "ANSI",       "Unicode",   "UTF-8",     "Line",
+        "Column",     "Zoom",      "Zoom In",   "Zoom Out",
+        "Restore Default Zoom", "New Window", "Open...",
+        "Save...",    "Print...",  "Find...",   "Replace...",
+        "Go To...",   "Font...",   "About",     "Ready",
+    };
+    if (id < sizeof(table) / sizeof(table[0])) return table[id];
+    return (const char*)0;
+}
+
 // LoadString over RT_STRING blocks: block id = (id >> 4) + 1, each
 // block holds 16 length-prefixed UTF-16 strings.
 static int w32_load_string_w(w32_u32 id, unsigned short* buffer,
@@ -168,7 +195,20 @@ static int w32_load_string_w(w32_u32 id, unsigned short* buffer,
     const unsigned char* block =
         (const unsigned char*)w32_rsrc_bytes(W32_RT_STRING,
                                              (id >> 4) + 1, &size);
-    if (!block) return 0;
+    if (!block) {
+        // MUI fallback: programs like Notepad keep their strings in
+        // a .mui file this system does not have. Supplying the
+        // compatibility layer's own UI strings (below) lets such a
+        // program start; the strings are ours, not copied resources.
+        const char* fallback = w32_mui_fallback_string(id);
+        if (!fallback) return 0;
+        if (!buffer || capacity <= 0) {
+            int n = 0;
+            while (fallback[n]) ++n;
+            return n;
+        }
+        return w32_copy_to_wstr(buffer, capacity, fallback);
+    }
     const unsigned char* at = block;
     const unsigned char* end = block + size;
     for (w32_u32 i = 0; i < (id & 15); ++i) {
@@ -624,9 +664,22 @@ static W32_API void w32_SetThreadpoolTimer(void* timer,
         entry->period_ms = 0;
         return;
     }
-    // Negative FILETIME values are relative 100ns intervals.
+    // Negative FILETIME values are relative 100ns intervals;
+    // positive values are absolute FILETIME due times. Treating an
+    // absolute due time as "fire now" runs the callback in the
+    // wrong context (inside an unrelated wait), which deadlocked
+    // a real editor on its own telemetry spinlock.
     w32_i64 value = *due_time;
-    long delay_ms = value < 0 ? (long)(-value / 10000) : 0;
+    long delay_ms;
+    if (value < 0) {
+        delay_ms = (long)(-value / 10000);
+    } else {
+        w32_i64 now_ft = 134000000000000000ll +
+                         (w32_i64)w32_now_ms() * 10000ll;
+        delay_ms = value > now_ft ? (long)((value - now_ft) / 10000)
+                                  : 0;
+    }
+    if (delay_ms > 3600000L) delay_ms = 3600000L;
     entry->due_ms = w32_now_ms() + delay_ms;
     entry->period_ms = period_ms;
 }
@@ -794,7 +847,7 @@ static W32_API w32_u32 w32_FormatMessageW(w32_u32 flags, const void* source,
                                           w32_u32 size, void* arguments) {
     (void)language;
     char narrow[512];
-    if (flags & 0x00000800) { // FORMAT_MESSAGE_FROM_STRING
+    if (flags & 0x00000400) { // FORMAT_MESSAGE_FROM_STRING
         if (!source) return 0;
         w32_copy_wstr(narrow, sizeof(narrow),
                       (const unsigned short*)source);
@@ -1133,7 +1186,36 @@ static W32_API void* w32_LoadAcceleratorsW(void* instance,
     const unsigned char* data = (const unsigned char*)w32_rsrc_bytes(
         W32_RT_ACCELERATOR, (unsigned long)name, &size);
     if (!data) {
-        w32_last_error = 1814;
+        // MUI fallback, like the string table: MUI-only programs
+        // (Notepad) keep accelerators in the .mui file and treat a
+        // null table as fatal. Supply the layer's standard editing
+        // shortcuts so the program can start.
+        for (int t = 0; t < W32_MAX_ACCEL_TABLES; ++t) {
+            if (w32_accel_tables[t].used) continue;
+            struct W32AccelTable* table = &w32_accel_tables[t];
+            static const struct {
+                w32_u16 flags, key, command;
+            } fallback[] = {
+                {0x09, 'N', 1},  {0x09, 'O', 2},  {0x09, 'S', 3},
+                {0x09, 'P', 4},  {0x09, 'Z', 5},  {0x09, 'X', 6},
+                {0x09, 'C', 7},  {0x09, 'V', 8},  {0x09, 'A', 9},
+                {0x09, 'F', 10}, {0x09, 'H', 11}, {0x09, 'G', 12},
+                {0x01, 0x72, 13}, // F3
+                {0x01, 0x74, 14}, // F5
+            };
+            table->used = 1;
+            table->count = 0;
+            for (unsigned int i = 0;
+                 i < sizeof(fallback) / sizeof(fallback[0]); ++i) {
+                table->entries[table->count].flags = fallback[i].flags;
+                table->entries[table->count].key = fallback[i].key;
+                table->entries[table->count].command =
+                    fallback[i].command;
+                ++table->count;
+            }
+            return table;
+        }
+        w32_last_error = 8;
         return (void*)0;
     }
     for (int t = 0; t < W32_MAX_ACCEL_TABLES; ++t) {
@@ -2821,4 +2903,182 @@ static W32_API long w32_SHStrDupW(const unsigned short* source,
 static W32_API long w32_shcore_ordinal_170(int value) {
     (void)value;
     return 0;
+}
+
+// ------------------------------------------------------------------
+// Menus from RT_MENU templates, plus the MUI fallback menu.
+// MENUITEMTEMPLATE: u16 flags, u16 id (absent for MF_POPUP), then
+// a null-terminated wide text. MF_END (0x80) closes a level.
+// ------------------------------------------------------------------
+static const unsigned char* w32_menu_template_level(
+    const unsigned char* at, const unsigned char* end, void* menu) {
+    for (;;) {
+        if (at + 4 > end) return at;
+        w32_u32 flags = w32_rsrc_u16(at);
+        at += 2;
+        w32_u32 id = 0;
+        if (!(flags & 0x0010)) { // not MF_POPUP
+            id = w32_rsrc_u16(at);
+            at += 2;
+        }
+        char text[128];
+        int length = 0;
+        while (at + 2 <= end && w32_rsrc_u16(at)) {
+            if (length < 120) {
+                unsigned short wide[2];
+                wide[0] = (unsigned short)w32_rsrc_u16(at);
+                wide[1] = 0;
+                char narrow[8];
+                w32_copy_wstr(narrow, sizeof(narrow), wide);
+                for (int i = 0; narrow[i] && length < 126; ++i)
+                    text[length++] = narrow[i];
+            }
+            at += 2;
+        }
+        at += 2; // terminator
+        text[length] = '\0';
+        if (flags & 0x0010) {
+            void* popup = w32_CreatePopupMenu();
+            at = w32_menu_template_level(at, end, popup);
+            w32_AppendMenuA(menu, 0x10 /* MF_POPUP */,
+                            (unsigned long)popup, text);
+        } else if (id == 0 && length == 0) {
+            w32_AppendMenuA(menu, 0x800 /* MF_SEPARATOR */, 0,
+                            (const char*)0);
+        } else {
+            w32_u32 state = 0;
+            if (flags & 0x0008) state |= 0x8;    // MF_CHECKED
+            if (flags & 0x0003) state |= 0x3;    // MF_GRAYED/DISABLED
+            w32_AppendMenuA(menu, state, id, text);
+        }
+        if (flags & 0x0080) break; // MF_END
+    }
+    return at;
+}
+static void* w32_fallback_menu(void) {
+    // The layer's own menu for MUI-only programs; command ids match
+    // the fallback accelerator table.
+    void* bar = w32_CreateMenu();
+    if (!bar) return (void*)0;
+    void* file = w32_CreatePopupMenu();
+    w32_AppendMenuA(file, 0, 1, "&New\tCtrl+N");
+    w32_AppendMenuA(file, 0, 2, "&Open...\tCtrl+O");
+    w32_AppendMenuA(file, 0, 3, "&Save\tCtrl+S");
+    w32_AppendMenuA(file, 0, 15, "Save &As...");
+    w32_AppendMenuA(file, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(file, 0, 16, "Page Set&up...");
+    w32_AppendMenuA(file, 0, 4, "&Print...\tCtrl+P");
+    w32_AppendMenuA(file, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(file, 0, 17, "E&xit");
+    w32_AppendMenuA(bar, 0x10, (unsigned long)file, "&File");
+    void* edit = w32_CreatePopupMenu();
+    w32_AppendMenuA(edit, 0, 5, "&Undo\tCtrl+Z");
+    w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(edit, 0, 6, "Cu&t\tCtrl+X");
+    w32_AppendMenuA(edit, 0, 7, "&Copy\tCtrl+C");
+    w32_AppendMenuA(edit, 0, 8, "&Paste\tCtrl+V");
+    w32_AppendMenuA(edit, 0, 18, "De&lete\tDel");
+    w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(edit, 0, 10, "&Find...\tCtrl+F");
+    w32_AppendMenuA(edit, 0, 13, "Find &Next\tF3");
+    w32_AppendMenuA(edit, 0, 11, "&Replace...\tCtrl+H");
+    w32_AppendMenuA(edit, 0, 12, "&Go To...\tCtrl+G");
+    w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(edit, 0, 9, "Select &All\tCtrl+A");
+    w32_AppendMenuA(edit, 0, 14, "Time/&Date\tF5");
+    w32_AppendMenuA(bar, 0x10, (unsigned long)edit, "&Edit");
+    void* format = w32_CreatePopupMenu();
+    w32_AppendMenuA(format, 0, 19, "&Word Wrap");
+    w32_AppendMenuA(format, 0, 20, "&Font...");
+    w32_AppendMenuA(bar, 0x10, (unsigned long)format, "F&ormat");
+    void* view = w32_CreatePopupMenu();
+    w32_AppendMenuA(view, 0, 21, "&Status Bar");
+    w32_AppendMenuA(bar, 0x10, (unsigned long)view, "&View");
+    void* help = w32_CreatePopupMenu();
+    w32_AppendMenuA(help, 0, 22, "View &Help");
+    w32_AppendMenuA(help, 0x800, 0, (const char*)0);
+    w32_AppendMenuA(help, 0, 23, "&About Notepad");
+    w32_AppendMenuA(bar, 0x10, (unsigned long)help, "&Help");
+    return bar;
+}
+static W32_API void* w32_LoadMenuW(void* instance,
+                                   const unsigned short* name) {
+    (void)instance;
+    w32_u32 size = 0;
+    const unsigned char* data = (const unsigned char*)w32_rsrc_bytes(
+        W32_RT_MENU, (unsigned long)name, &size);
+    if (!data || size < 4) return w32_fallback_menu();
+    // MENUITEMTEMPLATEHEADER {u16 version, u16 offset}; version 0 is
+    // the classic template, version 1 is MENUEX (not parsed here).
+    if (w32_rsrc_u16(data) != 0) return w32_fallback_menu();
+    const unsigned char* at = data + 4 + w32_rsrc_u16(data + 2);
+    void* bar = w32_CreateMenu();
+    if (!bar) return (void*)0;
+    w32_menu_template_level(at, data + size, bar);
+    return bar;
+}
+static W32_API void* w32_LoadMenuIndirectW(const void* template_data) {
+    const unsigned char* data = (const unsigned char*)template_data;
+    if (!data || w32_rsrc_u16(data) != 0) return w32_fallback_menu();
+    const unsigned char* at = data + 4 + w32_rsrc_u16(data + 2);
+    void* bar = w32_CreateMenu();
+    if (!bar) return (void*)0;
+    w32_menu_template_level(at, data + 65536, bar);
+    return bar;
+}
+
+// Remaining delay-load imports measured from notepad.exe.
+static W32_API void w32_SHAddToRecentDocs(w32_u32 flags, const void* data) {
+    (void)flags;
+    (void)data;
+    // No recent-documents store in this shell yet; the call is a
+    // notification, so dropping it matches a shell with the
+    // feature turned off.
+}
+static W32_API int w32_GetPrinterDriverW(void* printer,
+                                         const unsigned short* environment,
+                                         w32_u32 level, void* buffer,
+                                         w32_u32 size, w32_u32* needed) {
+    (void)printer;
+    (void)environment;
+    (void)level;
+    (void)buffer;
+    (void)size;
+    if (needed) *needed = 0;
+    w32_last_error = 1801; // ERROR_INVALID_PRINTER_NAME
+    return 0;
+}
+static W32_API long w32_FindMimeFromData(void* context,
+                                         const unsigned short* url,
+                                         const void* data, w32_u32 size,
+                                         const unsigned short* mime,
+                                         w32_u32 flags,
+                                         unsigned short** out,
+                                         w32_u32 reserved) {
+    (void)context;
+    (void)url;
+    (void)data;
+    (void)size;
+    (void)flags;
+    (void)reserved;
+    if (!out) return -2147024809;
+    // Sniff the common text encodings Notepad opens; otherwise
+    // report the proposed type or octet-stream.
+    const char* result = "application/octet-stream";
+    const unsigned char* bytes = (const unsigned char*)data;
+    if (bytes && size >= 2 &&
+        ((bytes[0] == 0xFF && bytes[1] == 0xFE) ||
+         (bytes[0] == 0xFE && bytes[1] == 0xFF) ||
+         (size >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB &&
+          bytes[2] == 0xBF))) {
+        result = "text/plain";
+    } else if (mime) {
+        static char proposed[128];
+        w32_copy_wstr(proposed, sizeof(proposed), mime);
+        result = proposed;
+    }
+    static unsigned short wide[128];
+    w32_copy_to_wstr(wide, 128, result);
+    *out = wide;
+    return 0; // S_OK
 }

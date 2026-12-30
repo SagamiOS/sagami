@@ -143,6 +143,7 @@ struct W32Class {
     w32_u64 bg_brush;
     void* icon;
     void* cursor;
+    unsigned long menu_name; // lpszMenuName (resource id or name ptr)
 };
 
 static struct W32Window w32_windows[W32_MAX_WINDOWS];

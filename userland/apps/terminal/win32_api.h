@@ -585,7 +585,8 @@ struct W32WndClassExA {
 
 static unsigned short w32_register_class(const char* name, void* proc,
                                          w32_u32 style, w32_u64 bg_brush,
-                                         void* icon, void* cursor) {
+                                         void* icon, void* cursor,
+                                         unsigned long menu_name) {
     if (!name || !name[0]) {
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return 0;
@@ -604,6 +605,7 @@ static unsigned short w32_register_class(const char* name, void* proc,
             w32_classes[i].bg_brush = bg_brush;
             w32_classes[i].icon = icon;
             w32_classes[i].cursor = cursor;
+            w32_classes[i].menu_name = menu_name;
             return (unsigned short)(0xC000 + i);
         }
     }
@@ -614,13 +616,15 @@ static W32_API unsigned short w32_RegisterClassA(
     const struct W32WndClassA* wc) {
     if (!wc) return 0;
     return w32_register_class(wc->class_name, wc->proc, wc->style,
-                              wc->bg_brush, wc->icon, wc->cursor);
+                              wc->bg_brush, wc->icon, wc->cursor,
+                              (unsigned long)wc->menu_name);
 }
 static W32_API unsigned short w32_RegisterClassExA(
     const struct W32WndClassExA* wc) {
     if (!wc) return 0;
     return w32_register_class(wc->class_name, wc->proc, wc->style,
-                              wc->bg_brush, wc->icon, wc->cursor);
+                              wc->bg_brush, wc->icon, wc->cursor,
+                              (unsigned long)wc->menu_name);
 }
 static W32_API unsigned short w32_RegisterClassW(const void* wc) {
     // WNDCLASSW has the same layout; only the strings are UTF-16.
@@ -628,16 +632,16 @@ static W32_API unsigned short w32_RegisterClassW(const void* wc) {
     if (!a) return 0;
     char name[64];
     w32_copy_wstr(name, sizeof(name), (const unsigned short*)a->class_name);
-    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon,
-                              a->cursor);
+    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon, a->cursor,
+                              (unsigned long)a->menu_name);
 }
 static W32_API unsigned short w32_RegisterClassExW(const void* wc) {
     const struct W32WndClassExA* a = (const struct W32WndClassExA*)wc;
     if (!a) return 0;
     char name[64];
     w32_copy_wstr(name, sizeof(name), (const unsigned short*)a->class_name);
-    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon,
-                              a->cursor);
+    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon, a->cursor,
+                              (unsigned long)a->menu_name);
 }
 static W32_API int w32_UnregisterClassA(const char* name, void* instance) {
     (void)instance;
@@ -647,6 +651,8 @@ static W32_API int w32_UnregisterClassA(const char* name, void* instance) {
     return 1;
 }
 
+static W32_API void* w32_LoadMenuW(void* instance,
+                                   const unsigned short* name);
 static int w32_create_window(w32_u32 ex_style, const char* class_name,
                              const char* title, w32_u32 style, int x, int y,
                              int w, int h, int parent_index, w32_i64 id,
@@ -718,6 +724,12 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     win->list_sel = -1;
     if (!is_child && w32_menu_index_of((void*)(unsigned long)id) >= 0)
         win->menu = (void*)(unsigned long)id;
+    if (!is_child && !win->menu && cls && cls->menu_name) {
+        // Class menu (lpszMenuName): Windows loads it for every
+        // top-level window of the class.
+        win->menu = w32_LoadMenuW(
+            instance, (const unsigned short*)cls->menu_name);
+    }
     win->scroll_max = 100;
     win->wndproc = cls ? cls->proc : (void*)0;
     if (is_child) {
@@ -2053,7 +2065,41 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
         if (message == 0x00D7) {         // EM_POSFROMCHAR
             return 0;
         }
-        if (message == 0x00D8) return -1; // EM_CHARFROMPOS
+        if (message == 0x00D8) { // EM_CHARFROMPOS
+            // For an EDIT control lParam packs the client
+            // coordinates (MAKELPARAM x, y); a rich-edit style
+            // POINT pointer is also accepted. Return the
+            // character index in the low word and the line in
+            // the high word. Returning -1 here made a real
+            // editor spin waiting for a valid position, and
+            // dereferencing the packed form faulted.
+            int px, py;
+            if (lparam > 0x10000) {
+                const int* point = (const int*)(unsigned long)lparam;
+                px = point[0];
+                py = point[1];
+            } else {
+                px = (short)(lparam & 0xFFFF);
+                py = (short)((lparam >> 16) & 0xFFFF);
+            }
+            if (px < 0) px = 0;
+            if (py < 0) py = 0;
+            int want_line = py / 16;
+            int want_col = px / 8;
+            int line = 0, col = 0, index_at = 0;
+            for (int i = 0; win->text[i]; ++i) {
+                if (line == want_line && col >= want_col) break;
+                if (win->text[i] == '\n') {
+                    if (line == want_line) break;
+                    ++line;
+                    col = 0;
+                } else {
+                    ++col;
+                }
+                index_at = i + 1;
+            }
+            return (w32_i64)((line << 16) | (index_at & 0xFFFF));
+        }
     }
     // Status bar messages (SB_* = WM_USER + n).
     if (win->control_kind == W32_CTRL_STATUSBAR) {
@@ -2321,7 +2367,10 @@ static W32_API w32_i64 w32_SendMessageW(void* hwnd, w32_u32 message,
         return w32_SendMessageA(hwnd, message, wparam,
                                 (w32_i64)(unsigned long)narrow);
     }
-    return w32_SendMessageA(hwnd, message, wparam, lparam);
+    {
+        w32_i64 result = w32_SendMessageA(hwnd, message, wparam, lparam);
+        return result;
+    }
 }
 static W32_API int w32_PostMessageA(void* hwnd, w32_u32 message,
                                     w32_u64 wparam, w32_i64 lparam) {
@@ -3774,6 +3823,15 @@ static int w32_poll_input(void) {
             else if (code >= 113 && code <= 124)
                 vk = 0x70 + code - 113; // VK_F1..VK_F12
             if (target >= 0 && vk) {
+                print(w32_win(target) ? w32_win(target)->class_name
+                                      : "?");
+                print(" kind=");
+                print(w32_win(target) &&
+                              w32_win(target)->control_kind ==
+                                  W32_CTRL_EDIT
+                          ? "edit"
+                          : "other");
+                print("\n");
                 w32_post(target, WM_KEYDOWN, (w32_u64)vk, 0);
                 if (ch >= ' ' && ch <= '~')
                     w32_post(target, WM_CHAR, (w32_u64)(unsigned char)ch, 0);
