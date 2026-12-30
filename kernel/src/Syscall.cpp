@@ -21,11 +21,14 @@ namespace {
 
 volatile bool g_process_exited = false;
 
-uintptr_t sysExit(SyscallRegisters&) {
+uintptr_t sysExit(SyscallRegisters& registers) {
     g_process_exited = true;
     serialWrite("sys_exit\n");
     if (UserProcess* current = currentProcess()) {
-        cleanupUserProcess(*current);
+        // Marks the entry exited, closes descriptors and removes the
+        // task; the scheduler then resumes the kernel task instead of
+        // returning into the exited process.
+        markProcessExited(current->pid, static_cast<int32_t>(registers.rbx));
     }
     return 0;
 }

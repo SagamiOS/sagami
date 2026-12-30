@@ -39,7 +39,7 @@ uintptr_t alignUp(uintptr_t value) {
 
 void runEmbeddedInitProcess() {
     serialWrite("init: parse embedded ELF\n");
-    registerProcess("kernel", "running", 0);
+    registerProcess("kernel", 0);
 
     const auto* elf_start = sagami_init_elf_start;
     const auto* elf_end = sagami_init_elf_end;
@@ -194,18 +194,17 @@ void runEmbeddedInitProcess() {
         reinterpret_cast<uintptr_t>(fx_area);
 
     g_init_process = {};
-    g_init_process.pid = registerProcess(SAGAMI_INIT_PROGRAM_NAME, "running", static_cast<uint32_t>(elf_size / 1024 + 4));
     g_init_process.entry = image.entry;
     g_init_process.user_stack_top = kUserStackTop;
-    g_init_process.active = true;
-    g_init_process.esp = reinterpret_cast<uintptr_t>(frame);
+    g_init_process.kernel_frame = reinterpret_cast<uintptr_t>(frame);
     g_init_process.fd_table.initializeStandardFiles();
-    setCurrentProcess(&g_init_process);
+    registerUserProcess(g_init_process, SAGAMI_INIT_PROGRAM_NAME,
+                        static_cast<uint32_t>(elf_size / 1024 + 4));
 
-    addTask(reinterpret_cast<uintptr_t>(frame));
+    addTask(reinterpret_cast<uintptr_t>(frame), &g_init_process);
     serialWrite("init: ");
     serialWrite(SAGAMI_INIT_PROGRAM_NAME);
-    serialWrite(" task queued esp=");
+    serialWrite(" task queued frame=");
     serialWriteHex(reinterpret_cast<uintptr_t>(frame));
     serialWrite(" entry=");
     serialWriteHex(image.entry);

@@ -5,6 +5,7 @@
 #include "sagami/kernel/Scheduler.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Syscall.hpp"
+#include "sagami/kernel/UserProcess.hpp"
 #include <stddef.h>
 
 namespace sagami::kernel {
@@ -159,6 +160,15 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
         serialWrite(" rax=");
         serialWriteHex(frame->rax);
         serialWrite("\n");
+        if ((frame->cs & 3) == 3) {
+            // A faulting user process is terminated; the desktop and
+            // other tasks keep running.
+            if (UserProcess* current = currentProcess()) {
+                markProcessExited(current->pid,
+                                  -static_cast<int32_t>(frame->vector));
+            }
+            return resumeFrame(frame);
+        }
         for (;;) {
             asm volatile("cli; hlt");
         }
