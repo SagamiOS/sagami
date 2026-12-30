@@ -20,6 +20,14 @@ isr\number:
     jmp interruptCommon
 .endm
 
+.macro ISR_ERR number
+.global isr\number
+isr\number:
+    cli
+    pushq $\number
+    jmp interruptCommon
+.endm
+
 .macro IRQ number vector
 .global irq\number
 irq\number:
@@ -37,20 +45,20 @@ ISR_NOERR 4
 ISR_NOERR 5
 ISR_NOERR 6
 ISR_NOERR 7
-ISR_NOERR 8
+ISR_ERR 8
 ISR_NOERR 9
-ISR_NOERR 10
-ISR_NOERR 11
-ISR_NOERR 12
-ISR_NOERR 13
-ISR_NOERR 14
+ISR_ERR 10
+ISR_ERR 11
+ISR_ERR 12
+ISR_ERR 13
+ISR_ERR 14
 ISR_NOERR 15
 ISR_NOERR 16
-ISR_NOERR 17
+ISR_ERR 17
 ISR_NOERR 18
 ISR_NOERR 19
 ISR_NOERR 20
-ISR_NOERR 21
+ISR_ERR 21
 ISR_NOERR 22
 ISR_NOERR 23
 ISR_NOERR 24
@@ -80,6 +88,9 @@ IRQ 13 45
 IRQ 14 46
 IRQ 15 47
 
+/* Vectors 8, 10-14, 17 and 21 push an error code in hardware, so
+ * ISR_ERR must not push a dummy. All other vectors use ISR_NOERR so
+ * InterruptFrame always has the same layout. */
 interruptCommon:
     pushq %rax
     pushq %rbx

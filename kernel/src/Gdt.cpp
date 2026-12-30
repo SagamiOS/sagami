@@ -42,6 +42,7 @@ struct TssEntry {
 GdtEntry g_gdt[7] {};
 TssEntry g_tss {};
 alignas(16) uint8_t g_ring0_stack[65536];
+alignas(16) uint8_t g_ist1_stack[16384];
 
 GdtEntry makeEntry(uint32_t base, uint32_t limit, uint8_t access, uint8_t granularity) {
     return {
@@ -74,6 +75,7 @@ void initializeGdt() {
 
     g_tss = {};
     g_tss.rsp0 = reinterpret_cast<uintptr_t>(&g_ring0_stack[sizeof(g_ring0_stack)]);
+    g_tss.ist1 = reinterpret_cast<uintptr_t>(&g_ist1_stack[sizeof(g_ist1_stack)]);
     g_tss.iomap_base = sizeof(TssEntry);
 
     GdtPointer pointer {

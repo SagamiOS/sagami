@@ -48,12 +48,12 @@ DECLARE_IRQ(4); DECLARE_IRQ(5); DECLARE_IRQ(6); DECLARE_IRQ(7);
 DECLARE_IRQ(8); DECLARE_IRQ(9); DECLARE_IRQ(10); DECLARE_IRQ(11);
 DECLARE_IRQ(12); DECLARE_IRQ(13); DECLARE_IRQ(14); DECLARE_IRQ(15);
 
-void setGate(uint8_t index, void (*handler)(), uint8_t flags = 0x8E) {
+void setGate(uint8_t index, void (*handler)(), uint8_t flags = 0x8E, uint8_t ist = 0) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(handler);
     g_idt[index] = {
         .base_low = static_cast<uint16_t>(base & 0xFFFF),
         .selector = 0x08,
-        .ist = 0,
+        .ist = ist,
         .flags = flags,
         .base_middle = static_cast<uint16_t>((base >> 16) & 0xFFFF),
         .base_high = static_cast<uint32_t>(base >> 32),
@@ -89,7 +89,10 @@ void initializeIdt() {
     };
 
     for (uint8_t i = 0; i < 32; ++i) {
-        setGate(i, isrs[i]);
+        // NMI and double fault run on IST1 so a broken kernel stack
+        // cannot prevent them from being reported.
+        const uint8_t ist = (i == 2 || i == 8) ? 1 : 0;
+        setGate(i, isrs[i], 0x8E, ist);
     }
     for (uint8_t i = 0; i < 16; ++i) {
         setGate(32 + i, irqs[i]);
