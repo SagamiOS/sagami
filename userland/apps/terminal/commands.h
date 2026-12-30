@@ -293,3 +293,27 @@ static void command_hexdump(const char* args) {
         print("\n");
     }
 }
+
+static void command_cal(void) {
+    struct sagami_system_info info;
+    sagami_system_info(&info);
+    static const int days_in_month[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int year = info.year;
+    int month = info.month;
+    int days = days_in_month[month - 1];
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) days = 29;
+    // Zeller-like weekday for the 1st (Sakamoto).
+    static const int offset[12] = {0,3,2,5,0,3,5,1,4,6,2,4};
+    int y = month < 3 ? year - 1 : year;
+    int weekday = (y + y/4 - y/100 + y/400 + offset[month-1] + 1) % 7;
+    print_uint((unsigned int)year); print("-"); print_2digits((unsigned int)month); print("\n");
+    print("Su Mo Tu We Th Fr Sa\n");
+    for (int i = 0; i < weekday; ++i) print("   ");
+    for (int day = 1; day <= days; ++day) {
+        if (day < 10) print(" ");
+        print_uint((unsigned int)day);
+        print(" ");
+        if ((weekday + day) % 7 == 0) print("\n");
+    }
+    print("\n");
+}
