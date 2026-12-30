@@ -137,6 +137,15 @@ bool Desktop::activateSettingsControl(const WindowModel& window) {
     };
     const int32_t main_x = content.x + kSettingsSidebarWidth + 22;
     const int32_t main_w = content.width - kSettingsSidebarWidth - 44;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const Rect nav {content.x + 10, content.y + 54 + static_cast<int32_t>(i) * 36, kSettingsSidebarWidth - 20, 28};
+        if (containsPoint(nav, cursor_x_, cursor_y_)) {
+            settings_page_ = static_cast<uint8_t>(i);
+            render_requested_ = true;
+            return true;
+        }
+    }
+    if (settings_page_ != 0) return false;
     if (main_w < 260 || content.height < 220) {
         return false;
     }
