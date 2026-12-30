@@ -15,6 +15,12 @@ the kernel.
 - ELF64 userland programs loaded from an image embedded in the kernel
 - Framebuffer-based desktop with wallpaper rendering
 - Movable, resizable, minimizable, maximizable, and closable windows
+- Draggable desktop icons (native and Python apps on one grid):
+  drag to move, release to snap to the nearest free cell so icons
+  never overlap, click without moving to launch. Positions are
+  saved to `/tmp/desktop-icons.txt` on every drop and reloaded when
+  the desktop restarts; the only writable filesystem is the `/tmp`
+  tmpfs, so positions do not survive a reboot yet
 - Google Material Icons (Apache-2.0, see NOTICE) for window buttons,
   titlebars, the topbar, taskbar, desktop and context menu, drawn by
   a hand-written SVG path parser/rasteriser (`kernel/src/SvgPath.cpp`,
