@@ -44,6 +44,10 @@ enum class SyscallNumber : uint32_t {
     // Desktop -> shell: consume a pending bundled Python app launch
     // request (index into the shell app table, or -1 when none).
     PythonAppLaunch = 37,
+    // Change page permissions (prot: 1 read, 2 write, 4 exec).
+    // Writable pages stay non-executable (W^X). The Win32 loader uses
+    // this to make PE code pages executable after loading them.
+    Mprotect = 38,
 };
 
 struct KernelSystemInfo {

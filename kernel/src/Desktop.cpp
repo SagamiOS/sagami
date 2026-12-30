@@ -646,12 +646,13 @@ void Desktop::showClientWindow() {
             WindowModel& window = windows_[index];
             window.maximized = false;
             window.snapped = false;
+            const bool raw = displayClientRawChrome();
             window.frame.width = clampInt(
-                static_cast<int32_t>(frame.width) + 12, 320,
+                static_cast<int32_t>(frame.width) + (raw ? 0 : 12), 320,
                 maxInt(320, static_cast<int32_t>(screen_width_) - 16));
             window.frame.height = clampInt(
-                static_cast<int32_t>(frame.height) + kTitlebarHeight + 6 +
-                    kStatusBarHeight,
+                static_cast<int32_t>(frame.height) +
+                    (raw ? 0 : kTitlebarHeight + 6 + kStatusBarHeight),
                 240, maxInt(240, static_cast<int32_t>(screen_height_) - 44));
             window.frame.x = clampInt(
                 window.frame.x, 0,
@@ -696,8 +697,9 @@ bool Desktop::clientPointer(int32_t& x, int32_t& y) const {
     if (!displayClientFrame(frame)) {
         return false;
     }
-    const Rect destination =
-        clientFrameDestination(windows_[index].frame, frame.width, frame.height);
+    const Rect destination = clientFrameDestination(
+        windows_[index].frame, frame.width, frame.height,
+        displayClientRawChrome());
     if (destination.width <= 0 || destination.height <= 0 ||
         !containsPoint(destination, cursor_x_, cursor_y_)) {
         return false;

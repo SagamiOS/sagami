@@ -1,5 +1,6 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/DesktopInternal.hpp"
+#include "sagami/kernel/DisplayDevice.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
@@ -53,6 +54,28 @@ HitTarget Desktop::hitTest(const WindowModel& window) const {
     const Rect frame = window.frame;
     if (!rectContains(frame)) {
         return HitTarget::None;
+    }
+
+    if (window.kind == WindowKind::Doom && displayClientRawChrome()) {
+        // The frame carries its own decoration: caption buttons are
+        // the client's, the caption strip (minus the buttons at the
+        // right) drags the window, and the outer edge resizes it.
+        const bool left = cursor_x_ < frame.x + kBorderWidth;
+        const bool right = cursor_x_ >= frame.x + frame.width - kBorderWidth;
+        const bool top = cursor_y_ < frame.y + kBorderWidth;
+        const bool bottom = cursor_y_ >= frame.y + frame.height - kBorderWidth;
+        if (top && left) return HitTarget::CornerTopLeft;
+        if (top && right) return HitTarget::CornerTopRight;
+        if (bottom && left) return HitTarget::CornerBottomLeft;
+        if (bottom && right) return HitTarget::CornerBottomRight;
+        if (left) return HitTarget::BorderLeft;
+        if (right) return HitTarget::BorderRight;
+        if (bottom) return HitTarget::BorderBottom;
+        if (cursor_y_ < frame.y + 30 &&
+            cursor_x_ < frame.x + frame.width - 150) {
+            return HitTarget::Titlebar;
+        }
+        return HitTarget::Client;
     }
 
     const Rect close_button {frame.x + chrome::buttonX(frame.width, 0), frame.y + chrome::kButtonTop, kButtonSize, kButtonSize};

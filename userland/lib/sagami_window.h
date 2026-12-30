@@ -121,6 +121,25 @@ static inline int sagami_window_present(sagami_window_t* window) {
                : 0;
 }
 
+// Raw chrome mode: the frame already contains the window decoration
+// (the Win32 runtime draws a Windows 7 Aero frame), so the desktop
+// shows it as the whole window. Set before the first present.
+static inline int sagami_window_set_raw_chrome(sagami_window_t* window,
+                                               int raw) {
+    if (!window || window->display_fd < 0) return -1;
+    struct sagami_display_command command;
+    command.type = 5; // WindowChrome
+    command.buffer_fd = 0;
+    command.x = 0;
+    command.y = 0;
+    command.width = raw ? 1u : 0u;
+    command.height = 0;
+    return sagami_write(window->display_fd, (const char*)&command,
+                        (int)sizeof(command)) < 0
+               ? -1
+               : 0;
+}
+
 // Hide the window and release the client slot. The frame mapping is
 // left in place so the window can be reopened in the same process.
 static inline void sagami_window_close(sagami_window_t* window) {

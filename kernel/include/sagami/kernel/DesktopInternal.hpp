@@ -185,7 +185,12 @@ inline uint32_t clampUint(uint32_t value, uint32_t max_value) {
 // Rendering and pointer mapping share this so clicks line up with
 // the pixels the client submitted.
 inline Rect clientFrameDestination(Rect window_frame, uint32_t frame_width,
-                                   uint32_t frame_height) {
+                                   uint32_t frame_height,
+                                   bool raw_chrome = false) {
+    if (raw_chrome) {
+        // The frame is the whole window (client-drawn decoration).
+        return window_frame;
+    }
     const Rect content {
         window_frame.x + 6,
         window_frame.y + kTitlebarHeight,

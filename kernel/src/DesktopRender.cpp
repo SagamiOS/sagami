@@ -121,6 +121,13 @@ Rect Desktop::cursorDamageRect() const {
 void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& window) {
     WindowModel rendered_window = window;
     rendered_window.frame = animatedWindowFrame(window);
+    if (rendered_window.kind == WindowKind::Doom &&
+        displayClientRawChrome() && !window.closing) {
+        // The client frame carries its own decoration (Win32 Aero
+        // frame); drawing the desktop chrome too would double it.
+        drawDoom(framebuffer, rendered_window);
+        return;
+    }
     if (window.opening || window.closing) {
         drawOpeningWindowPreview(framebuffer, rendered_window);
         return;
@@ -194,10 +201,14 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
                       "640x400 native");
         return;
     }
-    const Rect destination =
-        clientFrameDestination(window.frame, frame.width, frame.height);
+    const bool raw = displayClientRawChrome();
+    const Rect destination = clientFrameDestination(
+        window.frame, frame.width, frame.height, raw);
     const BitmapSprite sprite {frame.width, frame.height, frame.pixels, false};
     framebuffer.drawSpriteScaled(sprite, destination);
+    if (raw) {
+        return;
+    }
     char left[64];
     int32_t index = appendNum(left, sizeof(left), 0, frame.width);
     index = appendText(left, sizeof(left), index, "x");

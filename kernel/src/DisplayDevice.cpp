@@ -28,6 +28,7 @@ uint32_t g_client_width = 0;
 uint32_t g_client_height = 0;
 uint32_t g_client_sequence = 0;
 bool g_client_active = false;
+bool g_client_raw_chrome = false;
 char g_client_title[64] = "DOOM";
 
 constexpr uint32_t kEventCapacity = 32;
@@ -221,8 +222,16 @@ int32_t displayWrite(File&, const char* buffer, uint32_t length) {
     }
 
     if (command->type ==
+        static_cast<uint32_t>(DisplayCommandType::WindowChrome)) {
+        g_client_raw_chrome = command->width != 0;
+        ++g_client_sequence;
+        return static_cast<int32_t>(sizeof(DisplayCommand));
+    }
+
+    if (command->type ==
         static_cast<uint32_t>(DisplayCommandType::WindowClose)) {
         g_client_active = false;
+        g_client_raw_chrome = false;
         g_client_width = 0;
         g_client_height = 0;
         ++g_client_sequence;
@@ -331,6 +340,10 @@ bool displayClientActive() {
 
 const char* displayClientTitle() {
     return g_client_title;
+}
+
+bool displayClientRawChrome() {
+    return g_client_raw_chrome;
 }
 
 } // namespace sagami::kernel

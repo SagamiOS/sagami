@@ -179,3 +179,9 @@ static inline long sagami_clock_ms(void) {
 static inline int sagami_python_app_launch(void) {
     return (int)sagami_syscall3(37, 0, 0, 0);
 }
+
+// Page permissions: prot 1 read, 2 write, 4 exec (writable pages
+// stay non-executable). Used by the Win32 PE loader.
+static inline int sagami_mprotect(void* address, int length, int prot) {
+    return (int)sagami_syscall3(38, (long)address, length, prot);
+}

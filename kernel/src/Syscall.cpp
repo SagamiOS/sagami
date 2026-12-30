@@ -83,6 +83,27 @@ uintptr_t sysMmap(SyscallRegisters& registers) {
     return requested_address;
 }
 
+uintptr_t sysMprotect(SyscallRegisters& registers) {
+    const uintptr_t address = registers.rbx & ~(kPageSize - 1);
+    const uintptr_t length = registers.r10;
+    const uint32_t prot = static_cast<uint32_t>(registers.rdx);
+    if (length == 0 || address < kUserBase || address >= kUserLimit ||
+        length > kUserLimit - address || (prot & ~7u) != 0) {
+        return static_cast<uintptr_t>(-22); // EINVAL
+    }
+    const uintptr_t end = (registers.rbx + length + kPageSize - 1) &
+                          ~(kPageSize - 1);
+    uint64_t flags = 0;
+    if ((prot & 2u) != 0) flags |= PageWritable;
+    if ((prot & 4u) == 0) flags |= PageNoExecute;
+    for (uintptr_t page = address; page < end; page += kPageSize) {
+        if (!setUserPageFlags(page, flags)) {
+            return static_cast<uintptr_t>(-14); // EFAULT
+        }
+    }
+    return 0;
+}
+
 uintptr_t sysRead(SyscallRegisters& registers) {
     const uint32_t fd = static_cast<uint32_t>(registers.rbx);
     if (registers.rdx > kMaxIoLength) {
@@ -542,6 +563,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mkdir)] = sysMkdir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::PythonAppLaunch)] =
         sysPythonAppLaunch;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Mprotect)] = sysMprotect;
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {

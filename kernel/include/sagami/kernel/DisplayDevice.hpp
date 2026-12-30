@@ -27,6 +27,11 @@ enum class DisplayCommandType : uint32_t {
     WindowTitle = 3,
     // The client is done: hide the client window until the next frame.
     WindowClose = 4,
+    // Raw chrome mode (width != 0): the client frame already contains
+    // its own window decoration (the Win32 runtime draws a Windows 7
+    // Aero frame), so the desktop shows the frame as the whole window
+    // without its own title bar or status bar.
+    WindowChrome = 5,
 };
 
 struct DisplayCommand {
@@ -68,5 +73,7 @@ uint32_t displayClientFrameSequence();
 bool displayClientActive();
 // Title set with WindowTitle ("DOOM" until a client sets one).
 const char* displayClientTitle();
+// True while the client supplies its own window decoration.
+bool displayClientRawChrome();
 
 } // namespace sagami::kernel
