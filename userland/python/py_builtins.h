@@ -406,6 +406,11 @@ static int py_tk_get_attr(PyValue value, const char* name, int length,
 static int py_qt_is_module(const char* name);
 static PyValue py_qt_module_constant(const char* module, const char* name,
                                      int length, int* found);
+// Stdlib / GUI shims (py_shims.h, included later).
+static int py_shim_is_module(const char* name);
+static PyValue py_shim_module_constant(const char* module,
+                                       const char* name, int length,
+                                       int* found);
 
 static int py_get_attr(PyValue value, const char* name, int length, int line,
                        PyValue* out) {
@@ -547,7 +552,19 @@ static const char* const py_known_modules[] = {
     "math", "sys", "os", "os.path", "sys.stdout", "time", "random", "string",
     "tkinter", "tkinter.ttk", "tkinter.messagebox",
     "PyQt5", "PyQt6", "PyQt5.QtWidgets", "PyQt6.QtWidgets",
-    "PyQt5.QtCore", "PyQt6.QtCore", "PyQt5.QtGui", "PyQt6.QtGui"
+    "PyQt5.QtCore", "PyQt6.QtCore", "PyQt5.QtGui", "PyQt6.QtGui",
+    "json", "re", "collections", "itertools", "functools", "datetime",
+    "pathlib", "csv", "urllib", "urllib.parse", "urllib.request",
+    "urllib.error", "textwrap", "statistics", "heapq", "bisect",
+    "base64", "binascii", "hashlib", "copy", "operator", "io",
+    "enum", "dataclasses", "typing",
+    "pygame", "pygame.display", "pygame.event", "pygame.draw",
+    "pygame.font", "pygame.time", "pygame.key", "pygame.mouse",
+    "pygame.locals", "customtkinter", "wx", "PySimpleGUI",
+    "dearpygui", "dearpygui.dearpygui", "kivy", "kivy.app",
+    "kivy.uix.widget", "kivy.uix.label", "kivy.uix.button",
+    "kivy.uix.textinput", "kivy.uix.boxlayout", "kivy.clock",
+    "kivy.core.window"
 };
 
 static PyValue py_make_module(const char* name, int length, int line) {
@@ -591,6 +608,8 @@ static PyValue py_module_constant(const char* module, const char* name, int leng
         return py_tk_module_constant(name, length, found);
     } else if (py_qt_is_module(module)) {
         return py_qt_module_constant(module, name, length, found);
+    } else if (py_shim_is_module(module)) {
+        return py_shim_module_constant(module, name, length, found);
     } else if (py_streq(module, "string")) {
         if (py_slice_eq(name, length, "ascii_lowercase")) {
             return py_str("abcdefghijklmnopqrstuvwxyz");

@@ -44,6 +44,8 @@ static PyValue py_make_module(const char* name, int length, int line);
 static PyValue py_iterate(PyValue value, int line);
 static PyValue py_binary(const char* op, PyValue a, PyValue b, int line);
 static int py_tk_star_import(struct PyEnv* env, int line);
+static int py_shim_star_import(const char* module, struct PyEnv* env,
+                               int line);
 static int py_qt_star_import(const char* module, struct PyEnv* env,
                              int line);
 static void py_tk_set_option(PyValue widget, PyValue key, PyValue value,
@@ -1848,12 +1850,14 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                             }
                             module_name[n] = '\0';
                             if (py_qt_star_import(module_name, env,
-                                                  node->line)) {
+                                                  node->line) ||
+                                py_shim_star_import(module_name, env,
+                                                    node->line)) {
                                 continue;
                             }
                         }
                         py_set_error("ImportError",
-                                     "star imports are only supported for tkinter and PyQt",
+                                     "star imports are not supported for this module",
                                      node->line);
                         return;
                     }
