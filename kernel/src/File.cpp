@@ -79,6 +79,20 @@ int32_t FileDescriptorTable::install(File* file) {
     return -24; // EMFILE
 }
 
+int32_t FileDescriptorTable::installAt(uint32_t fd, File* file) {
+    if (fd >= max_files || file == nullptr) {
+        return -9; // EBADF
+    }
+    if (files_[fd] == file) {
+        return static_cast<int32_t>(fd);
+    }
+    if (files_[fd] != nullptr) {
+        close(fd);
+    }
+    files_[fd] = file;
+    return static_cast<int32_t>(fd);
+}
+
 File* FileDescriptorTable::get(uint32_t fd) {
     if (fd >= max_files) {
         return nullptr;

@@ -14,6 +14,39 @@ enum class ProcessState : uint32_t {
     Killed,
 };
 
+// One mapped range of the user address space. The Linux-personality
+// mmap/munmap/mprotect/brk implementation uses this table to know
+// which pages it may free (anonymous, file copies, heap) and which it
+// must only unmap (image, stack, shared memory objects).
+enum class VmaKind : uint32_t {
+    Image,
+    Stack,
+    Heap,
+    Anonymous,
+    FileCopy,
+    SharedObject,
+};
+
+struct UserVma {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    uint32_t prot = 0; // Linux PROT_READ/WRITE/EXEC bits
+    VmaKind kind = VmaKind::Anonymous;
+    bool used = false;
+};
+
+// What a descriptor refers to, for Linux fstat/getdents64. Recorded
+// when the descriptor is created through the Linux layer; native
+// descriptors stay Unknown.
+enum class FdKind : uint32_t {
+    Unknown,
+    Stdio,
+    File,
+    Directory,
+    Device,
+    Pipe,
+};
+
 struct UserProcess {
     uint32_t pid = 0;
     uintptr_t entry = 0;
@@ -25,6 +58,26 @@ struct UserProcess {
     ProcessState state = ProcessState::Running;
     int32_t exit_code = 0;
     char name[24] {};
+
+    // Linux personality state (unused for native programs).
+    bool linux_personality = false;
+    uintptr_t load_bias = 0;
+    uintptr_t brk_start = 0;
+    uintptr_t brk_current = 0;
+    uintptr_t mmap_next = 0; // bump pointer for anonymous mappings
+    uintptr_t fs_base = 0;   // arch_prctl ARCH_SET_FS value
+    uintptr_t clear_child_tid = 0;
+    uintptr_t robust_list = 0;
+    uint64_t signal_mask = 0;
+    uint64_t signal_handlers[64] {};
+    uint64_t signal_flags[64] {};
+    uint32_t umask_value = 0022;
+    char cwd[128] {}; // initialised to "/" by the loader
+    UserVma vmas[64] {};
+    FdKind fd_kind[FileDescriptorTable::max_files] {};
+    char fd_path[FileDescriptorTable::max_files][128] {};
+    uint32_t fd_dir_index[FileDescriptorTable::max_files] {};
+    uint32_t fd_flags[FileDescriptorTable::max_files] {}; // Linux O_* flags
 };
 
 struct ProcessSnapshot {

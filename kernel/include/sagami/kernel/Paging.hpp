@@ -7,8 +7,11 @@ namespace sagami::kernel {
 constexpr uintptr_t kPageSize = 4096;
 constexpr uintptr_t kKernelBase = 0x00000000;
 constexpr uintptr_t kUserBase = 0x40000000;
-// User mappings live in the 1 GiB..1 GiB+66 MiB window plus the stack
+// User mappings live in the 1 GiB..1 GiB+128 MiB window plus the stack
 // window below kUserStackTop. Everything outside is supervisor-only.
+// The 128 MiB window holds the loaded image, its brk heap and the
+// Linux-personality mmap arena (see docs/linux-compatibility.md).
+constexpr uintptr_t kUserWindowEnd = 0x48000000;
 constexpr uintptr_t kUserLimit = 0xC0000000;
 constexpr uintptr_t kUserStackTop = 0xBFFF0000;
 
@@ -29,5 +32,14 @@ void freePage(uintptr_t physical_address);
 bool mapUserPage(uintptr_t virtual_address, uintptr_t physical_address, uint64_t flags);
 bool unmapUserPage(uintptr_t virtual_address);
 bool isUserRangeMapped(uintptr_t virtual_address, uintptr_t length, bool writable);
+// Physical frame behind a user page, or 0 when the page is not mapped.
+// Lets the ELF loader merge page-sharing segments and lets munmap free
+// anonymous pages without a separate bookkeeping table.
+uintptr_t userPagePhysical(uintptr_t virtual_address);
+// Raw leaf entry for a user page, or 0 when unmapped.
+uint64_t userPageEntry(uintptr_t virtual_address);
+// Replaces the permission bits of a mapped user page, keeping its frame.
+// Writable pages stay non-executable (W^X), as in mapUserPage.
+bool setUserPageFlags(uintptr_t virtual_address, uint64_t flags);
 
 } // namespace sagami::kernel

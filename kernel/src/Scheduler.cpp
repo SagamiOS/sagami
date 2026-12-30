@@ -20,6 +20,24 @@ uint32_t g_current_task = 0;
 bool g_initialized = false;
 bool g_logged_user_switch = false;
 
+// FS base is per-process state (Linux TLS via arch_prctl). The kernel
+// itself never uses FS, so it runs with a base of 0; a user task's
+// base is saved on switch-out and restored on switch-in.
+constexpr uint32_t kMsrFsBase = 0xC0000100;
+
+uintptr_t readFsBase() {
+    uint32_t low = 0;
+    uint32_t high = 0;
+    asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(kMsrFsBase));
+    return (static_cast<uintptr_t>(high) << 32) | low;
+}
+
+void writeFsBase(uintptr_t value) {
+    asm volatile("wrmsr" : : "c"(kMsrFsBase),
+                 "a"(static_cast<uint32_t>(value)),
+                 "d"(static_cast<uint32_t>(value >> 32)));
+}
+
 } // namespace
 
 void initializeScheduler() {
@@ -72,8 +90,14 @@ uintptr_t schedule(InterruptFrame* frame) {
         if (next == g_current_task && current_active) {
             return reinterpret_cast<uintptr_t>(frame);
         }
+        if (UserProcess* outgoing = g_tasks[g_current_task].process) {
+            outgoing->fs_base = readFsBase();
+        }
         g_current_task = next;
         setCurrentProcess(g_tasks[next].process);
+        writeFsBase(g_tasks[next].process != nullptr
+                        ? g_tasks[next].process->fs_base
+                        : 0);
         if (g_tasks[next].process != nullptr && !g_logged_user_switch) {
             g_logged_user_switch = true;
             serialWrite("scheduler: switching to user task\n");

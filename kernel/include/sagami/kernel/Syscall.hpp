@@ -80,9 +80,12 @@ struct KernelDirEntry {
     uint32_t size = 0;
 };
 
-// Syscall ABI: number in rax, arguments in rbx, r10, rdx. r10 carries
-// the second argument because SYSCALL overwrites rcx with the return
-// address (the same reason Linux uses r10).
+// Native syscall ABI: number in rax, arguments in rbx, r10, rdx. r10
+// carries the second argument because SYSCALL overwrites rcx with the
+// return address (the same reason Linux uses r10 for its fourth).
+// Linux-personality processes use the Linux register assignment
+// instead (rdi, rsi, rdx, r10, r8, r9); the full set is carried here
+// so both dispatchers see every argument register.
 struct SyscallRegisters {
     uintptr_t rax = 0;
     uintptr_t rbx = 0;
@@ -91,6 +94,8 @@ struct SyscallRegisters {
     uintptr_t rsi = 0;
     uintptr_t rdi = 0;
     uintptr_t rbp = 0;
+    uintptr_t r8 = 0;
+    uintptr_t r9 = 0;
 };
 
 void initializeSyscalls();
@@ -100,6 +105,9 @@ void initializeSyscalls();
 void enterKernelGs();
 void switchToUserGs();
 uintptr_t dispatchSyscall(SyscallRegisters& registers);
+// Linux x86-64 syscall ABI for processes with the Linux personality
+// (see docs/linux-compatibility.md). Implemented in LinuxSyscall.cpp.
+uintptr_t dispatchLinuxSyscall(SyscallRegisters& registers);
 uint32_t debugSysWriteCount();
 bool debugProcessExited();
 

@@ -12,7 +12,7 @@ namespace sagami::kernel {
 namespace {
 
 constexpr uint32_t kIdentityGigabytes = 64;
-constexpr uint32_t kUserExtraTables = 33;
+constexpr uint32_t kUserExtraTables = 64; // 64 * 2 MiB = 128 MiB user window
 // The first 16 MiB (kernel image) is mapped with 4 KiB pages so text,
 // rodata and data can carry different permissions. The rest of the
 // identity map uses 2 MiB supervisor pages, writable and non-executable.
@@ -268,6 +268,41 @@ bool unmapUserPage(uintptr_t virtual_address) {
         return false;
     }
     table[(virtual_address >> 12) & 0x1FF] = 0;
+    invalidate(virtual_address);
+    return true;
+}
+
+uintptr_t userPagePhysical(uintptr_t virtual_address) {
+    const uint64_t entry = userPageEntry(virtual_address);
+    if ((entry & PagePresent) == 0) {
+        return 0;
+    }
+    return static_cast<uintptr_t>(entry & kAddressMask);
+}
+
+uint64_t userPageEntry(uintptr_t virtual_address) {
+    const uint64_t* table = userPageTableFor(virtual_address);
+    if (table == nullptr) {
+        return 0;
+    }
+    return table[(virtual_address >> 12) & 0x1FF];
+}
+
+bool setUserPageFlags(uintptr_t virtual_address, uint64_t flags) {
+    uint64_t* table = userPageTableFor(virtual_address);
+    if (table == nullptr) {
+        return false;
+    }
+    uint64_t& entry = table[(virtual_address >> 12) & 0x1FF];
+    if ((entry & PagePresent) == 0) {
+        return false;
+    }
+    entry = (entry & kAddressMask) | PagePresent | PageUser |
+            (flags & (PageWritable | PageWriteThrough | PageCacheDisable |
+                      PageNoExecute));
+    if ((entry & PageWritable) != 0) {
+        entry |= PageNoExecute; // W^X for user pages
+    }
     invalidate(virtual_address);
     return true;
 }

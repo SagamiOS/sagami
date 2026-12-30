@@ -106,8 +106,13 @@ bool createUserProcessFromElf(const uint8_t* image, size_t size, UserProcess& pr
         return false;
     }
 
-    process = {};
+    process = UserProcess{};
     process.entry = elf.entry;
+    process.linux_personality = elf.linux_personality;
+    process.load_bias = elf.load_bias;
+    process.brk_start = elf.brk_start;
+    process.brk_current = elf.brk_start;
+    process.cwd[0] = '/';
     process.user_stack_top = kDefaultUserStackTop;
     process.segment_count = elf.segment_count;
     for (uint32_t i = 0; i < elf.segment_count; ++i) {

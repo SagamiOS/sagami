@@ -119,6 +119,8 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/InitProcess.cpp \
 	kernel/src/InputDevice.cpp \
 	kernel/src/InputQueue.cpp \
+	kernel/src/LinuxSyscall.cpp \
+	kernel/src/LinuxSyscallFs.cpp \
 	kernel/src/MaterialIcon.cpp \
 	kernel/src/Memory.cpp \
 	kernel/src/MemoryObject.cpp \

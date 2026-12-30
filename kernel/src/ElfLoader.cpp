@@ -12,6 +12,11 @@ constexpr uint8_t kElfMagic2 = 'L';
 constexpr uint8_t kElfMagic3 = 'F';
 constexpr uint8_t kElfClass64 = 2;
 constexpr uint16_t kElfTypeExecutable = 2;
+constexpr uint16_t kElfTypeDynamic = 3;
+constexpr uint32_t kProgramInterp = 3;
+constexpr uint32_t kProgramNote = 4;
+constexpr uint32_t kProgramTls = 7;
+constexpr uint32_t kProgramGnuRelro = 0x6474E552;
 constexpr uint16_t kElfMachineX86_64 = 62;
 constexpr uint32_t kProgramLoad = 1;
 constexpr uint8_t kElfDataLittleEndian = 1;
@@ -63,7 +68,7 @@ ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_ima
     const auto* header = reinterpret_cast<const Elf64Header*>(image);
     if (header->ident[0] != kElfMagic0 || header->ident[1] != kElfMagic1 ||
         header->ident[2] != kElfMagic2 || header->ident[3] != kElfMagic3 ||
-        header->type != kElfTypeExecutable) {
+        (header->type != kElfTypeExecutable && header->type != kElfTypeDynamic)) {
         return ElfLoadResult::InvalidHeader;
     }
 
@@ -89,7 +94,17 @@ ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_ima
     }
 
     out_image = {};
-    out_image.entry = static_cast<uintptr_t>(header->entry);
+    out_image.type = header->type;
+    // Position-independent images are relocated into the user window.
+    // ET_EXEC images must already be linked inside it; the classic
+    // Linux link address (0x400000) is below the window and cannot be
+    // mapped without replacing kernel identity pages, so such images
+    // are rejected as InvalidSegment below.
+    out_image.load_bias = header->type == kElfTypeDynamic ? kUserBase : 0;
+    out_image.entry = out_image.load_bias + static_cast<uintptr_t>(header->entry);
+    out_image.program_header_count = header->program_header_count;
+    out_image.program_header_entry_size = header->program_header_entry_size;
+    out_image.linux_personality = header->type == kElfTypeDynamic;
 
     for (uint16_t i = 0; i < header->program_header_count; ++i) {
         const size_t offset = ph_offset + static_cast<size_t>(i) * header->program_header_entry_size;
@@ -98,6 +113,13 @@ ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_ima
         }
 
         const auto* program = reinterpret_cast<const Elf64ProgramHeader*>(image + offset);
+        if (program->type == kProgramInterp) {
+            return ElfLoadResult::UnsupportedInterpreter;
+        }
+        if (program->type == kProgramNote || program->type == kProgramTls ||
+            program->type == kProgramGnuRelro) {
+            out_image.linux_personality = true;
+        }
         if (program->type != kProgramLoad) {
             continue;
         }
@@ -116,39 +138,50 @@ ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_ima
             return ElfLoadResult::InvalidSegment;
         }
         if (program->memory_size > 0) {
-            const uint64_t segment_start = program->virtual_address;
+            const uint64_t segment_start = out_image.load_bias + program->virtual_address;
             const uint64_t segment_end = segment_start + program->memory_size;
-            if (segment_start < kUserBase || segment_end > kUserLimit ||
+            if (segment_start < kUserBase || segment_end > kUserWindowEnd ||
                 segment_end < segment_start) {
                 return ElfLoadResult::InvalidSegment;
             }
             if (program->align > 1) {
                 if ((program->align & (program->align - 1)) != 0 ||
-                    (segment_start % program->align) != (program->offset % program->align)) {
+                    (program->virtual_address % program->align) !=
+                        (program->offset % program->align)) {
                     return ElfLoadResult::InvalidSegment;
                 }
             }
-            // The loader maps whole pages per segment, so page ranges
-            // must not overlap or the later segment would silently
-            // replace the earlier one's pages.
-            const uint64_t page_start = segment_start & ~static_cast<uint64_t>(kPageSize - 1);
-            const uint64_t page_end = (segment_end + kPageSize - 1) &
-                                      ~static_cast<uint64_t>(kPageSize - 1);
+            // Segments may share a page (Linux linkers pack the RELRO
+            // tail and the writable head into one page); the mapping
+            // code merges those. Byte ranges must not overlap, though:
+            // the later copy would silently overwrite the earlier one.
             for (uint32_t existing = 0; existing < out_image.segment_count; ++existing) {
                 const ElfLoadSegment& other = out_image.segments[existing];
-                const uint64_t other_start =
-                    other.virtual_address & ~static_cast<uint64_t>(kPageSize - 1);
-                const uint64_t other_end =
-                    (other.virtual_address + other.memory_size + kPageSize - 1) &
-                    ~static_cast<uint64_t>(kPageSize - 1);
-                if (page_start < other_end && other_start < page_end) {
+                if (other.memory_size == 0) {
+                    continue;
+                }
+                const uint64_t other_start = other.virtual_address;
+                const uint64_t other_end = other_start + other.memory_size;
+                if (segment_start < other_end && other_start < segment_end) {
                     return ElfLoadResult::InvalidSegment;
                 }
             }
+            if (segment_end > out_image.image_end) {
+                out_image.image_end = static_cast<uintptr_t>(segment_end);
+            }
+        }
+        // AT_PHDR: the program headers are usable in user memory only
+        // when a load segment covers their file range.
+        if (program->file_size > 0 && ph_offset >= program->offset &&
+            ph_offset + ph_size <= program->offset + program->file_size) {
+            out_image.program_header_address = static_cast<uintptr_t>(
+                out_image.load_bias + program->virtual_address +
+                (ph_offset - program->offset));
         }
 
         out_image.segments[out_image.segment_count++] = {
-            .virtual_address = static_cast<uintptr_t>(program->virtual_address),
+            .virtual_address = static_cast<uintptr_t>(out_image.load_bias +
+                                                      program->virtual_address),
             .file_offset = static_cast<size_t>(program->offset),
             .file_size = static_cast<size_t>(program->file_size),
             .memory_size = static_cast<size_t>(program->memory_size),
@@ -159,6 +192,8 @@ ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_ima
     if (out_image.segment_count == 0) {
         return ElfLoadResult::InvalidSegment;
     }
+    out_image.brk_start =
+        (out_image.image_end + kPageSize - 1) & ~static_cast<uintptr_t>(kPageSize - 1);
     for (uint32_t i = 0; i < out_image.segment_count; ++i) {
         const ElfLoadSegment& segment = out_image.segments[i];
         if ((segment.flags & kSegmentExecute) != 0 &&

@@ -15,7 +15,6 @@
 #include "sagami/kernel/Vfs.hpp"
 #include "sagami/kernel/RamFs.hpp"
 #include "sagami/kernel/Io.hpp"
-
 namespace sagami::kernel {
 
 namespace {
@@ -539,6 +538,13 @@ void initializeSyscalls() {
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {
+    // The native and Linux number spaces overlap (Linux write is 1,
+    // native exit is 1), so the personality decided at ELF load time
+    // selects the dispatcher.
+    if (UserProcess* current = currentProcess();
+        current != nullptr && current->linux_personality) {
+        return dispatchLinuxSyscall(registers);
+    }
     const uint32_t number = static_cast<uint32_t>(registers.rax);
     if (number >= 64 || g_handlers[number] == nullptr) {
         return static_cast<uintptr_t>(-38);

@@ -129,6 +129,8 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
             .rsi = frame->rsi,
             .rdi = frame->rdi,
             .rbp = frame->rbp,
+            .r8 = frame->r8,
+            .r9 = frame->r9,
         };
         frame->rax = dispatchSyscall(registers);
         return resumeFrame(frame);

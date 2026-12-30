@@ -117,7 +117,18 @@ int32_t rtcClose(File& file) {
     if (slot != nullptr) slot->used = false;
     return 0;
 }
-const FileOps g_rtc_ops {.read = rtcRead, .close = rtcClose};
+int32_t rtcSeek(File& file, int32_t offset, uint32_t whence) {
+    auto* slot = static_cast<RtcSlot*>(file.private_data);
+    if (slot == nullptr) return -14;
+    int64_t base = whence == 1 ? slot->offset : whence == 2 ? slot->length : 0;
+    if (whence > 2) return -22;
+    const int64_t target = base + offset;
+    if (target < 0) return -22;
+    slot->offset = target > slot->length ? slot->length
+                                         : static_cast<uint32_t>(target);
+    return static_cast<int32_t>(slot->offset);
+}
+const FileOps g_rtc_ops {.read = rtcRead, .close = rtcClose, .seek = rtcSeek};
 File* openRtcFile() {
     for (auto& slot : g_rtc_slots) {
         if (!slot.used) {
@@ -251,9 +262,22 @@ int32_t virtualFileClose(File& file) {
     return 0;
 }
 
+int32_t virtualFileSeek(File& file, int32_t offset, uint32_t whence) {
+    auto* slot = static_cast<VirtualFileSlot*>(file.private_data);
+    if (slot == nullptr) return -14;
+    int64_t base = whence == 1 ? slot->offset : whence == 2 ? slot->length : 0;
+    if (whence > 2) return -22;
+    const int64_t target = base + offset;
+    if (target < 0) return -22;
+    slot->offset = target > slot->length ? slot->length
+                                         : static_cast<uint32_t>(target);
+    return static_cast<int32_t>(slot->offset);
+}
+
 const FileOps g_virtual_file_ops {
     .read = virtualFileRead,
     .close = virtualFileClose,
+    .seek = virtualFileSeek,
 };
 
 struct WadFileSlot {
@@ -295,9 +319,23 @@ int32_t wadFileClose(File& file) {
     return 0;
 }
 
+int32_t wadFileSeek(File& file, int32_t offset, uint32_t whence) {
+    auto* slot = static_cast<WadFileSlot*>(file.private_data);
+    uintptr_t start = 0;
+    uint32_t size = 0;
+    if (slot == nullptr || !bootModuleWad(start, size)) return -14;
+    int64_t base = whence == 1 ? slot->offset : whence == 2 ? size : 0;
+    if (whence > 2) return -22;
+    const int64_t target = base + offset;
+    if (target < 0) return -22;
+    slot->offset = target > size ? size : static_cast<uint32_t>(target);
+    return static_cast<int32_t>(slot->offset);
+}
+
 const FileOps g_wad_file_ops {
     .read = wadFileRead,
     .close = wadFileClose,
+    .seek = wadFileSeek,
 };
 
 File* openWadFile() {
@@ -762,6 +800,14 @@ bool vfsStat(const char* path, VfsStat& out) {
         if (!listed) return false;
         out.type = VfsNodeType::File;
         out.mode = 0444;
+        // Sizes of the static /etc files (matching vfsOpen's literal
+        // contents) so stat/fstat agree with read. Dynamic /proc
+        // files keep size 0, as on Linux.
+        if (stringEquals(path, "/etc/os-release")) out.size = 72;
+        else if (stringEquals(path, "/etc/passwd")) out.size = 74;
+        else if (stringEquals(path, "/etc/group")) out.size = 40;
+        else if (stringEquals(path, "/etc/hostname")) out.size = 9;
+        else if (stringEquals(path, "/etc/shells")) out.size = 26;
         return true;
     }
     if (stringEquals(path, "/iso/boot/grub/grub.cfg")) {

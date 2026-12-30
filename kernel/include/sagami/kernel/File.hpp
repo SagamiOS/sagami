@@ -39,6 +39,9 @@ public:
 
     void initializeStandardFiles();
     int32_t install(File* file);
+    // Installs at a specific descriptor (dup2/dup3), closing whatever
+    // was there. Returns fd, or -EBADF when out of range.
+    int32_t installAt(uint32_t fd, File* file);
     File* get(uint32_t fd);
     int32_t close(uint32_t fd);
     File* duplicate(uint32_t fd);
