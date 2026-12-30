@@ -45,6 +45,7 @@ private:
 };
 
 FileDescriptorTable& kernelFdTable();
+bool createPipe(File*& read_end, File*& write_end);
 
 void pushStdin(char c);
 

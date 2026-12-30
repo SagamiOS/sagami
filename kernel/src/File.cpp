@@ -107,6 +107,95 @@ File* FileDescriptorTable::duplicate(uint32_t fd) {
     return get(fd);
 }
 
+namespace {
+
+struct PipeBuffer {
+    char data[4096] {};
+    uint32_t read_pos = 0;
+    uint32_t write_pos = 0;
+    uint32_t count = 0;
+    bool read_open = false;
+    bool write_open = false;
+    bool used = false;
+    File read_file;
+    File write_file;
+};
+PipeBuffer g_pipes[8];
+
+int32_t pipeRead(File& file, char* buffer, uint32_t length) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    if (pipe == nullptr) return -14;
+    uint32_t count = 0;
+    while (count < length && pipe->count > 0) {
+        buffer[count++] = pipe->data[pipe->read_pos];
+        pipe->read_pos = (pipe->read_pos + 1) % sizeof(pipe->data);
+        --pipe->count;
+    }
+    return static_cast<int32_t>(count);
+}
+int32_t pipeWrite(File& file, const char* buffer, uint32_t length) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    if (pipe == nullptr) return -14;
+    if (!pipe->read_open) return -32; // EPIPE
+    uint32_t count = 0;
+    while (count < length && pipe->count < sizeof(pipe->data)) {
+        pipe->data[pipe->write_pos] = buffer[count++];
+        pipe->write_pos = (pipe->write_pos + 1) % sizeof(pipe->data);
+        ++pipe->count;
+    }
+    if (count == 0 && length > 0) return -11; // EAGAIN: full
+    return static_cast<int32_t>(count);
+}
+uint32_t pipeReadPoll(File& file) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    return pipe != nullptr && pipe->count > 0 ? 1u : 0u;
+}
+uint32_t pipeWritePoll(File& file) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    return pipe != nullptr && pipe->count < sizeof(pipe->data) ? 2u : 0u;
+}
+int32_t pipeReadClose(File& file) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    if (pipe != nullptr) {
+        pipe->read_open = false;
+        if (!pipe->write_open) pipe->used = false;
+    }
+    return 0;
+}
+int32_t pipeWriteClose(File& file) {
+    auto* pipe = static_cast<PipeBuffer*>(file.private_data);
+    if (pipe != nullptr) {
+        pipe->write_open = false;
+        if (!pipe->read_open) pipe->used = false;
+    }
+    return 0;
+}
+const FileOps g_pipe_read_ops {.read = pipeRead, .poll = pipeReadPoll, .close = pipeReadClose};
+const FileOps g_pipe_write_ops {.write = pipeWrite, .poll = pipeWritePoll, .close = pipeWriteClose};
+
+} // namespace
+
+bool createPipe(File*& read_end, File*& write_end) {
+    for (auto& pipe : g_pipes) {
+        if (!pipe.used) {
+            pipe = {};
+            pipe.used = true;
+            pipe.read_open = true;
+            pipe.write_open = true;
+            pipe.read_file.ops = &g_pipe_read_ops;
+            pipe.read_file.private_data = &pipe;
+            pipe.read_file.close_on_close = true;
+            pipe.write_file.ops = &g_pipe_write_ops;
+            pipe.write_file.private_data = &pipe;
+            pipe.write_file.close_on_close = true;
+            read_end = &pipe.read_file;
+            write_end = &pipe.write_file;
+            return true;
+        }
+    }
+    return false;
+}
+
 FileDescriptorTable& kernelFdTable() {
     UserProcess* current = currentProcess();
     if (current != nullptr) {
