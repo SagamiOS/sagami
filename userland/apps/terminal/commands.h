@@ -54,3 +54,11 @@ static void command_mkdir(const char* args) {
     resolve_path(args, path, sizeof(path));
     if (sagami_mkdir(path) < 0) print("mkdir: cannot create directory\n");
 }
+
+static void command_rm(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: rm path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    if (sagami_unlink(path) < 0) print("rm: cannot remove\n");
+}
