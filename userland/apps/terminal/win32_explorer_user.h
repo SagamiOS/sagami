@@ -272,10 +272,12 @@ static W32_API w32_u32 w32_RegisterClipboardFormatW(
     return w32_register_message(narrow);
 }
 static W32_API int w32_IsClipboardFormatAvailable(w32_u32 format) {
-    (void)format;
-    return 0; // clipboard holds no data in this runtime yet
+    if (!w32_clipboard_has_text) return 0;
+    return format == 1 || format == 7 || format == 13;
 }
-static W32_API int w32_CountClipboardFormats(void) { return 0; }
+static W32_API int w32_CountClipboardFormats(void) {
+    return w32_clipboard_has_text ? 2 : 0; // CF_TEXT + CF_UNICODETEXT
+}
 
 // ---- message helpers --------------------------------------------------
 static W32_API w32_u32 w32_GetMessagePos(void) {

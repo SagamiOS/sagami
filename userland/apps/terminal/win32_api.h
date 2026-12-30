@@ -661,7 +661,11 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     if (!class_name) return -1;
     int kind = w32_control_kind_of(class_name);
     struct W32Class* cls = w32_find_class(class_name);
-    if (kind == W32_CTRL_NONE && !cls) {
+    // The predefined dialog class (#32770) always exists on
+    // Windows; the common dialogs and template dialogs use it.
+    int is_dialog_class = w32_streq_ci(class_name, "#32770") ||
+                          w32_streq_ci(class_name, "Dialog");
+    if (kind == W32_CTRL_NONE && !cls && !is_dialog_class) {
         w32_last_error = 1407; // ERROR_CANNOT_FIND_WND_CLASS
         return -1;
     }
@@ -1015,7 +1019,7 @@ static W32_API int w32_SetWindowTextA(void* hwnd, const char* text) {
 }
 static W32_API int w32_SetWindowTextW(void* hwnd,
                                       const unsigned short* text) {
-    char buf[256];
+    static char buf[8192];
     w32_copy_wstr(buf, sizeof(buf), text);
     return w32_SetWindowTextA(hwnd, buf);
 }
@@ -1031,16 +1035,13 @@ static W32_API int w32_GetWindowTextA(void* hwnd, char* buffer, int cap) {
 }
 static W32_API int w32_GetWindowTextW(void* hwnd, unsigned short* buffer,
                                       int cap) {
-    char buf[512];
-    int n = w32_GetWindowTextA(hwnd, buf, sizeof(buf));
+    static char buf[8192];
+    w32_GetWindowTextA(hwnd, buf, sizeof(buf));
     if (!buffer || cap <= 0) return 0;
-    int i = 0;
-    while (i + 1 < cap && buf[i]) {
-        buffer[i] = (unsigned char)buf[i];
-        ++i;
-    }
-    buffer[i] = 0;
-    return n < cap ? n : cap - 1;
+    // Stored text is UTF-8; decode it properly instead of
+    // widening bytes (which mangled non-ASCII text).
+    int total = w32_copy_to_wstr(buffer, cap, buf);
+    return total < cap ? total : cap - 1;
 }
 static W32_API int w32_GetWindowTextLengthA(void* hwnd) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
@@ -1853,6 +1854,37 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
     // a Notepad-class program drives the control through them.
     if (win->control_kind == W32_CTRL_EDIT) {
         int length = w32_strlen(win->text);
+        if (message == 0x0301 || message == 0x0300) { // WM_COPY/CUT
+            int start = win->edit_sel_start;
+            int end = win->edit_sel_end;
+            if (start > end) {
+                int swap = start;
+                start = end;
+                end = swap;
+            }
+            if (start < 0) start = 0;
+            if (end > length) end = length;
+            if (end > start)
+                w32_clipboard_set(win->text + start, end - start);
+            if (message == 0x0300 && end > start) { // WM_CUT
+                w32_control_message(index, 0x00C5, 0,
+                                    (w32_i64)(unsigned long) "");
+            }
+            return 0;
+        }
+        if (message == 0x0302) { // WM_PASTE
+            if (w32_clipboard_has_text) {
+                w32_control_message(
+                    index, 0x00C5, 0,
+                    (w32_i64)(unsigned long)w32_clipboard_text);
+            }
+            return 0;
+        }
+        if (message == 0x0303) { // WM_CLEAR
+            w32_control_message(index, 0x00C5, 0,
+                                (w32_i64)(unsigned long) "");
+            return 0;
+        }
         if (message == 0x00B1) { // EM_SETSEL
             int start = (int)wparam;
             int end = (int)lparam;
@@ -1919,6 +1951,20 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             win->edit_sel_start = win->edit_sel_end = start + add_length;
             win->edit_caret = win->edit_sel_end;
             win->edit_modified = 1;
+            // Keep the caret visible (typing past the bottom
+            // scrolls, like Windows).
+            if ((win->style & 0x0004u) && win->h > 40) {
+                int line = 0;
+                for (int i = 0; i < win->edit_caret && win->text[i];
+                     ++i)
+                    if (win->text[i] == '\n') ++line;
+                int visible = (win->h - 6) / 17;
+                if (visible < 1) visible = 1;
+                if (line < win->edit_scroll_line)
+                    win->edit_scroll_line = line;
+                if (line >= win->edit_scroll_line + visible)
+                    win->edit_scroll_line = line - visible + 1;
+            }
             w32_invalidate_all_tops();
             return 0;
         }
@@ -2015,7 +2061,19 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             w32_edit_undo_valid = 0;
             return 0;
         }
-        if (message == 0x00D3) return 1; // EM_SCROLLCARET (already shown)
+        if (message == 0x00D3) { // EM_SCROLLCARET
+            int line = 0;
+            for (int i = 0; i < win->edit_caret && win->text[i]; ++i)
+                if (win->text[i] == '\n') ++line;
+            int visible = (win->h - 6) / 17;
+            if (visible < 1) visible = 1;
+            if (line < win->edit_scroll_line)
+                win->edit_scroll_line = line;
+            if (line >= win->edit_scroll_line + visible)
+                win->edit_scroll_line = line - visible + 1;
+            w32_invalidate_all_tops();
+            return 1;
+        }
         if (message == 0x00D5) {                // EM_SETLIMITTEXT
             win->edit_limit = (int)wparam;
             return 0;
@@ -2050,9 +2108,24 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             return 0;
         }
         if (message == 0x00D2) return 0; // EM_GETPASSWORDCHAR
-        if (message == 0x00BD) return 0; // EM_GETTHUMB
-        if (message == 0x00B6) return 0; // EM_LINESCROLL
-        if (message == 0x00B5) return 0; // EM_SCROLL
+        if (message == 0x00BD) return win->edit_scroll_line; // GETTHUMB
+        if (message == 0x00B6) { // EM_LINESCROLL (lParam = lines)
+            win->edit_scroll_line += (int)lparam;
+            if (win->edit_scroll_line < 0) win->edit_scroll_line = 0;
+            w32_invalidate_all_tops();
+            return 1;
+        }
+        if (message == 0x00B5) { // EM_SCROLL (SB_* in wParam)
+            int visible = (win->h - 6) / 17;
+            if (visible < 1) visible = 1;
+            if (wparam == 0) win->edit_scroll_line -= 1;       // LINEUP
+            else if (wparam == 1) win->edit_scroll_line += 1;  // LINEDOWN
+            else if (wparam == 2) win->edit_scroll_line -= visible;
+            else if (wparam == 3) win->edit_scroll_line += visible;
+            if (win->edit_scroll_line < 0) win->edit_scroll_line = 0;
+            w32_invalidate_all_tops();
+            return 1;
+        }
         if (message == 0x00BF) return 0; // EM_FMTLINES
         if (message == 0x00C8) { // EM_LINEFROMCHAR
             int at = (int)wparam;
@@ -3785,6 +3858,10 @@ static int w32_poll_input(void) {
             if (!event.value) continue; // press only from the desktop
             int code = event.code;
             char ch = sagami_key_char(code);
+            char ctrl_letter = sagami_key_ctrl_letter(code);
+            w32_key_control_down = ctrl_letter != 0;
+            w32_key_shift_down = ch >= 'A' && ch <= 'Z';
+            w32_key_alt_down = code == W32_KEY_ALT;
             int target = w32_focus_index >= 0 ? w32_focus_index
                                               : w32_top_index;
             if (code == 1) { // Ctrl-Q: leave the program
@@ -3802,11 +3879,23 @@ static int w32_poll_input(void) {
                 continue;
             }
             int vk = 0;
-            if (ch >= 'a' && ch <= 'z') vk = ch - 'a' + 'A';
+            if (ctrl_letter) vk = ctrl_letter - 'a' + 'A';
+            else if (ch >= 'a' && ch <= 'z') vk = ch - 'a' + 'A';
             else if (ch >= 'A' && ch <= 'Z') vk = ch;
             else if (ch >= '0' && ch <= '9') vk = ch;
             else if (ch == '\r') vk = 0x0D;
             else if (ch == ' ') vk = 0x20;
+            else if (ch == '-') vk = 0xBD; // VK_OEM_MINUS
+            else if (ch == '=') vk = 0xBB;
+            else if (ch == '[') vk = 0xDB;
+            else if (ch == ']') vk = 0xDD;
+            else if (ch == ';') vk = 0xBA;
+            else if (ch == '\'') vk = 0xDE;
+            else if (ch == ',') vk = 0xBC;
+            else if (ch == '.') vk = 0xBE;
+            else if (ch == '/') vk = 0xBF;
+            else if (ch == '\\') vk = 0xDC;
+            else if (ch == '`') vk = 0xC0;
             else if (ch == '\b') vk = 0x08;
             else if (code == 3) vk = 0x26; // VK_UP
             else if (code == 4) vk = 0x28; // VK_DOWN
@@ -3833,7 +3922,10 @@ static int w32_poll_input(void) {
                           : "other");
                 print("\n");
                 w32_post(target, WM_KEYDOWN, (w32_u64)vk, 0);
-                if (ch >= ' ' && ch <= '~')
+                if (ctrl_letter)
+                    w32_post(target, WM_CHAR,
+                             (w32_u64)(ctrl_letter - 'a' + 1), 0);
+                else if (ch >= ' ' && ch <= '~')
                     w32_post(target, WM_CHAR, (w32_u64)(unsigned char)ch, 0);
                 else if (ch == '\r' || ch == '\b')
                     w32_post(target, WM_CHAR, (w32_u64)(unsigned char)ch, 0);
@@ -3845,8 +3937,97 @@ static int w32_poll_input(void) {
                     // Insert at the caret, replacing any selection,
                     // through the same EM_REPLACESEL path programs
                     // use, so selection/modify/undo stay consistent.
+                    // Caret navigation. Clipboard shortcuts are
+                    // left to the program's accelerator table
+                    // (Ctrl+X/V/Z would double-apply if handled
+                    // here as well); copy/select-all are
+                    // idempotent, so they are handled directly.
+                    int length = w32_strlen(win->text);
+                    if (ctrl_letter == 'c') {
+                        w32_control_message(target, 0x0301, 0, 0);
+                    } else if (ctrl_letter == 'a') {
+                        win->edit_sel_start = 0;
+                        win->edit_sel_end = length;
+                        win->edit_caret = length;
+                        changed = 1;
+                    } else if (code == 5) { // Left
+                        if (win->edit_sel_start != win->edit_sel_end)
+                            win->edit_sel_end = win->edit_sel_start;
+                        else if (win->edit_sel_start > 0)
+                            --win->edit_sel_start, --win->edit_sel_end;
+                        win->edit_caret = win->edit_sel_end;
+                        changed = 1;
+                    } else if (code == 6) { // Right
+                        if (win->edit_sel_start != win->edit_sel_end)
+                            win->edit_sel_start = win->edit_sel_end;
+                        else if (win->edit_sel_end < length)
+                            ++win->edit_sel_start, ++win->edit_sel_end;
+                        win->edit_caret = win->edit_sel_end;
+                        changed = 1;
+                    } else if (code == 3 || code == 4) { // Up/Down
+                        int caret = win->edit_sel_end;
+                        int col = caret;
+                        while (col > 0 && win->text[col - 1] != '\n')
+                            --col;
+                        col = caret - col;
+                        int at = caret;
+                        if (code == 3) {
+                            while (at > 0 && win->text[at - 1] != '\n')
+                                --at;
+                            if (at > 0) {
+                                int prev_end = at - 1;
+                                int prev = prev_end;
+                                while (prev > 0 &&
+                                       win->text[prev - 1] != '\n')
+                                    --prev;
+                                at = prev + col;
+                                if (at > prev_end) at = prev_end;
+                            }
+                        } else {
+                            while (at < length && win->text[at] != '\n')
+                                ++at;
+                            if (at < length) {
+                                int next = at + 1;
+                                int next_end = next;
+                                while (next_end < length &&
+                                       win->text[next_end] != '\n')
+                                    ++next_end;
+                                at = next + col;
+                                if (at > next_end) at = next_end;
+                            }
+                        }
+                        win->edit_sel_start = win->edit_sel_end = at;
+                        win->edit_caret = at;
+                        w32_control_message(target, 0x00D3, 0, 0);
+                        changed = 1;
+                    } else if (code == W32_KEY_HOME) {
+                        int at = win->edit_sel_end;
+                        while (at > 0 && win->text[at - 1] != '\n') --at;
+                        win->edit_sel_start = win->edit_sel_end = at;
+                        win->edit_caret = at;
+                        changed = 1;
+                    } else if (code == W32_KEY_END) {
+                        int at = win->edit_sel_end;
+                        while (at < length && win->text[at] != '\n') ++at;
+                        win->edit_sel_start = win->edit_sel_end = at;
+                        win->edit_caret = at;
+                        changed = 1;
+                    } else if (code == 109 || code == 110) { // PgUp/Dn
+                        w32_control_message(target, 0x00B5,
+                                            code == 109 ? 2 : 3, 0);
+                        changed = 1;
+                    } else if (code == 111) { // Delete
+                        if (win->edit_sel_start == win->edit_sel_end &&
+                            win->edit_sel_end < length)
+                            ++win->edit_sel_end;
+                        w32_control_message(
+                            target, 0x00C5, 0,
+                            (w32_i64)(unsigned long) "");
+                        changed = 1;
+                    }
                     char insert[2] = {0, 0};
-                    if (ch >= ' ' && ch <= '~') insert[0] = ch;
+                    if (!ctrl_letter && ch >= ' ' && ch <= '~')
+                        insert[0] = ch;
                     if (ch == '\r' && (win->style & 0x0004u))
                         insert[0] = '\n';
                     if (ch == '\b' &&
@@ -4096,12 +4277,13 @@ static W32_API int w32_ClientToScreen(void* hwnd, struct W32Point* point) {
     return 1;
 }
 static W32_API short w32_GetKeyState(int vk) {
-    (void)vk;
+    if (vk == 0x11 && w32_key_control_down) return (short)0x8000;
+    if (vk == 0x10 && w32_key_shift_down) return (short)0x8000;
+    if (vk == 0x12 && w32_key_alt_down) return (short)0x8000;
     return 0;
 }
 static W32_API short w32_GetAsyncKeyState(int vk) {
-    (void)vk;
-    return 0;
+    return w32_GetKeyState(vk);
 }
 
 // ---- MessageBox --------------------------------------------------------
@@ -4109,55 +4291,26 @@ static W32_API short w32_GetAsyncKeyState(int vk) {
 // the owner window. It runs its own input pump (like Windows), so
 // the owner does not receive messages while it is up.
 
-static int w32_message_box(const char* text, const char* caption,
-                           w32_u32 type) {
+static int w32_message_box_buttons(const char* text,
+                                   const char* caption,
+                                   const char* const* in_labels,
+                                   const int* in_ids, int in_count,
+                                   int icon) {
     if (w32_menu_is_active()) w32_menu_dismiss(1);
     if (!w32_frame_open) {
-        // No window yet: report on the terminal instead of failing.
         print(caption ? caption : "Message");
         print(": ");
         print(text ? text : "");
         print("\n");
-        return 1; // IDOK
+        return in_count > 0 ? in_ids[0] : 1;
     }
-    // Buttons by MB_* type.
     const char* labels[3];
     int ids[3];
-    int count = 0;
-    switch (type & 0xF) {
-    case 1: // MB_OKCANCEL
-        labels[0] = "OK"; ids[0] = 1;
-        labels[1] = "Cancel"; ids[1] = 2;
-        count = 2;
-        break;
-    case 2: // MB_ABORTRETRYIGNORE
-        labels[0] = "Abort"; ids[0] = 3;
-        labels[1] = "Retry"; ids[1] = 4;
-        labels[2] = "Ignore"; ids[2] = 5;
-        count = 3;
-        break;
-    case 3: // MB_YESNOCANCEL
-        labels[0] = "Yes"; ids[0] = 6;
-        labels[1] = "No"; ids[1] = 7;
-        labels[2] = "Cancel"; ids[2] = 2;
-        count = 3;
-        break;
-    case 4: // MB_YESNO
-        labels[0] = "Yes"; ids[0] = 6;
-        labels[1] = "No"; ids[1] = 7;
-        count = 2;
-        break;
-    case 5: // MB_RETRYCANCEL
-        labels[0] = "Retry"; ids[0] = 4;
-        labels[1] = "Cancel"; ids[1] = 2;
-        count = 2;
-        break;
-    default: // MB_OK
-        labels[0] = "OK"; ids[0] = 1;
-        count = 1;
-        break;
+    int count = in_count > 3 ? 3 : in_count;
+    for (int i = 0; i < count; ++i) {
+        labels[i] = in_labels[i];
+        ids[i] = in_ids[i];
     }
-    int icon = (int)((type >> 4) & 0xF); // 1 error 2 question 3 warn 4 info
     // Measure text (wrapped at 360px).
     int text_w = 0, lines = 1, line_w = 0;
     const char* p = text ? text : "";
@@ -4167,8 +4320,8 @@ static int w32_message_box(const char* text, const char* caption,
             line_w = 0;
             ++lines;
         } else {
-            line_w += sagami_font_char_advance((unsigned char)p[i]) * 15 / 17;
-            if (line_w > 360) {
+            line_w += w32_text_width_scaled(p + i, 1, 15);
+            if (line_w > 300) {
                 if (line_w > text_w) text_w = line_w;
                 line_w = 0;
                 ++lines;
@@ -4418,6 +4571,47 @@ static int w32_message_box(const char* text, const char* caption,
     w32_invalidate_all_tops();
     w32_present_full();
     return result;
+}
+static int w32_message_box(const char* text, const char* caption,
+                           w32_u32 type) {
+    const char* labels[3];
+    int ids[3];
+    int count = 0;
+    switch (type & 0xF) {
+    case 1:
+        labels[0] = "OK"; ids[0] = 1;
+        labels[1] = "Cancel"; ids[1] = 2;
+        count = 2;
+        break;
+    case 2:
+        labels[0] = "Abort"; ids[0] = 3;
+        labels[1] = "Retry"; ids[1] = 4;
+        labels[2] = "Ignore"; ids[2] = 5;
+        count = 3;
+        break;
+    case 3:
+        labels[0] = "Yes"; ids[0] = 6;
+        labels[1] = "No"; ids[1] = 7;
+        labels[2] = "Cancel"; ids[2] = 2;
+        count = 3;
+        break;
+    case 4:
+        labels[0] = "Yes"; ids[0] = 6;
+        labels[1] = "No"; ids[1] = 7;
+        count = 2;
+        break;
+    case 5:
+        labels[0] = "Retry"; ids[0] = 4;
+        labels[1] = "Cancel"; ids[1] = 2;
+        count = 2;
+        break;
+    default:
+        labels[0] = "OK"; ids[0] = 1;
+        count = 1;
+        break;
+    }
+    return w32_message_box_buttons(text, caption, labels, ids, count,
+                                   (int)((type >> 4) & 0xF));
 }
 static W32_API int w32_MessageBoxA(void* hwnd, const char* text,
                                    const char* caption, w32_u32 type) {

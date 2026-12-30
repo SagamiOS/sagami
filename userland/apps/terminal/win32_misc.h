@@ -1278,19 +1278,54 @@ static W32_API int w32_ClipCursor(const struct W32Rect* rect) {
     (void)rect;
     return 1;
 }
+// Clipboard: CF_TEXT (1) and CF_UNICODETEXT (13) share the UTF-8
+// store in win32_render.h; handles are the allocation itself, as
+// with GlobalAlloc in this runtime. Returned buffers are owned by
+// the clipboard and stay valid until the next set/empty.
+static char w32_clipboard_out[8192];
+static unsigned short w32_clipboard_out_w[8192];
 static W32_API void* w32_GetClipboardData(w32_u32 format) {
-    (void)format;
+    if (!w32_clipboard_has_text) return (void*)0;
+    if (format == 13) { // CF_UNICODETEXT
+        w32_copy_to_wstr(w32_clipboard_out_w,
+                         (int)(sizeof(w32_clipboard_out_w) / 2),
+                         w32_clipboard_text);
+        return w32_clipboard_out_w;
+    }
+    if (format == 1 || format == 7) { // CF_TEXT / CF_OEMTEXT
+        w32_copy_str(w32_clipboard_out, sizeof(w32_clipboard_out),
+                     w32_clipboard_text);
+        return w32_clipboard_out;
+    }
     return (void*)0;
 }
 static W32_API int w32_OpenClipboard(void* hwnd) {
     (void)hwnd;
-    return 0;
+    w32_clipboard_open = 1;
+    return 1;
 }
-static W32_API int w32_CloseClipboard(void) { return 1; }
-static W32_API int w32_EmptyClipboard(void) { return 1; }
+static W32_API int w32_CloseClipboard(void) {
+    w32_clipboard_open = 0;
+    return 1;
+}
+static W32_API int w32_EmptyClipboard(void) {
+    w32_clipboard_set((const char*)0, 0);
+    return 1;
+}
 static W32_API void* w32_SetClipboardData(w32_u32 format, void* data) {
-    (void)format;
-    return data;
+    if (!data) return (void*)0;
+    if (format == 13) {
+        char buf[8192];
+        w32_copy_wstr(buf, (int)sizeof(buf),
+                      (const unsigned short*)data);
+        w32_clipboard_set(buf, -1);
+        return data;
+    }
+    if (format == 1 || format == 7) {
+        w32_clipboard_set((const char*)data, -1);
+        return data;
+    }
+    return (void*)0;
 }
 static W32_API w32_u32 w32_GetDoubleClickTime(void) { return 500; }
 static W32_API int w32_SystemParametersInfoA(w32_u32 action, w32_u32 param,
