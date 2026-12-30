@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  mv old new  rename file in /tmp\n");
     print("  rm path     remove file in /tmp\n");
     print("  mkdir path  create directory in /tmp\n");
     print("  touch path  create empty file in /tmp\n");
@@ -962,6 +963,8 @@ static void run_command(const char* line) {
         command_mkdir(line + 5);
     } else if (streq(line, "rm") || starts_with(line, "rm ")) {
         command_rm(line + 2);
+    } else if (streq(line, "mv") || starts_with(line, "mv ")) {
+        command_mv(line + 2);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

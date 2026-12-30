@@ -62,3 +62,15 @@ static void command_rm(const char* args) {
     resolve_path(args, path, sizeof(path));
     if (sagami_unlink(path) < 0) print("rm: cannot remove\n");
 }
+
+static void command_mv(const char* args) {
+    char first[64];
+    char second[64];
+    char old_path[64];
+    char new_path[64];
+    split_two_args(args, first, sizeof(first), second, sizeof(second));
+    if (first[0] == '\0' || second[0] == '\0') { print("usage: mv old new\n"); return; }
+    resolve_path(first, old_path, sizeof(old_path));
+    resolve_path(second, new_path, sizeof(new_path));
+    if (sagami_rename(old_path, new_path) < 0) print("mv: cannot rename\n");
+}
