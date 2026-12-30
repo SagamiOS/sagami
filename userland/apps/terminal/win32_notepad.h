@@ -2745,7 +2745,7 @@ static W32_API int w32_ShellAboutW(void* hwnd,
     if (text) w32_copy_wstr(narrow_text, sizeof(narrow_text), text);
     return w32_MessageBoxA(hwnd, narrow_text, narrow_title, 0);
 }
-static W32_API int w32_SHCreateItemFromParsingName(
+static W32_API __attribute__((used)) int w32_SHCreateItemFromParsingName(
     const unsigned short* path, void* context, const void* iid,
     void** item) {
     (void)context;
@@ -2818,14 +2818,14 @@ static char w32_shell_item_path_storage[256];
 __attribute__((used)) char* w32_shell_item_path_ptr(void) {
     return w32_shell_item_path_storage;
 }
-static W32_API long w32_PropVariantToStringVectorAlloc(
+static W32_API __attribute__((used)) long w32_PropVariantToStringVectorAlloc(
     const void* variant, unsigned short*** strings, w32_u32* count) {
     (void)variant;
     if (strings) *strings = (unsigned short**)0;
     if (count) *count = 0;
     return -2147467259; // E_FAIL: no property store behind this
 }
-static W32_API long w32_PSGetPropertyDescriptionListFromString(
+static W32_API __attribute__((used)) long w32_PSGetPropertyDescriptionListFromString(
     const unsigned short* list, const void* iid, void** out) {
     (void)list;
     (void)iid;
