@@ -12,6 +12,7 @@
 #include "py_parser.h"
 #include "py_eval.h"
 #include "py_builtins.h"
+#include "py_class.h"
 #include "py_methods.h"
 #include "py_tkinter.h"
 #include "py_tk_render.h"
@@ -26,6 +27,8 @@
 __attribute__((unused)) static void py_session_begin(struct PyPlatform* platform, const char* argv0,
                              const char* const* extra_argv, int extra_argc) {
     py_arena_used = 0;
+    py_class_reset();
+    py_repr_depth = 0;
     py_tk_reset();
     py_platform = platform;
     py_clear_error();

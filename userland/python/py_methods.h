@@ -842,8 +842,27 @@ static PyValue py_call_method(PyValue self, const char* name, PyValue* args, int
         case PY_T_FILE:
             return py_file_method(self, name, args, argc, line);
         case PY_T_WIDGET:
+            // Widget subclass instances passed as arguments (a parent
+            // for pack(in_=...), a variable for config(...), ...)
+            // resolve to their real widget.
+            for (int i = 0; i < argc; ++i) {
+                args[i] = py_resolve_widget(args[i]);
+            }
+            for (int i = 0; i < kw_count; ++i) {
+                kw_values[i] = py_resolve_widget(kw_values[i]);
+            }
             return py_tk_call_method(self, name, args, argc, kw_names,
                                      kw_values, kw_count, line);
+        case PY_T_INSTANCE:
+        case PY_T_CLASS:
+        case PY_T_SUPER: {
+            PyValue method;
+            if (!py_get_attr(self, name, py_str_len(name), line, &method)) {
+                return py_none();
+            }
+            return py_call_value(method, args, argc, kw_names, kw_values,
+                                 kw_count, line);
+        }
         default:
             py_set_error("AttributeError", "object has no methods", line);
             return py_none();

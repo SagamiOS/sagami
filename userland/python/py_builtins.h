@@ -55,7 +55,28 @@ enum PyBuiltinId {
     PY_B_FORMAT,
     PY_B_ANY,
     PY_B_ALL,
-    PY_B_IMPORT
+    PY_B_IMPORT,
+    PY_B_ITER,
+    PY_B_NEXT,
+    // Classes (py_class.h). Descriptor wrappers keep the wrapped
+    // function in bound_self; property keeps fget there, fset in
+    // aux_value and fdel in aux_value2.
+    PY_B_SUPER,
+    PY_B_OBJECT,
+    PY_B_STATICMETHOD,
+    PY_B_CLASSMETHOD,
+    PY_B_PROPERTY,
+    PY_B_PROPERTY_ACCESSOR, // .setter/.getter/.deleter of a property
+    PY_B_WIDGET_INIT,       // __init__ of a tkinter widget base class
+    PY_B_WIDGET_UNBOUND,    // e.g. tk.Tk.title, called with the instance
+    PY_B_SETATTR,
+    PY_B_DELATTR,
+    PY_B_VARS,
+    PY_B_ISSUBCLASS,
+    PY_B_NOTIMPLEMENTED,
+    PY_B_OBJECT_NEW,
+    PY_B_OBJECT_SETATTR,
+    PY_B_OBJECT_GETATTR
 };
 
 static PyValue py_make_builtin(int id, const char* name, int name_length,
@@ -110,6 +131,12 @@ static const struct PyBuiltinEntry py_builtin_table[] = {
     {"dir", PY_B_DIR}, {"globals", PY_B_GLOBALS}, {"locals", PY_B_LOCALS},
     {"eval", PY_B_EVAL}, {"exec", PY_B_EXEC}, {"format", PY_B_FORMAT},
     {"any", PY_B_ANY}, {"all", PY_B_ALL}, {"__import__", PY_B_IMPORT},
+    {"super", PY_B_SUPER}, {"object", PY_B_OBJECT},
+    {"staticmethod", PY_B_STATICMETHOD},
+    {"classmethod", PY_B_CLASSMETHOD}, {"property", PY_B_PROPERTY},
+    {"setattr", PY_B_SETATTR}, {"delattr", PY_B_DELATTR},
+    {"vars", PY_B_VARS}, {"issubclass", PY_B_ISSUBCLASS},
+    {"iter", PY_B_ITER}, {"next", PY_B_NEXT},
 };
 
 static const char* const py_exception_names[] = {
@@ -132,9 +159,14 @@ static int py_lookup_builtin(const char* name, int length, PyValue* out) {
                 *out = py_make_type_object(py_builtin_table[i].name);
             } else {
                 *out = py_make_builtin(id, name, length, PY_NONE);
+                if (id == PY_B_OBJECT) out->o->file_writable = 1;
             }
             return 1;
         }
+    }
+    if (py_slice_eq(name, length, "NotImplemented")) {
+        *out = py_make_builtin(PY_B_NOTIMPLEMENTED, name, length, PY_NONE);
+        return 1;
     }
     for (int i = 0;
          i < (int)(sizeof(py_exception_names) / sizeof(py_exception_names[0])); ++i) {
@@ -376,6 +408,34 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
     if (value.type == PY_T_WIDGET) {
         return py_tk_get_attr(value, name, length, line, out);
     }
+    if (value.type == PY_T_CLASS || value.type == PY_T_INSTANCE ||
+        value.type == PY_T_SUPER) {
+        return py_class_get_attr(value, name, length, line, out);
+    }
+    if (value.type == PY_T_BUILTIN &&
+        (value.o->builtin_id == PY_B_STATICMETHOD ||
+         value.o->builtin_id == PY_B_CLASSMETHOD ||
+         value.o->builtin_id == PY_B_PROPERTY)) {
+        return py_descriptor_get_attr(value, name, length, line, out);
+    }
+    if (value.type == PY_T_BUILTIN &&
+        value.o->builtin_id == PY_B_MODULE_FUNC &&
+        value.o->bound_self != PY_NONE &&
+        value.o->bound_self->type == PY_T_MODULE &&
+        value.o->bound_self->o->text != PY_NONE &&
+        py_slice_eq(value.o->bound_self->o->text, 7, "tkinter") &&
+        !py_slice_eq(name, length, "__name__")) {
+        // tk.Tk.__init__(self, ...) and unbound widget methods such
+        // as tk.Tk.title(self, ...) in widget subclasses.
+        if (py_slice_eq(name, length, "__init__")) {
+            *out = py_make_builtin(PY_B_WIDGET_INIT, name, length, &value);
+            return 1;
+        }
+        *out = py_make_builtin(PY_B_WIDGET_UNBOUND, name, length, PY_NONE);
+        out->o->aux_value = (PyValue*)py_alloc((int)sizeof(PyValue));
+        *out->o->aux_value = value;
+        return 1;
+    }
     if (value.type == PY_T_MODULE) {
         int found = 0;
         PyValue constant = py_module_constant(value.o->text, name, length, &found);
@@ -409,7 +469,53 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
             return 1;
         }
     }
-    if (value.type == PY_T_FUNC || value.type == PY_T_BUILTIN) {
+    if (value.type == PY_T_FUNC) {
+        if (py_slice_eq(name, length, "__self__") &&
+            value.o->bound_self != PY_NONE) {
+            *out = *value.o->bound_self;
+            return 1;
+        }
+        if (py_slice_eq(name, length, "__func__") &&
+            value.o->bound_self != PY_NONE) {
+            PyValue unbound = value;
+            struct PyObj* copy = py_new_obj(PY_T_FUNC);
+            *copy = *value.o;
+            copy->bound_self = PY_NONE;
+            unbound.o = copy;
+            *out = unbound;
+            return 1;
+        }
+        if (py_slice_eq(name, length, "__qualname__")) {
+            *out = py_str(value.o->text != PY_NONE ? value.o->text : "");
+            return 1;
+        }
+        py_name_error("AttributeError", "function has no attribute '", name, length,
+                      "'", line);
+        return 0;
+    }
+    if (value.type == PY_T_BUILTIN &&
+        (value.o->builtin_id == PY_B_OBJECT ||
+         value.o->builtin_id == PY_B_EXCEPTION)) {
+        if (py_slice_eq(name, length, "__init__")) {
+            *out = py_make_builtin(PY_B_WIDGET_INIT, name, length, &value);
+            return 1;
+        }
+        if (py_slice_eq(name, length, "__new__")) {
+            *out = py_make_builtin(PY_B_OBJECT_NEW, name, length, &value);
+            return 1;
+        }
+        if (py_slice_eq(name, length, "__setattr__")) {
+            *out = py_make_builtin(PY_B_OBJECT_SETATTR, name, length,
+                                   &value);
+            return 1;
+        }
+        if (py_slice_eq(name, length, "__getattribute__")) {
+            *out = py_make_builtin(PY_B_OBJECT_GETATTR, name, length,
+                                   &value);
+            return 1;
+        }
+    }
+    if (value.type == PY_T_BUILTIN) {
         py_name_error("AttributeError", "function has no attribute '", name, length,
                       "'", line);
         return 0;
@@ -421,7 +527,7 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
     char buffer[128];
     int pos = 0;
     buffer[pos++] = '\'';
-    const char* type_name = py_type_name(value.type);
+    const char* type_name = py_value_type_name(value);
     for (int i = 0; type_name[i] != '\0' && pos < 60; ++i) buffer[pos++] = type_name[i];
     const char* middle = "' object has no attribute '";
     for (int i = 0; middle[i] != '\0' && pos < 100; ++i) buffer[pos++] = middle[i];

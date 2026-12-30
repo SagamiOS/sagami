@@ -8,6 +8,10 @@ struct PyEnv {
     int count;
     int capacity;
     int is_function;
+    int is_class; // class body scope: invisible to nested functions
+    // Zero-argument super() context of the enclosing method call.
+    PyValue* super_self;
+    struct PyObj* super_cls;
     struct PyName* global_names;
     int global_count;
     struct PyName* nonlocal_names;
@@ -39,6 +43,36 @@ static int py_tk_star_import(struct PyEnv* env, int line);
 static void py_tk_set_option(PyValue widget, PyValue key, PyValue value,
                              int line);
 static PyValue py_tk_get_option(PyValue widget, PyValue key, int line);
+// Classes (py_class.h, included after py_builtins.h).
+static int py_class_get_attr(PyValue value, const char* name, int length,
+                             int line, PyValue* out);
+static int py_descriptor_get_attr(PyValue value, const char* name, int length,
+                                  int line, PyValue* out);
+static void py_set_attr(PyValue value, const char* name, int length,
+                        PyValue assigned, int line);
+static void py_del_attr(PyValue value, const char* name, int length, int line);
+static void py_exec_classdef(struct PyNode* node, struct PyEnv* env);
+static PyValue py_instantiate(PyValue cls, PyValue* args, int argc,
+                              struct PyName* kw_names, PyValue* kw_values,
+                              int kw_count, int line);
+static PyValue py_call_instance(PyValue instance, PyValue* args, int argc,
+                                struct PyName* kw_names, PyValue* kw_values,
+                                int kw_count, int line);
+static int py_instance_binary(const char* op, PyValue a, PyValue b, int line,
+                              PyValue* out);
+static int py_instance_compare(const char* op, PyValue a, PyValue b, int line,
+                               int* result);
+static int py_instance_contains(PyValue container, PyValue item, int line,
+                                int* result);
+static int py_instance_getitem(PyValue object, PyValue index, int line,
+                               PyValue* out);
+static int py_instance_setitem(PyValue object, PyValue index, PyValue value,
+                               int line);
+static int py_instance_iterate(PyValue value, int line, PyValue* out);
+static int py_call_dunder(PyValue instance, const char* name, PyValue* args,
+                          int argc, int line, PyValue* out);
+static int py_class_mro_contains(struct PyObj* cls, struct PyObj* target);
+static void py_class_reset(void);
 
 static struct PyEnv* py_env_new(struct PyEnv* parent, int is_function) {
     struct PyEnv* env = (struct PyEnv*)py_alloc((int)sizeof(struct PyEnv));
@@ -103,6 +137,9 @@ static int py_name_in_list(struct PyName* list, int count, const char* name, int
 
 static int py_env_lookup(struct PyEnv* env, const char* name, int length, PyValue* out) {
     for (struct PyEnv* e = env; e != PY_NONE; e = e->parent) {
+        // A class body scope is visible to the class body itself but
+        // is not an enclosing scope for methods defined in it.
+        if (e->is_class && e != env) continue;
         int index = py_env_find_local(e, name, length);
         if (index >= 0) {
             *out = e->values[index];
@@ -113,13 +150,11 @@ static int py_env_lookup(struct PyEnv* env, const char* name, int length, PyValu
 }
 
 static void py_env_assign(struct PyEnv* env, const char* name, int length, PyValue value) {
-    if (env->is_function &&
-        py_name_in_list(env->global_names, env->global_count, name, length)) {
+    if (py_name_in_list(env->global_names, env->global_count, name, length)) {
         py_env_set_local(py_global_env, name, length, value);
         return;
     }
-    if (env->is_function &&
-        py_name_in_list(env->nonlocal_names, env->nonlocal_count, name, length)) {
+    if (py_name_in_list(env->nonlocal_names, env->nonlocal_count, name, length)) {
         for (struct PyEnv* e = env->parent; e != PY_NONE && e != py_global_env;
              e = e->parent) {
             if (py_env_find_local(e, name, length) >= 0) {
@@ -279,11 +314,11 @@ static PyValue py_type_error_op(const char* op, PyValue a, PyValue b, int line) 
     for (int i = 0; op[i] != '\0' && pos < 90; ++i) buffer[pos++] = op[i];
     const char* middle = ": '";
     for (int i = 0; middle[i] != '\0'; ++i) buffer[pos++] = middle[i];
-    const char* an = py_type_name(a.type);
+    const char* an = py_value_type_name(a);
     for (int i = 0; an[i] != '\0' && pos < 120; ++i) buffer[pos++] = an[i];
     const char* and_text = "' and '";
     for (int i = 0; and_text[i] != '\0'; ++i) buffer[pos++] = and_text[i];
-    const char* bn = py_type_name(b.type);
+    const char* bn = py_value_type_name(b);
     for (int i = 0; bn[i] != '\0' && pos < 150; ++i) buffer[pos++] = bn[i];
     buffer[pos++] = '\'';
     buffer[pos] = '\0';
@@ -449,6 +484,11 @@ static PyValue py_str_percent_format(PyValue format, PyValue values, int line) {
 }
 
 static PyValue py_binary(const char* op, PyValue a, PyValue b, int line) {
+    if (a.type == PY_T_INSTANCE || b.type == PY_T_INSTANCE) {
+        PyValue out;
+        if (py_instance_binary(op, a, b, line, &out)) return out;
+        if (py_error) return py_none();
+    }
     if (py_streq(op, "+")) {
         if (a.type == PY_T_STR && b.type == PY_T_STR) return py_str_concat(a, b);
         if ((a.type == PY_T_LIST || a.type == PY_T_TUPLE) && a.type == b.type) {
@@ -603,6 +643,11 @@ static PyValue py_binary(const char* op, PyValue a, PyValue b, int line) {
 }
 
 static int py_contains(PyValue container, PyValue item, int line) {
+    if (container.type == PY_T_INSTANCE) {
+        int result = 0;
+        if (py_instance_contains(container, item, line, &result)) return result;
+        if (py_error) return 0;
+    }
     if (container.type == PY_T_STR) {
         if (item.type != PY_T_STR) {
             py_set_error("TypeError", "'in <string>' requires string left operand", line);
@@ -640,6 +685,16 @@ static int py_contains(PyValue container, PyValue item, int line) {
 }
 
 static PyValue py_index_value(PyValue object, PyValue index, int line) {
+    if (object.type == PY_T_INSTANCE) {
+        PyValue out;
+        if (py_instance_getitem(object, index, line, &out)) return out;
+        if (py_error) return py_none();
+        // Widget subclass instances support option access: app['text'].
+        PyValue widget = py_resolve_widget(object);
+        if (widget.type == PY_T_WIDGET) {
+            return py_tk_get_option(widget, index, line);
+        }
+    }
     if (object.type == PY_T_WIDGET) {
         return py_tk_get_option(object, index, line);
     }
@@ -805,6 +860,22 @@ static PyValue py_iterate(PyValue value, int line) {
             if (start < total) py_seq_push(out, py_strn(buffer + start, total - start));
             return out;
         }
+        case PY_T_ITERATOR: {
+            PyValue items = *value.o->aux_value;
+            PyValue out = py_new_seq(PY_T_LIST, 8);
+            for (int i = value.o->length; i < items.o->count; ++i) {
+                py_seq_push(out, items.o->items[i]);
+            }
+            value.o->length = items.o->count;
+            return out;
+        }
+        case PY_T_INSTANCE: {
+            PyValue out;
+            if (py_instance_iterate(value, line, &out)) return out;
+            if (py_error) return py_none();
+            py_set_error("TypeError", "object is not iterable", line);
+            return py_none();
+        }
         default:
             py_set_error("TypeError", "object is not iterable", line);
             return py_none();
@@ -868,11 +939,30 @@ static void py_assign_target(struct PyNode* target, PyValue value, struct PyEnv*
         py_assign_target(target->children[0], value, env);
         return;
     }
+    if (target->kind == PY_NODE_ATTR) {
+        PyValue object = py_eval(target->children[0], env);
+        if (py_error) return;
+        py_set_attr(object, target->names[0].text, target->names[0].length,
+                    value, target->line);
+        return;
+    }
     if (target->kind == PY_NODE_INDEX) {
         PyValue object = py_eval(target->children[0], env);
         if (py_error) return;
         PyValue index = py_eval(target->children[1], env);
         if (py_error) return;
+        if (object.type == PY_T_INSTANCE) {
+            if (py_instance_setitem(object, index, value, target->line)) return;
+            if (py_error) return;
+            PyValue widget = py_resolve_widget(object);
+            if (widget.type == PY_T_WIDGET) {
+                py_tk_set_option(widget, index, value, target->line);
+                return;
+            }
+            py_set_error("TypeError", "object does not support item assignment",
+                         target->line);
+            return;
+        }
         if (object.type == PY_T_DICT) {
             py_dict_set(object, index, value);
             return;
@@ -955,6 +1045,23 @@ static PyValue py_call_user_function(PyValue func, PyValue* args, int argc,
     int param_offset = is_lambda ? 0 : 1; // def: names[0] is the name
     int param_count = node->name_count - param_offset;
     struct PyEnv* env = py_env_new(func.o->closure, 1);
+    // A method call records its defining class and first argument so
+    // zero-argument super() and __class__ work inside the body.
+    if (func.o->cls != PY_NONE && !func.o->is_static && argc >= 1 &&
+        ((args[0].type == PY_T_INSTANCE &&
+          py_class_mro_contains(args[0].o->cls, func.o->cls)) ||
+         (args[0].type == PY_T_CLASS &&
+          py_class_mro_contains(args[0].o, func.o->cls)))) {
+        env->super_self = (PyValue*)py_alloc((int)sizeof(PyValue));
+        *env->super_self = args[0];
+        env->super_cls = func.o->cls;
+        PyValue cls_value;
+        cls_value.type = PY_T_CLASS;
+        cls_value.i = 0;
+        cls_value.f = 0;
+        cls_value.o = func.o->cls;
+        py_env_set_local(env, "__class__", 9, cls_value);
+    }
     int positional = 0;
     for (int i = 0; i < param_count; ++i) {
         int index = param_offset + i;
@@ -1080,7 +1187,24 @@ static PyValue py_call_value(PyValue func, PyValue* args, int argc,
                              int kw_count, int line) {
     if (py_error) return py_none();
     py_check_interrupt(line);
+    if (func.type == PY_T_CLASS) {
+        return py_instantiate(func, args, argc, kw_names, kw_values, kw_count,
+                              line);
+    }
+    if (func.type == PY_T_INSTANCE) {
+        return py_call_instance(func, args, argc, kw_names, kw_values, kw_count,
+                                line);
+    }
     if (func.type == PY_T_FUNC) {
+        if (func.o->bound_self != PY_NONE) {
+            // Bound method: prepend the receiver.
+            PyValue* bound_args =
+                (PyValue*)py_alloc((int)sizeof(PyValue) * (argc + 1));
+            bound_args[0] = *func.o->bound_self;
+            for (int i = 0; i < argc; ++i) bound_args[i + 1] = args[i];
+            return py_call_user_function(func, bound_args, argc + 1, kw_names,
+                                         kw_values, kw_count, line);
+        }
         return py_call_user_function(func, args, argc, kw_names, kw_values, kw_count,
                                      line);
     }
@@ -1090,7 +1214,7 @@ static PyValue py_call_value(PyValue func, PyValue* args, int argc,
     }
     char buffer[96];
     int pos = 0;
-    const char* name = py_type_name(func.type);
+    const char* name = py_value_type_name(func);
     buffer[pos++] = '\'';
     for (int i = 0; name[i] != '\0' && pos < 80; ++i) buffer[pos++] = name[i];
     const char* suffix = "' object is not callable";
@@ -1207,6 +1331,19 @@ static PyValue py_eval(struct PyNode* node, struct PyEnv* env) {
             PyValue value = py_eval(node->children[0], env);
             if (py_error) return py_none();
             if (py_streq(node->op, "not")) return py_bool(!py_truthy(value));
+            if (value.type == PY_T_INSTANCE &&
+                (py_streq(node->op, "-") || py_streq(node->op, "+") ||
+                 py_streq(node->op, "~"))) {
+                PyValue out;
+                const char* unary_op = py_streq(node->op, "-") ? "unary-"
+                                       : py_streq(node->op, "+") ? "unary+"
+                                                                 : "unary~";
+                if (py_instance_binary(unary_op, value, py_none(), node->line,
+                                       &out)) {
+                    return out;
+                }
+                if (py_error) return py_none();
+            }
             if (py_streq(node->op, "-")) {
                 if (value.type == PY_T_FLOAT) return py_float(-value.f);
                 if (py_is_number(value)) return py_int((py_i64)(0 - (py_u64)value.i));
@@ -1242,6 +1379,11 @@ static PyValue py_eval(struct PyNode* node, struct PyEnv* env) {
                     else if (left.type == PY_T_FLOAT) same = left.f == right.f;
                     else same = left.i == right.i;
                     result = py_streq(op, "is") ? same : !same;
+                } else if ((left.type == PY_T_INSTANCE ||
+                            right.type == PY_T_INSTANCE) &&
+                           py_instance_compare(op, left, right, node->line,
+                                               &result)) {
+                    // result set by the dunder method
                 } else {
                     int cmp = py_values_compare(left, right);
                     if (cmp == 2) {
@@ -1652,6 +1794,9 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
             }
             return;
         }
+        case PY_NODE_CLASSDEF:
+            py_exec_classdef(node, env);
+            return;
         case PY_NODE_FUNCDEF: {
             struct PyObj* o = py_new_obj(PY_T_FUNC);
             o->func_node = node;
@@ -1748,6 +1893,13 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                 }
                 py_name_error("NameError", "name '", target->names[0].text,
                               target->names[0].length, "' is not defined", node->line);
+                return;
+            }
+            if (target->kind == PY_NODE_ATTR) {
+                PyValue object = py_eval(target->children[0], env);
+                if (py_error) return;
+                py_del_attr(object, target->names[0].text,
+                            target->names[0].length, node->line);
                 return;
             }
             if (target->kind == PY_NODE_INDEX) {
@@ -1860,10 +2012,34 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
         case PY_NODE_WITH: {
             PyValue value = py_eval(node->children[0], env);
             if (py_error) return;
+            PyValue entered = value;
+            int is_context = 0;
+            if (value.type == PY_T_INSTANCE) {
+                is_context = py_call_dunder(value, "__enter__", PY_NONE, 0,
+                                            node->line, &entered);
+                if (py_error) return;
+            }
             if (node->name_count > 0) {
-                py_env_assign(env, node->names[0].text, node->names[0].length, value);
+                py_env_assign(env, node->names[0].text, node->names[0].length,
+                              entered);
             }
             py_exec_stmt(node->children[1], env);
+            if (is_context) {
+                int had_error = py_error;
+                char kind[32];
+                char msg[192];
+                int error_line = py_error_line;
+                py_copy(kind, py_error_kind, (int)sizeof(kind));
+                py_copy(msg, py_error_msg, (int)sizeof(msg));
+                py_clear_error();
+                PyValue none_args[3] = {py_none(), py_none(), py_none()};
+                PyValue exit_result;
+                py_call_dunder(value, "__exit__", none_args, 3, node->line,
+                               &exit_result);
+                if (!py_error && had_error && !py_truthy(exit_result)) {
+                    py_set_error(kind, msg, error_line);
+                }
+            }
             if (value.type == PY_T_FILE && !value.o->file_closed &&
                 py_platform != PY_NONE && py_platform->file_close != PY_NONE) {
                 py_platform->file_close(py_platform->ctx, value.o->file_handle);

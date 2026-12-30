@@ -481,6 +481,199 @@ int main(void) {
              "root.destroy()\n",
              "ok\n");
 
+    run_case("classes and inheritance",
+             "class Animal:\n"
+             "    kingdom = 'Animalia'\n"
+             "    count = 0\n"
+             "    def __init__(self, name, legs=4):\n"
+             "        self.name = name\n"
+             "        self.legs = legs\n"
+             "        Animal.count += 1\n"
+             "    def speak(self):\n"
+             "        return self.name + ' makes a sound'\n"
+             "    def __str__(self):\n"
+             "        return 'Animal(' + self.name + ')'\n"
+             "    def __repr__(self):\n"
+             "        return '<Animal ' + repr(self.name) + '>'\n"
+             "    @staticmethod\n"
+             "    def describe():\n"
+             "        return 'static'\n"
+             "    @classmethod\n"
+             "    def make(cls, name):\n"
+             "        return cls(name)\n"
+             "    @property\n"
+             "    def label(self):\n"
+             "        return self.name.upper()\n"
+             "    @label.setter\n"
+             "    def label(self, value):\n"
+             "        self.name = value.lower()\n"
+             "class Dog(Animal):\n"
+             "    def __init__(self, name, good=True):\n"
+             "        super().__init__(name)\n"
+             "        self.good = good\n"
+             "    def speak(self):\n"
+             "        return super().speak() + ' (woof)'\n"
+             "a = Animal('cat')\n"
+             "d = Dog('rex')\n"
+             "print(a, repr(a), [a], a.speak(), d.speak())\n"
+             "print(a.kingdom, Dog.kingdom, Animal.count, a.label)\n"
+             "a.label = 'MOG'\n"
+             "print(a.name, a.label)\n"
+             "print(Animal.describe(), a.describe(), Animal.make('pig').name)\n"
+             "print(Dog.make('pup').speak())\n"
+             "print(isinstance(d, Animal), isinstance(a, Dog), type(d).__name__)\n"
+             "print(issubclass(Dog, Animal), isinstance(a, object))\n"
+             "d.legs = 3\n"
+             "print(d.legs, hasattr(Animal, 'legs'), getattr(d, 'missing', 'fallback'))\n"
+             "setattr(d, 'toy', 'ball')\n"
+             "print(d.toy, vars(d))\n"
+             "print([c.__name__ for c in Dog.__mro__])\n",
+             "Animal(cat) <Animal 'cat'> [<Animal 'cat'>] cat makes a sound "
+             "rex makes a sound (woof)\n"
+             "Animalia Animalia 2 CAT\n"
+             "mog MOG\n"
+             "static static pig\n"
+             "pup makes a sound (woof)\n"
+             "True False Dog\n"
+             "True True\n"
+             "3 False fallback\n"
+             "ball {'name': 'rex', 'legs': 3, 'good': True, 'toy': 'ball'}\n"
+             "['Dog', 'Animal', 'object']\n");
+
+    run_case("class dunder methods",
+             "class Vec:\n"
+             "    def __init__(self, x, y):\n"
+             "        self.x = x\n"
+             "        self.y = y\n"
+             "    def __add__(self, other):\n"
+             "        return Vec(self.x + other.x, self.y + other.y)\n"
+             "    def __eq__(self, other):\n"
+             "        if not isinstance(other, Vec):\n"
+             "            return NotImplemented\n"
+             "        return self.x == other.x and self.y == other.y\n"
+             "    def __lt__(self, other):\n"
+             "        return self.x + self.y < other.x + other.y\n"
+             "    def __len__(self):\n"
+             "        return 2\n"
+             "    def __bool__(self):\n"
+             "        return self.x != 0 or self.y != 0\n"
+             "    def __getitem__(self, i):\n"
+             "        return (self.x, self.y)[i]\n"
+             "    def __iter__(self):\n"
+             "        return iter([self.x, self.y])\n"
+             "    def __repr__(self):\n"
+             "        return 'Vec(%d, %d)' % (self.x, self.y)\n"
+             "v = Vec(1, 2) + Vec(3, 4)\n"
+             "print(v, v == Vec(4, 6), v != Vec(0, 0), Vec(1, 1) < v)\n"
+             "print(len(v), bool(Vec(0, 0)), v[1], list(v), sum(v), 4 in v)\n"
+             "class Counter:\n"
+             "    def __init__(self):\n"
+             "        self.n = 0\n"
+             "    def __call__(self, step=1):\n"
+             "        self.n += step\n"
+             "        return self.n\n"
+             "c = Counter()\n"
+             "print(c(), c(5), callable(c))\n"
+             "it = iter([10, 20])\n"
+             "print(next(it), next(it), next(it, -1))\n",
+             "Vec(4, 6) True True True\n"
+             "2 False 6 [4, 6] 10 True\n"
+             "1 6 True\n"
+             "10 20 -1\n");
+
+    run_case("multiple inheritance and super",
+             "class A:\n"
+             "    def who(self):\n"
+             "        return 'A'\n"
+             "class B(A):\n"
+             "    def who(self):\n"
+             "        return 'B>' + super().who()\n"
+             "class C(A):\n"
+             "    def who(self):\n"
+             "        return 'C>' + super().who()\n"
+             "class D(B, C):\n"
+             "    pass\n"
+             "print(D().who(), super(B, D()).who())\n"
+             "print([c.__name__ for c in D.__mro__])\n"
+             "class MyError(Exception):\n"
+             "    pass\n"
+             "try:\n"
+             "    raise MyError('boom')\n"
+             "except MyError as e:\n"
+             "    print('caught', e)\n"
+             "Dyn = type('Dyn', (A,), {'greet': lambda self: 'hi'})\n"
+             "print(Dyn().greet(), Dyn().who(), isinstance(Dyn(), A))\n"
+             "def deco(cls):\n"
+             "    cls.decorated = True\n"
+             "    return cls\n"
+             "@deco\n"
+             "class Plain:\n"
+             "    pass\n"
+             "print(Plain.decorated)\n",
+             "B>C>A C>A\n"
+             "['D', 'B', 'C', 'A', 'object']\n"
+             "caught MyError: boom\n"
+             "hi A True\n"
+             "True\n");
+
+    // tkinter subclass: the App instance is the root window. Click
+    // the Increment button twice (same layout as the counter case).
+    gui_event_count = 0;
+    gui_click(200, 48);
+    gui_click(200, 48);
+    run_case("tkinter Tk subclass",
+             "import tkinter as tk\n"
+             "class App(tk.Tk):\n"
+             "    def __init__(self):\n"
+             "        super().__init__()\n"
+             "        self.title('Counter App')\n"
+             "        self.geometry('400x300')\n"
+             "        self.count = tk.IntVar(value=0)\n"
+             "        tk.Label(self, textvariable=self.count).pack(pady=10)\n"
+             "        tk.Button(self, text='Increment',"
+             " command=self.increment).pack()\n"
+             "        tk.Button(self, text='Quit', command=self.destroy).pack()\n"
+             "        self.after(50, self.finish)\n"
+             "    def increment(self):\n"
+             "        self.count.set(self.count.get() + 1)\n"
+             "        print('count', self.count.get())\n"
+             "    def finish(self):\n"
+             "        print('title', self.title(), isinstance(self, tk.Tk),"
+             " type(self).__name__)\n"
+             "        self.destroy()\n"
+             "app = App()\n"
+             "print('created', app.title())\n"
+             "app.mainloop()\n"
+             "print('done')\n",
+             "created Counter App\n"
+             "count 1\ncount 2\n"
+             "title Counter App True App\n"
+             "done\n");
+
+    gui_event_count = 0;
+    run_case("tkinter Frame subclass",
+             "import tkinter as tk\n"
+             "class Panel(tk.Frame):\n"
+             "    def __init__(self, parent, text):\n"
+             "        super().__init__(parent, bg='white')\n"
+             "        self.text = text\n"
+             "        tk.Label(self, text=text).pack()\n"
+             "    def describe(self):\n"
+             "        return 'panel ' + self.text\n"
+             "class App(tk.Tk):\n"
+             "    def __init__(self):\n"
+             "        tk.Tk.__init__(self)\n"
+             "        self.title('Second')\n"
+             "        self.geometry('400x300')\n"
+             "        self.panel = Panel(self, 'hello')\n"
+             "        self.panel.pack(fill='both', expand=True)\n"
+             "        print(self.panel.describe(),"
+             " isinstance(self.panel, tk.Frame))\n"
+             "        self.after(30, self.destroy)\n"
+             "App().mainloop()\n"
+             "print('done')\n",
+             "panel hello True\ndone\n");
+
     run_error_case("name error", "print(undefined_name)\n",
                    "NameError: name 'undefined_name' is not defined");
     run_error_case("index error", "xs = [1]\nprint(xs[5])\n",
@@ -488,8 +681,12 @@ int main(void) {
     run_error_case("key error", "d = {}\nprint(d['x'])\n", "KeyError: 'x'");
     run_error_case("type error", "print(1 + 'a')\n", "TypeError");
     run_error_case("syntax error", "def broken(:\n", "SyntaxError");
-    run_error_case("class unsupported", "class Foo:\n    pass\n",
-                   "class definitions are not supported");
+    run_error_case("attribute error",
+                   "class Foo:\n    pass\nprint(Foo().missing)\n",
+                   "AttributeError: 'Foo' object has no attribute 'missing'");
+    run_error_case("class takes no arguments",
+                   "class Foo:\n    pass\nFoo(1)\n",
+                   "TypeError: Foo() takes no arguments");
     run_error_case("module not found", "import nonexistent_module_xyz\n",
                    "ModuleNotFoundError");
 

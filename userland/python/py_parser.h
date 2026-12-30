@@ -40,7 +40,9 @@ enum PyNodeKind {
     PY_NODE_WITH,
     PY_NODE_ASSERT,
     PY_NODE_RAISE,
-    PY_NODE_WALRUS
+    PY_NODE_WALRUS,
+    PY_NODE_CLASSDEF // names[0]=name, children[0]=body, aux=bases,
+                     // children[1..]=decorators
 };
 
 struct PyName {
@@ -1118,9 +1120,9 @@ static struct PyNode* py_parse_small_statement(struct PyParser* p) {
         }
         return node;
     }
-    if (py_at_name(p, "class") || py_at_name(p, "async") || py_at_name(p, "await") ||
+    if (py_at_name(p, "async") || py_at_name(p, "await") ||
         py_at_name(p, "yield")) {
-        py_syntax_error(p, "class/async/yield are not supported in this Python subset");
+        py_syntax_error(p, "async/yield are not supported in this Python subset");
         return PY_NONE;
     }
 
@@ -1213,8 +1215,8 @@ static struct PyNode* py_parse_statement(struct PyParser* p) {
         }
         struct PyNode* def = py_parse_statement(p);
         if (def == PY_NONE) return PY_NONE;
-        if (def->kind != PY_NODE_FUNCDEF) {
-            py_syntax_error(p, "decorators are only supported on def");
+        if (def->kind != PY_NODE_FUNCDEF && def->kind != PY_NODE_CLASSDEF) {
+            py_syntax_error(p, "decorators are only supported on def and class");
             return PY_NONE;
         }
         for (int i = 0; i < count; ++i) py_node_add(def, decorators[i]);
@@ -1417,9 +1419,46 @@ static struct PyNode* py_parse_statement(struct PyParser* p) {
         py_node_add(node, body);
         return node;
     }
-    if (py_at_name(p, "class")) {
-        py_syntax_error(p, "class definitions are not supported in this Python subset");
-        return PY_NONE;
+    if (py_accept_name(p, "class")) {
+        struct PyToken* name = py_peek(p);
+        if (name->kind != PY_TOK_NAME) {
+            py_syntax_error(p, "expected class name");
+            return PY_NONE;
+        }
+        py_advance(p);
+        struct PyNode* node = py_node_new(PY_NODE_CLASSDEF, t->line);
+        py_node_add_name(node, name->text, name->length);
+        if (py_accept_op(p, "(")) {
+            while (!py_at_op(p, ")")) {
+                if (py_peek(p)->kind == PY_TOK_NAME &&
+                    py_peek_at(p, 1)->kind == PY_TOK_OP &&
+                    py_slice_eq(py_peek_at(p, 1)->text,
+                                py_peek_at(p, 1)->length, "=")) {
+                    // Class keyword (metaclass=...): parsed, ignored.
+                    py_advance(p);
+                    py_advance(p);
+                    if (py_parse_expression(p) == PY_NONE) return PY_NONE;
+                } else if (py_accept_op(p, "*")) {
+                    struct PyNode* bases = py_parse_expression(p);
+                    if (bases == PY_NONE) return PY_NONE;
+                    struct PyNode* star = py_node_new(PY_NODE_UNARY, t->line);
+                    py_node_set_op(star, "*", 1);
+                    py_node_add(star, bases);
+                    py_node_add_aux(node, star);
+                } else {
+                    struct PyNode* base = py_parse_expression(p);
+                    if (base == PY_NONE) return PY_NONE;
+                    py_node_add_aux(node, base);
+                }
+                if (!py_accept_op(p, ",")) break;
+            }
+            if (!py_expect_op(p, ")")) return PY_NONE;
+        }
+        if (!py_expect_op(p, ":")) return PY_NONE;
+        struct PyNode* body = py_parse_suite(p);
+        if (body == PY_NONE) return PY_NONE;
+        py_node_add(node, body);
+        return node;
     }
 
     struct PyNode* stmt = py_parse_small_statement(p);

@@ -80,7 +80,11 @@ enum PyType {
     PY_T_BUILTIN,
     PY_T_MODULE,
     PY_T_FILE,
-    PY_T_WIDGET
+    PY_T_WIDGET,
+    PY_T_CLASS,
+    PY_T_INSTANCE,
+    PY_T_SUPER,
+    PY_T_ITERATOR // items are in aux_value (a list), index in length
 };
 
 struct PyValue;
@@ -125,6 +129,21 @@ struct PyObj {
     struct PyValue* gui_items;    // canvas items / listbox rows (list)
     struct PyValue* gui_bindings; // event name -> handler (dict)
     char gui_title[64];
+    // classes and instances (py_class.h). A class namespace and an
+    // instance __dict__ live in the dict storage above (items are the
+    // string keys, dict_vals the values). `cls` is an instance's
+    // class, a method's defining class, or a super proxy's start
+    // class. `widget` is the real tkinter widget an instance of a
+    // widget subclass delegates to, once its __init__ created one.
+    struct PyObj* cls;
+    struct PyValue* cls_bases;
+    int cls_base_count;
+    struct PyValue* cls_mro;
+    int cls_mro_count;
+    struct PyValue* widget;
+    struct PyValue* aux_value;  // property setter / unbound widget base
+    struct PyValue* aux_value2; // property deleter
+    int is_static;              // function wrapped by @staticmethod
 };
 
 struct PyValue {
@@ -328,9 +347,58 @@ static const char* py_type_name(int type) {
         case PY_T_MODULE: return "module";
         case PY_T_FILE: return "file";
         case PY_T_WIDGET: return "widget";
+        case PY_T_CLASS: return "type";
+        case PY_T_SUPER: return "super";
+        case PY_T_ITERATOR: return "list_iterator";
         default: return "object";
     }
 }
+
+// Name of a value's type for messages; instances report their class.
+static const char* py_value_type_name(PyValue v) {
+    if (v.type == PY_T_INSTANCE && v.o != PY_NONE && v.o->cls != PY_NONE &&
+        v.o->cls->text != PY_NONE) {
+        return v.o->cls->text;
+    }
+    if (v.type == PY_T_CLASS && v.o != PY_NONE && v.o->text != PY_NONE) {
+        return v.o->text;
+    }
+    return py_type_name(v.type);
+}
+
+// Resolve a value to the real tkinter widget behind it, if any: a
+// widget resolves to itself, an instance of a widget subclass (once
+// super().__init__() created its widget) resolves to that widget,
+// and a super proxy resolves through its instance. Anything else is
+// returned unchanged. The tkinter layer can use this wherever it
+// accepts a parent widget, a variable, or a command target, so that
+// e.g. tk.Label(app) works when app is a tk.Tk subclass instance.
+static PyValue py_resolve_widget(PyValue v) {
+    if (v.type == PY_T_INSTANCE && v.o != PY_NONE &&
+        v.o->widget != PY_NONE) {
+        return *v.o->widget;
+    }
+    if (v.type == PY_T_SUPER && v.o != PY_NONE &&
+        v.o->bound_self != PY_NONE) {
+        return py_resolve_widget(*v.o->bound_self);
+    }
+    return v;
+}
+__attribute__((unused)) static int py_is_widget_like(PyValue v) {
+    return py_resolve_widget(v).type == PY_T_WIDGET;
+}
+__attribute__((unused)) static struct PyObj* py_widget_obj(PyValue v) {
+    PyValue resolved = py_resolve_widget(v);
+    return resolved.type == PY_T_WIDGET ? resolved.o : PY_NONE;
+}
+
+// Instance hooks defined in py_class.h (included later). Each sets
+// *handled when the class defines the matching dunder method.
+static int py_instance_truthy(PyValue v, int* handled);
+static int py_instance_to_str(PyValue v, int is_repr, PyValue* out);
+static int py_instance_equal(PyValue a, PyValue b, int* handled);
+static int py_instance_compare(const char* op, PyValue a, PyValue b, int line,
+                               int* result);
 
 static int py_is_number(PyValue v) {
     return v.type == PY_T_INT || v.type == PY_T_FLOAT || v.type == PY_T_BOOL;
@@ -349,6 +417,11 @@ static int py_truthy(PyValue v) {
         case PY_T_TUPLE:
         case PY_T_SET:
         case PY_T_DICT: return v.o->count > 0;
+        case PY_T_INSTANCE: {
+            int handled = 0;
+            int result = py_instance_truthy(v, &handled);
+            return handled ? result : 1;
+        }
         default: return 1;
     }
 }
@@ -626,11 +699,60 @@ static void py_repr_into(PyValue v, char* out, int capacity, int* pos, int depth
             return;
         }
         case PY_T_FUNC:
+            if (v.o->bound_self != PY_NONE) {
+                py_append_str(out, capacity, pos, "<bound method ");
+                if (v.o->cls != PY_NONE && v.o->cls->text != PY_NONE) {
+                    py_append_str(out, capacity, pos, v.o->cls->text);
+                    py_append_str(out, capacity, pos, ".");
+                }
+                if (v.o->text != PY_NONE) py_append_str(out, capacity, pos, v.o->text);
+                py_append_str(out, capacity, pos, ">");
+                return;
+            }
             py_append_str(out, capacity, pos, "<function ");
             if (v.o->text != PY_NONE) py_append_str(out, capacity, pos, v.o->text);
             py_append_str(out, capacity, pos, ">");
             return;
+        case PY_T_CLASS:
+            py_append_str(out, capacity, pos, "<class '");
+            if (v.o->text != PY_NONE) py_append_str(out, capacity, pos, v.o->text);
+            py_append_str(out, capacity, pos, "'>");
+            return;
+        case PY_T_INSTANCE: {
+            PyValue text;
+            if (py_instance_to_str(v, 1, &text)) {
+                if (text.type == PY_T_STR) {
+                    py_append_text(out, capacity, pos, text.o->text,
+                                   text.o->length);
+                }
+                return;
+            }
+            py_append_str(out, capacity, pos, "<");
+            py_append_str(out, capacity, pos, py_value_type_name(v));
+            py_append_str(out, capacity, pos, " object>");
+            return;
+        }
+        case PY_T_ITERATOR:
+            py_append_str(out, capacity, pos, "<list_iterator object>");
+            return;
+        case PY_T_SUPER:
+            py_append_str(out, capacity, pos, "<super: <class '");
+            if (v.o->cls != PY_NONE && v.o->cls->text != PY_NONE) {
+                py_append_str(out, capacity, pos, v.o->cls->text);
+            }
+            py_append_str(out, capacity, pos, "'>, ");
+            if (v.o->bound_self != PY_NONE) {
+                py_repr_into(*v.o->bound_self, out, capacity, pos, depth + 1);
+            } else {
+                py_append_str(out, capacity, pos, "None");
+            }
+            py_append_str(out, capacity, pos, ">");
+            return;
         case PY_T_BUILTIN:
+            if (v.o->text != PY_NONE && py_streq(v.o->text, "NotImplemented")) {
+                py_append_str(out, capacity, pos, "NotImplemented");
+                return;
+            }
             if (v.o->file_writable) {
                 py_append_str(out, capacity, pos, "<class '");
                 if (v.o->text != PY_NONE) py_append_str(out, capacity, pos, v.o->text);
@@ -658,24 +780,41 @@ static void py_repr_into(PyValue v, char* out, int capacity, int* pos, int depth
 }
 
 // String form used by print()/str(): strings print as themselves.
+// Depth-indexed buffers: formatting an instance can run user code
+// (__str__/__repr__) that formats other values, so a single shared
+// buffer would be clobbered by the nested call.
+static char py_repr_buffers[16][8192];
+static int py_repr_depth;
+static PyValue py_repr_value(PyValue v) {
+    int slot = py_repr_depth++;
+    char* buffer = slot < 16 ? py_repr_buffers[slot]
+                             : (char*)py_alloc(8192);
+    int pos = 0;
+    buffer[0] = '\0';
+    py_repr_into(v, buffer, 8192, &pos, 0);
+    PyValue out = py_strn(buffer, pos);
+    py_repr_depth--;
+    return out;
+}
 static PyValue py_to_str(PyValue v) {
     if (v.type == PY_T_STR) return v;
-    static char buffer[8192];
-    int pos = 0;
-    buffer[0] = '\0';
-    py_repr_into(v, buffer, (int)sizeof(buffer), &pos, 0);
-    return py_strn(buffer, pos);
+    if (v.type == PY_T_INSTANCE) {
+        PyValue text;
+        if (py_instance_to_str(v, 0, &text)) return text;
+    }
+    return py_repr_value(v);
 }
 static PyValue py_to_repr(PyValue v) {
-    static char buffer[8192];
-    int pos = 0;
-    buffer[0] = '\0';
-    py_repr_into(v, buffer, (int)sizeof(buffer), &pos, 0);
-    return py_strn(buffer, pos);
+    return py_repr_value(v);
 }
 
 // ---- equality / ordering ----
 static int py_values_equal(PyValue a, PyValue b, int depth) {
+    if ((a.type == PY_T_INSTANCE || b.type == PY_T_INSTANCE) && depth <= 24) {
+        int handled = 0;
+        int result = py_instance_equal(a, b, &handled);
+        if (handled) return result;
+    }
     if (py_is_number(a) && py_is_number(b)) {
         if (a.type == PY_T_FLOAT || b.type == PY_T_FLOAT) {
             return py_as_double(a) == py_as_double(b);
@@ -728,6 +867,15 @@ static int py_values_equal(PyValue a, PyValue b, int depth) {
 
 // Returns -1/0/1, or 2 when the types cannot be ordered.
 static int py_values_compare(PyValue a, PyValue b) {
+    if (a.type == PY_T_INSTANCE || b.type == PY_T_INSTANCE) {
+        int less = 0;
+        if (py_instance_compare("<", a, b, 0, &less)) {
+            if (py_error) return 2;
+            if (less) return -1;
+            return py_values_equal(a, b, 0) ? 0 : 1;
+        }
+        if (py_error) return 2;
+    }
     if (py_is_number(a) && py_is_number(b)) {
         double x = py_as_double(a);
         double y = py_as_double(b);

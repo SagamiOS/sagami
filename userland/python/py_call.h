@@ -2,6 +2,14 @@
 #pragma once
 
 static PyValue py_convert_int(PyValue value, int base, int line) {
+    if (value.type == PY_T_INSTANCE) {
+        PyValue result;
+        if (py_call_dunder(value, "__int__", PY_NONE, 0, line, &result) ||
+            py_call_dunder(value, "__index__", PY_NONE, 0, line, &result)) {
+            if (py_error) return py_none();
+            if (py_is_number(result)) return py_int(result.i);
+        }
+    }
     if (value.type == PY_T_INT || value.type == PY_T_BOOL) return py_int(value.i);
     if (value.type == PY_T_FLOAT) return py_int((py_i64)value.f);
     if (value.type == PY_T_STR) {
@@ -41,8 +49,24 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             py_set_error("TypeError", "unbound module function", line);
             return py_none();
         }
+        // Widget subclass instances passed to tkinter constructors
+        // (as a parent, a variable, ...) resolve to their widget.
+        if (bound_self->type == PY_T_MODULE &&
+            bound_self->o->text != PY_NONE &&
+            py_slice_eq(bound_self->o->text, 7, "tkinter")) {
+            for (int i = 0; i < argc; ++i) {
+                args[i] = py_resolve_widget(args[i]);
+            }
+            for (int i = 0; i < kw_count; ++i) {
+                kw_values[i] = py_resolve_widget(kw_values[i]);
+            }
+        }
         return py_call_module_function(*bound_self, name, args, argc, kw_names,
                                        kw_values, kw_count, line);
+    }
+    if (id >= PY_B_SUPER) {
+        return py_call_class_builtin(id, bound_self, name, args, argc,
+                                     kw_names, kw_values, kw_count, line);
     }
     if (id == PY_B_EXCEPTION) {
         // Exception("message") evaluates to the message string; `raise`
@@ -93,6 +117,12 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             if (v.type == PY_T_LIST || v.type == PY_T_TUPLE ||
                 v.type == PY_T_SET || v.type == PY_T_DICT) {
                 return py_int(v.o->count);
+            }
+            if (v.type == PY_T_INSTANCE) {
+                py_i64 length = 0;
+                if (py_instance_len(v, line, &length)) {
+                    return py_error ? py_none() : py_int(length);
+                }
             }
             if (v.type == PY_T_RANGE) {
                 py_i64 start = v.o->range_start;
@@ -367,6 +397,18 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
         case PY_B_FLOAT: {
             if (argc == 0) return py_float(0);
             if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            if (args[0].type == PY_T_INSTANCE) {
+                PyValue result;
+                if (py_call_dunder(args[0], "__float__", PY_NONE, 0, line,
+                                   &result) ||
+                    py_call_dunder(args[0], "__int__", PY_NONE, 0, line,
+                                   &result)) {
+                    if (py_error) return py_none();
+                    if (py_is_number(result)) {
+                        return py_float(py_as_double(result));
+                    }
+                }
+            }
             if (py_is_number(args[0])) return py_float(py_as_double(args[0]));
             if (args[0].type == PY_T_STR) {
                 double result;
@@ -444,8 +486,61 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             }
             return out;
         }
-        case PY_B_TYPE: {
+        case PY_B_ITER: {
             if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            if (args[0].type == PY_T_ITERATOR) return args[0];
+            PyValue items = py_iterate(args[0], line);
+            if (py_error) return py_none();
+            // Snapshot the items; appending to the source list during
+            // iteration is not reflected (subset simplification).
+            PyValue snapshot = py_new_seq(PY_T_LIST, items.o->count);
+            for (int i = 0; i < items.o->count; ++i) {
+                py_seq_push(snapshot, items.o->items[i]);
+            }
+            struct PyObj* o = py_new_obj(PY_T_ITERATOR);
+            o->aux_value = (PyValue*)py_alloc((int)sizeof(PyValue));
+            *o->aux_value = snapshot;
+            o->length = 0;
+            return py_obj_value(PY_T_ITERATOR, o);
+        }
+        case PY_B_NEXT: {
+            if (!py_check_argc(name, argc, 1, 2, line)) return py_none();
+            PyValue iterator = args[0];
+            if (iterator.type != PY_T_ITERATOR) {
+                PyValue result;
+                if (iterator.type == PY_T_INSTANCE &&
+                    py_call_dunder(iterator, "__next__", PY_NONE, 0, line,
+                                   &result)) {
+                    if (py_error && argc > 1 &&
+                        py_streq(py_error_kind, "StopIteration")) {
+                        py_clear_error();
+                        return args[1];
+                    }
+                    return py_error ? py_none() : result;
+                }
+                py_set_error("TypeError", "object is not an iterator", line);
+                return py_none();
+            }
+            PyValue items = *iterator.o->aux_value;
+            if (iterator.o->length >= items.o->count) {
+                if (argc > 1) return args[1];
+                py_set_error("StopIteration", "", line);
+                return py_none();
+            }
+            return items.o->items[iterator.o->length++];
+        }
+        case PY_B_TYPE: {
+            if (argc == 3) return py_type_create(args, argc, line);
+            if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            if (args[0].type == PY_T_INSTANCE) {
+                return py_obj_value(PY_T_CLASS, args[0].o->cls);
+            }
+            if (args[0].type == PY_T_CLASS) {
+                PyValue type_object = py_make_builtin(PY_B_TYPE, "type", 4,
+                                                      PY_NONE);
+                type_object.o->file_writable = 1;
+                return type_object;
+            }
             return py_make_type_object(py_type_name(args[0].type));
         }
         case PY_B_ISINSTANCE: {
@@ -456,6 +551,37 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             const char* actual = py_type_name(args[0].type);
             for (int i = 0; i < types.o->count; ++i) {
                 PyValue t = types.o->items[i];
+                int class_result = 0;
+                if (py_isinstance_class(args[0], t, &class_result)) {
+                    if (class_result) return py_bool(1);
+                    continue;
+                }
+                if (args[0].type == PY_T_WIDGET &&
+                    t.type == PY_T_BUILTIN &&
+                    t.o->builtin_id == PY_B_MODULE_FUNC &&
+                    t.o->text != PY_NONE) {
+                    // Plain widgets report their constructor name.
+                    const char* widget_name = PY_NONE;
+                    switch (args[0].o->gui_kind) {
+                        case PY_TK_ROOT: widget_name = "Tk"; break;
+                        case PY_TK_FRAME: widget_name = "Frame"; break;
+                        case PY_TK_LABEL: widget_name = "Label"; break;
+                        case PY_TK_BUTTON: widget_name = "Button"; break;
+                        case PY_TK_ENTRY: widget_name = "Entry"; break;
+                        case PY_TK_TEXT: widget_name = "Text"; break;
+                        case PY_TK_CHECK: widget_name = "Checkbutton"; break;
+                        case PY_TK_RADIO: widget_name = "Radiobutton"; break;
+                        case PY_TK_SCALE: widget_name = "Scale"; break;
+                        case PY_TK_LISTBOX: widget_name = "Listbox"; break;
+                        case PY_TK_CANVAS: widget_name = "Canvas"; break;
+                        default: break;
+                    }
+                    if (widget_name != PY_NONE &&
+                        py_streq(t.o->text, widget_name)) {
+                        return py_bool(1);
+                    }
+                    continue;
+                }
                 if (t.type == PY_T_BUILTIN && t.o->text != PY_NONE) {
                     if (py_streq(t.o->text, actual)) return py_bool(1);
                     if (py_streq(t.o->text, "int") &&
@@ -541,13 +667,31 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             }
             if (py_is_number(v)) return py_int(v.type == PY_T_FLOAT ? (py_i64)v.f : v.i);
             if (v.type == PY_T_NONE) return py_int(0);
+            if (v.type == PY_T_INSTANCE || v.type == PY_T_CLASS ||
+                v.type == PY_T_WIDGET || v.type == PY_T_FUNC ||
+                v.type == PY_T_TUPLE) {
+                PyValue result;
+                if (v.type == PY_T_INSTANCE &&
+                    py_call_dunder(v, "__hash__", PY_NONE, 0, line, &result)) {
+                    if (py_error) return py_none();
+                    if (py_is_number(result)) return py_int(result.i);
+                }
+                return py_int((py_i64)((py_u64)(unsigned long long)v.o >> 4) &
+                              0x3fffffffffffffffLL);
+            }
             py_set_error("TypeError", "unhashable type", line);
             return py_none();
         }
         case PY_B_CALLABLE: {
             if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            if (args[0].type == PY_T_INSTANCE) {
+                PyValue found;
+                return py_bool(py_mro_find(args[0].o->cls, 0, "__call__", 8,
+                                           &found));
+            }
             return py_bool(args[0].type == PY_T_FUNC ||
-                           args[0].type == PY_T_BUILTIN);
+                           args[0].type == PY_T_BUILTIN ||
+                           args[0].type == PY_T_CLASS);
         }
         case PY_B_HASATTR:
         case PY_B_GETATTR: {
@@ -633,8 +777,9 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
                     "round pow divmod int float str bool list tuple set dict "
                     "type isinstance repr chr ord hex oct bin id hash callable "
                     "hasattr getattr open exit help dir globals locals eval "
-                    "exec format any all\n"
-                    "Modules: math sys os time random string\n"
+                    "exec format any all super object staticmethod classmethod "
+                    "property setattr delattr vars issubclass\n"
+                    "Modules: math sys os time random string tkinter\n"
                     "See userland/python/README.md for the supported range.\n");
             return py_none();
         }
@@ -648,6 +793,8 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
                         py_seq_push(out, py_strn(e->names[i].text, e->names[i].length));
                     }
                 }
+            } else if (py_class_dir(args[0], &out)) {
+                // instance / class / super attribute names
             } else if (args[0].type == PY_T_MODULE) {
                 // Constants and functions are discoverable through help text;
                 // return the well-known names per module.
