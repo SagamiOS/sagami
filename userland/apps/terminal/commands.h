@@ -272,3 +272,24 @@ static void command_nproc(void) {
     print_uint((unsigned int)(count > 0 ? count : 1));
     print("\n");
 }
+
+static void command_hexdump(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: hexdump path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[1024];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("hexdump: no such file\n"); return; }
+    const char* hex = "0123456789abcdef";
+    for (int offset = 0; offset < length; offset += 16) {
+        print_uint((unsigned int)offset);
+        print(": ");
+        for (int i = 0; i < 16 && offset + i < length; ++i) {
+            unsigned char byte = (unsigned char)buffer[offset + i];
+            char pair[3] = {hex[byte >> 4], hex[byte & 15], ' '};
+            printn(pair, 3);
+        }
+        print("\n");
+    }
+}

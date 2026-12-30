@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  hexdump p   dump file as hex\n");
     print("  nproc       show processor count\n");
     print("  arch        show machine architecture\n");
     print("  id          show user and group ids\n");
@@ -1006,6 +1007,8 @@ static void run_command(const char* line) {
         command_arch();
     } else if (streq(line, "nproc")) {
         command_nproc();
+    } else if (streq(line, "hexdump") || starts_with(line, "hexdump ")) {
+        command_hexdump(line + 7);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {
