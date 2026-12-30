@@ -189,3 +189,13 @@ static void command_rev(const char* args) {
     for (int i = length - 1; i >= 0; --i) printn(&args[i], 1);
     print("\n");
 }
+
+static void command_basename(const char* args) {
+    args = skip_spaces(args);
+    const char* base = args;
+    for (int i = 0; args[i] != '\0'; ++i) {
+        if (args[i] == '/' && args[i + 1] != '\0') base = args + i + 1;
+    }
+    print(base);
+    print("\n");
+}
