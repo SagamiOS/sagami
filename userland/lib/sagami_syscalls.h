@@ -158,3 +158,7 @@ static inline int sagami_yield(void) {
 static inline int sagami_getrandom(void* buffer, int length) {
     return (int)sagami_syscall3(33, (long)buffer, length, 0);
 }
+
+static inline int sagami_umask(int mask) {
+    return (int)sagami_syscall3(34, mask, 0, 0);
+}

@@ -419,6 +419,14 @@ uintptr_t sysGetRandom(SyscallRegisters& registers) {
     return length;
 }
 
+
+uint32_t g_umask = 0022;
+uintptr_t sysUmask(SyscallRegisters& registers) {
+    const uint32_t previous = g_umask;
+    g_umask = static_cast<uint32_t>(registers.rbx) & 0777u;
+    return previous;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -492,6 +500,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Umask)] = sysUmask;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetRandom)] = sysGetRandom;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Yield)] = sysYield;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetGid)] = sysGetGid;
