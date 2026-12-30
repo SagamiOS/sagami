@@ -363,6 +363,34 @@ void initializeNetwork() {
     netStackInitialize();
     if (!g_net.initialized) {
         serialWrite("net: no supported e1000 device found\n");
+        return;
+    }
+    // Bounded DHCP attempt so the desktop starts with an address when a
+    // server answers; on timeout the stack keeps retrying from poll
+    // (for example when /proc/net is read).
+    const int32_t dhcp_result = netDhcpAcquire(3000);
+    if (dhcp_result != 0) {
+        serialWrite("net: dhcp not bound yet (will keep retrying)\n");
+        return;
+    }
+    const NetConfig config = netConfig();
+    if (!ipv4IsZero(config.gateway)) {
+        PingResult ping {};
+        char line[96];
+        uint32_t index = 0;
+        line[0] = '\0';
+        appendText(line, index, sizeof(line), "net: gateway ");
+        char ip_text[16];
+        formatIpv4(config.gateway, ip_text, sizeof(ip_text));
+        appendText(line, index, sizeof(line), ip_text);
+        if (icmpPing(config.gateway, 1, 800, ping) == 0) {
+            appendText(line, index, sizeof(line), " ping reply ttl=");
+            appendUint(line, index, sizeof(line), ping.ttl);
+            appendText(line, index, sizeof(line), "\n");
+        } else {
+            appendText(line, index, sizeof(line), " ping no reply\n");
+        }
+        serialWrite(line);
     }
 }
 
