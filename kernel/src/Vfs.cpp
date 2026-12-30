@@ -495,7 +495,7 @@ File* vfsOpen(const char* path, uint32_t) {
     if (stringEquals(path, "/dev/mixer")) {
         return createAudioFile();
     }
-    if (stringEquals(path, "/proc/net") || stringEquals(path, "/proc/uptime") || stringEquals(path, "/proc/cpuinfo")) {
+    if (stringEquals(path, "/proc/net")) {
         return createNetworkFile();
     }
 
@@ -505,7 +505,7 @@ File* vfsOpen(const char* path, uint32_t) {
         }
     }
 
-    if (stringEquals(path, "/proc/uptime") || stringEquals(path, "/proc/cmdline")) {
+    if (stringEquals(path, "/proc/uptime")) {
         return createUptimeFile();
     }
     if (stringEquals(path, "/proc/cpuinfo")) {
