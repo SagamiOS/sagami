@@ -360,7 +360,9 @@ lld-link /subsystem:windows /entry:WinMain /nodefaultlib \
 
 Then copy it into the filesystem and run `win32 /tmp/shell_test.exe`
 in the Terminal. `explorer_api_test.exe` is built the same way
-(`userland/win32/tests/build-tests.sh` builds all 30 tests).
+(`userland/win32/tests/build-tests.sh` builds all 31 tests,
+including `gui_gdi_com_test.c`, which walks COM -> Shell ->
+window/menu/button -> timer -> GDI in one program).
 
 ## Getting Explorer.exe for local testing
 
@@ -368,10 +370,20 @@ Use a Windows ISO or installation you are licensed for. The
 extracted binary stays on your machine, outside this repository:
 
 ```sh
+sudo apt install p7zip-full wimtools   # 7z + wimlib-imagex
 tools/extract-explorer-from-iso.sh ~/Downloads/Win11.iso
 # writes /tmp/sagami-explorer/explorer.exe, refuses repo paths
-tools/pe-imports.py /tmp/sagami-explorer/explorer.exe
-tools/pe-imports.py --missing-only /tmp/sagami-explorer/explorer.exe
+# (WIM_INDEX=<n> picks another image; list them with
+#  wimlib-imagex info on sources/install.wim)
+tools/pe-imports.py --summary /tmp/sagami-explorer/explorer.exe
+tools/pe-imports.py --missing-only --markdown \
+    /tmp/sagami-explorer/explorer.exe > /tmp/explorer-missing.md
+# follow dependencies into DLLs extracted the same way:
+tools/pe-imports.py --dll-dir /tmp/sagami-explorer/dlls \
+    --missing-only --markdown /tmp/sagami-explorer/explorer.exe
+# run it (temporary embed, restored afterwards; the ISO built
+# for this must not be distributed either):
+scripts/verify-win32-qemu.py --exe /tmp/sagami-explorer/explorer.exe
 ```
 
 `tools/pe-imports.py` parses the PE import, delay-load, bound
@@ -388,8 +400,99 @@ Extracting `explorer.exe` alone does not make it runnable: its
 real DLLs, MUI resources, registry hives and services are not
 copied (and must not be redistributed), and this runtime
 reimplements the system DLLs instead of loading Microsoft's.
-Expect the first run to stop early with a stub log; that log is
-the work list.
+Expect the first run to stop early; that stop point plus the
+missing list is the work list. The extraction path was verified
+end to end with a synthetic ISO/WIM containing a self-built test
+program (no Microsoft binary), and the analysis path with the
+test programs and with a real `explorer.exe` / `notepad.exe`
+supplied locally for verification (see below). Neither binary
+is in this repository or in any distributed ISO.
+
+## Phase 2 execution verification (2026-12-30)
+
+Phase 2 is verification-first: no new `.rsrc` parsing and no new
+common controls were added in this pass. What was run, in QEMU
+(8.2.2, headless, serial log + monitor sendkey/mouse + real
+framebuffer screendumps) through `scripts/verify-win32-qemu.py`:
+
+- All 31 test programs in `userland/win32/tests/` were built as
+  PE32+ and executed. 21 exited 0 (PASS): hello, gdi_drawing,
+  button, messagebox, menu, timer, keyboard, menu_basic,
+  menu_nested, menu_checked, menu_disabled, menu_keyboard,
+  menu_dynamic, menu_icon, menu_radio, menu_unicode,
+  menu2_dynamic, menu2_unicode, menu2_radio, shell_test and
+  gui_gdi_com_test. The GUI+GDI+COM test shows every stage
+  passing on screen (CoInitializeEx, CoCreateInstance of
+  CLSID_ShellDesktop/IShellFolder, SHGetDesktopFolder,
+  SHGetKnownFolderPath, menu, BUTTON, timer, BM_CLICK ->
+  WM_COMMAND, GDI shapes with GetPixel read-back).
+- 8 exited 2 after their drive plan (closed before PASS; the
+  plan may not have completed every guided step, so this is
+  not by itself proof of a runtime failure): child_window,
+  explorer_api_test, menu_context, menu2_message,
+  menu2_trackpopup, menu2_focus, menu2_ownerdraw, menu2_bitmap.
+  Two have concrete findings from their own screens:
+  child_window registers both clicks but the custom child
+  windows are never painted (white client area, no WM_PAINT),
+  so its paint check keeps the exit code at 2;
+  explorer_api_test reports FAIL for create test file /
+  CopyFileW / GetFileAttributesW / FindFirstFileW+FindNextFileW /
+  DeleteFileW+RemoveDirectoryW (it creates
+  `C:\Windows\Temp\sagami_explorer_test` with one
+  CreateDirectoryW call, but the parent path does not exist in
+  the `/tmp` mapping) and for GetDIBits.
+- menu2_accelerator opened and closed with exit 2:
+  CreateAcceleratorTableA / TranslateAcceleratorA /
+  LoadAcceleratorsA are not implemented (logging stubs return
+  0), so it cannot pass yet. menu2_resource likewise depends
+  on the LoadAcceleratorsA stub.
+- Sequential-run bug found: after any program has run, the stub
+  code page is left read-only/executable, so creating a stub
+  for a later program in the same terminal session faults
+  (observed with menu2_accelerator and menu2_resource after
+  earlier programs; each works when run first after a reboot).
+  This is recorded, not fixed, in this verification pass.
+
+Real Microsoft binaries supplied locally for verification only
+(not committed, not bundled, not redistributed; the temporary
+verification ISO was not distributed):
+
+- `explorer.exe`: 6,089,584 bytes, SHA-256
+  `988a56d897915315eef9ca679b3bc8adfcecf5e227aea99aaa1817620520e97e`,
+  FileVersion 10.0.19041.6456 (a Windows 10 build number, not
+  Windows 11), PE32+ x86-64 GUI, `.rsrc` and TLS present.
+  `pe-imports.py`: 1,292 imports across normal and delay-load
+  tables, 311 implemented, 981 missing. Largest gaps:
+  msvcp_win (97), ntdll (72), USER32 (68 of 116), SHELL32
+  (63 of 71), api-ms-win-crt-private (64), UxTheme (28),
+  dwmapi (16), SHCORE (18), plus WinRT, appmodel, security,
+  eventing and DirectX/DirectWrite delay-load DLLs with no
+  implementation at all.
+- `notepad.exe`: 200,704 bytes, SHA-256
+  `da5807bb0997cc6b5132950ec87eda2b33b1ac4533cf1f7a22a6f3b576ed7c5b`,
+  FileVersion 10.0.19041.5794, PE32+ x86-64 GUI, `.rsrc`
+  present, no TLS. 301 imports, 141 implemented, 160 missing
+  (KERNEL32 29, USER32 24, GDI32 13, CRT private 32,
+  COMDLG32/COMCTL32/ADVAPI32 delay-load, WinRT strings).
+- Neither program runs today. In QEMU both stop during PE
+  load/import resolution, before the missing-import summary,
+  before the entry point, and before any window or COM
+  initialisation: a page-fault exception
+  (`vector=0xE error=0x5 rip=0x400D9981 cr2=0x105000000` in the
+  terminal task) and no exit. That is the current bring-up
+  blocker, ahead of the 981/160 missing APIs, `.rsrc`, SEH,
+  CRT startup and common controls. A real Explorer.exe does
+  **not** run yet, and neither does Notepad.
+
+Not implemented (unchanged in this pass): `.rsrc` parsing,
+common controls (SysListView32/SysTreeView32/Toolbar/Rebar/
+status/progress/trackbar), SEH, deep CRT startup, threads,
+second process / CreateProcess / ShellExecute launching,
+clipboard and drag-and-drop data paths, tray/appbar/shell
+window, IShellLinkW/IPersistFile, IDispatch, accelerator
+tables. Unverified: real hardware, Windows-side behaviour of
+the new test, and any Explorer/Notepad behaviour past the
+loader fault above.
 
 ## Phase plan
 
@@ -397,8 +500,10 @@ the work list.
    shell namespace basics (desktop folder, PIDLs, known
    folders), registry, sync objects, honest process/execute
    failure, import-table tooling, shell test program.
-2. **Import-driven API fill (in progress)**: the analysis tool
-   is complete and the first bring-up batch above is in. Run
+2. **Import-driven API fill (in progress, verification-first)**:
+   the analysis tool is complete, the first bring-up batch
+   above is in, and execution verification (above) is the
+   current focus. Run
    `pe-imports.py --missing-only --markdown` (and `--dll-dir`
    for dependencies) on the locally extracted binary; implement
    the missing
