@@ -167,6 +167,12 @@ long_mode_entry:
     /* Set 64-bit stack */
     mov  $stack_top, %rsp
 
+    /* Default x87/SSE state (MXCSR exceptions masked) */
+    fninit
+    pushq $0x1F80
+    ldmxcsr (%rsp)
+    popq %rax
+
     /* Load saved Multiboot2 registers into rdi/rsi */
     movl multiboot_magic_save(%rip), %edi
     movl multiboot_info_save(%rip), %esi

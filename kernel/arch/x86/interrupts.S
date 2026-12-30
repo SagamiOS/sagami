@@ -108,9 +108,23 @@ interruptCommon:
     pushq %r14
     pushq %r15
 
-    movq %rsp, %rdi
+    /* Save x87/SSE state below the frame. The FXSAVE area pointer is
+     * stored in the slot immediately below the frame so the resume
+     * path can find it from the frame pointer alone, including after
+     * a task switch. 544 bytes: 512 for FXSAVE, 16 for alignment,
+     * 16 for the pointer slot and padding. */
+    movq %rsp, %rbx
+    subq $544, %rsp
+    andq $-16, %rsp
+    fxsave64 (%rsp)
+    movq %rsp, -8(%rbx)
+
+    movq %rbx, %rdi
     call interruptDispatch
     movq %rax, %rsp
+
+    movq -8(%rsp), %rax
+    fxrstor64 (%rax)
 
     popq %r15
     popq %r14

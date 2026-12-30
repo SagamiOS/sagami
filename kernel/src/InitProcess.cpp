@@ -3,6 +3,7 @@
 #include "sagami/kernel/ElfLoader.hpp"
 #include "sagami/kernel/Interrupt.hpp"
 #include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Scheduler.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/UserProcess.hpp"
@@ -96,9 +97,11 @@ void runEmbeddedInitProcess() {
     mapUserPage(kUserStackPage, stack_page, PageWritable | PageNoExecute);
 
     serialWrite("init: setup task\n");
-    uintptr_t kernel_stack_base = allocatePage();
-    uint8_t* kernel_stack_top = reinterpret_cast<uint8_t*>(kernel_stack_base + kPageSize);
-    
+    // Four pages: the interrupt stub keeps an FXSAVE area below the
+    // frame and syscall handlers run on this stack.
+    const uintptr_t kernel_stack_base = allocateFrames(4);
+    uint8_t* kernel_stack_top = reinterpret_cast<uint8_t*>(kernel_stack_base + 4 * kPageSize);
+
     auto* frame = reinterpret_cast<InterruptFrame*>(kernel_stack_top) - 1;
     frame->r15 = 0;
     frame->r14 = 0;
@@ -122,6 +125,19 @@ void runEmbeddedInitProcess() {
     frame->rflags = 0x202; // IF = 1
     frame->rsp = kUserStackTop - 16;
     frame->ss = 0x23;
+
+    // Initial FXSAVE area below the frame, as the interrupt stub
+    // expects: pointer slot at frame-8, 512-byte area below it with
+    // the reset x87 control word and masked SSE exceptions.
+    auto* fx_area = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<uintptr_t>(frame) - 8 - 512) & ~static_cast<uintptr_t>(15));
+    for (uint32_t i = 0; i < 512; ++i) {
+        fx_area[i] = 0;
+    }
+    *reinterpret_cast<uint16_t*>(fx_area) = 0x037F;       // FCW
+    *reinterpret_cast<uint32_t*>(fx_area + 24) = 0x1F80;  // MXCSR
+    *reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(frame) - 8) =
+        reinterpret_cast<uintptr_t>(fx_area);
 
     g_init_process = {};
     g_init_process.pid = registerProcess(SAGAMI_INIT_PROGRAM_NAME, "running", static_cast<uint32_t>(elf_size / 1024 + 4));
