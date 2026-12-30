@@ -176,8 +176,9 @@ void Desktop::scrollTerminalToCaret() {
             continue;
         }
 
-        const int32_t text_width = windows_[i].frame.width - kTerminalPadding * 2 - kScrollbarSize;
-        const int32_t text_height = windows_[i].frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize;
+        const Rect text_rect = terminalTextRect(windows_[i]);
+        const int32_t text_width = text_rect.width;
+        const int32_t text_height = text_rect.height;
         if (text_width > BitmapFont::advance) {
             visible_columns = static_cast<uint32_t>(text_width / BitmapFont::advance);
         }
@@ -216,33 +217,64 @@ void Desktop::scrollTerminalToCaret() {
     terminal_col_offset_ = clampUint(terminal_col_offset_, terminal_columns - visible_columns);
 }
 
+namespace {
+
+// Tab-strip buttons, shared by drawing and hit testing.
+Rect terminalButtonRect(const WindowModel& window, int32_t index) {
+    const Rect tab = terminalTabRect(window);
+    const int32_t widths[4] = {64, 52, 72, 84};
+    int32_t x = tab.x + tab.width - 8;
+    for (int32_t i = 3; i >= index; --i) x -= widths[i] + (i > index ? 6 : 0);
+    return {x, tab.y + 2, widths[index], 24};
+}
+
+} // namespace
+
 void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) {
     BitmapFont font;
-    framebuffer.fillRect({
-        window.frame.x + 1,
-        window.frame.y + 32,
-        window.frame.width - 2,
-        window.frame.height - 33,
-    }, {0, 0, 0, 255});
+    const AppPalette pal = paletteFor(static_cast<uint8_t>(theme_));
+    const Rect content = contentRect(window);
+    const Rect body = bodyRect(content);
+    const bool light = theme_ == AppTheme::Light;
+    const Rgba term_bg = light ? Rgba {255, 255, 255, 255}
+                         : theme_ == AppTheme::Blue ? Rgba {8, 18, 34, 255}
+                                                    : Rgba {10, 11, 14, 255};
+    const Rgba term_text = light ? Rgba {28, 34, 44, 255} : Rgba {232, 238, 246, 255};
+    framebuffer.fillRect(content, term_bg);
 
-    const int32_t text_x = window.frame.x + kTerminalPadding;
-    const int32_t text_y = window.frame.y + kTerminalTextTop;
-    const int32_t text_width = window.frame.width - kTerminalPadding * 2 - kScrollbarSize;
-    const int32_t text_height = window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize;
+    // Tab strip: the single shell session plus real actions.
+    const Rect tab = terminalTabRect(window);
+    framebuffer.fillRect(tab, pal.sidebar);
+    framebuffer.fillRect({tab.x, tab.y + tab.height - 1, tab.width, 1}, pal.border);
+    const Rect session {tab.x + 8, tab.y + 2, 132, 24};
+    framebuffer.fillRect(session, pal.selected);
+    framebuffer.drawRect(session, pal.border);
+    framebuffer.fillRect({session.x, session.y, session.width, 2}, pal.accent);
+    drawMaterialIcon(framebuffer, MaterialIcon::Terminal, session.x + 7, session.y + 4, 16,
+                     pal.accent);
+    font.drawText(framebuffer, session.x + 29, session.y + 4, "shell", pal.text);
+    const char* buttons[4] = {"Clear", "Top", "Bottom", "History"};
+    for (int32_t i = 0; i < 4; ++i) {
+        const Rect rect = terminalButtonRect(window, i);
+        if (rect.x < session.x + session.width + 8) break;
+        drawButton(framebuffer, rect, buttons[i], pal,
+                   i == 3 && terminal_history_enabled_,
+                   pointIn(rect, cursor_x_, cursor_y_));
+    }
+
+    const Rect text_rect = terminalTextRect(window);
+    const int32_t text_x = text_rect.x;
+    const int32_t text_y = text_rect.y;
     uint32_t visible_columns = 1;
     uint32_t visible_rows = 1;
-    if (text_width > BitmapFont::advance) {
-        visible_columns = static_cast<uint32_t>(text_width / BitmapFont::advance);
+    if (text_rect.width > BitmapFont::advance) {
+        visible_columns = static_cast<uint32_t>(text_rect.width / BitmapFont::advance);
     }
-    if (text_height > BitmapFont::line_height) {
-        visible_rows = static_cast<uint32_t>(text_height / BitmapFont::line_height);
+    if (text_rect.height > BitmapFont::line_height) {
+        visible_rows = static_cast<uint32_t>(text_rect.height / BitmapFont::line_height);
     }
-    if (visible_columns > terminal_columns) {
-        visible_columns = terminal_columns;
-    }
-    if (visible_rows > terminal_rows) {
-        visible_rows = terminal_rows;
-    }
+    if (visible_columns > terminal_columns) visible_columns = terminal_columns;
+    if (visible_rows > terminal_rows) visible_rows = terminal_rows;
 
     if (terminal_history_enabled_) {
         terminal_col_offset_ = clampUint(terminal_col_offset_, terminal_columns - visible_columns);
@@ -257,12 +289,10 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
         for (uint32_t column = 0; column < visible_columns; ++column) {
             const uint32_t source_column = terminal_col_offset_ + column;
             row_str[column] = terminal_.lines[terminal_row_offset_ + row][source_column];
-            if (row_str[column] == 0) {
-                row_str[column] = ' ';
-            }
+            if (row_str[column] == 0) row_str[column] = ' ';
         }
         row_str[visible_columns] = '\0';
-        font.drawText(framebuffer, text_x, text_y + static_cast<int32_t>(row) * BitmapFont::line_height, row_str, {245, 245, 245, 255});
+        font.drawText(framebuffer, text_x, text_y + static_cast<int32_t>(row) * BitmapFont::line_height, row_str, term_text);
     }
 
     if (terminal_block_active_) {
@@ -276,45 +306,31 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
             last_row = terminal_block_start_row_;
             last_col = terminal_block_start_col_;
         }
-
         const uint32_t visible_first_row = terminal_row_offset_;
         const uint32_t visible_last_row = terminal_row_offset_ + visible_rows - 1;
         if (last_row >= visible_first_row && first_row <= visible_last_row) {
-            if (first_row < visible_first_row) {
-                first_row = visible_first_row;
-                first_col = 0;
-            }
-            if (last_row > visible_last_row) {
-                last_row = visible_last_row;
-                last_col = terminal_columns - 1;
-            }
-
+            if (first_row < visible_first_row) { first_row = visible_first_row; first_col = 0; }
+            if (last_row > visible_last_row) { last_row = visible_last_row; last_col = terminal_columns - 1; }
             for (uint32_t row = first_row; row <= last_row && row < terminal_rows; ++row) {
                 uint32_t row_first_col = row == first_row ? first_col : 0;
                 uint32_t row_last_col = row == last_row ? last_col : terminal_columns - 1;
-                if (row_first_col < terminal_col_offset_) {
-                    row_first_col = terminal_col_offset_;
-                }
+                if (row_first_col < terminal_col_offset_) row_first_col = terminal_col_offset_;
                 if (row_last_col >= terminal_col_offset_ + visible_columns) {
                     row_last_col = terminal_col_offset_ + visible_columns - 1;
                 }
-                if (row_first_col > row_last_col) {
-                    continue;
-                }
-
+                if (row_first_col > row_last_col) continue;
                 const uint32_t visible_first = row_first_col - terminal_col_offset_;
                 const uint32_t selected_columns = row_last_col - row_first_col + 1;
                 const int32_t block_x = text_x + static_cast<int32_t>(visible_first) * BitmapFont::advance;
                 const int32_t block_y = text_y + static_cast<int32_t>(row - terminal_row_offset_) * BitmapFont::line_height;
-                framebuffer.fillRect({block_x, block_y, static_cast<int32_t>(selected_columns) * BitmapFont::advance, BitmapFont::line_height}, {255, 255, 255, 255});
-
+                framebuffer.fillRect({block_x, block_y, static_cast<int32_t>(selected_columns) * BitmapFont::advance, BitmapFont::line_height}, pal.selected);
                 char selected_text[terminal_columns + 1];
                 for (uint32_t column = 0; column < selected_columns; ++column) {
                     char c = terminal_.lines[row][row_first_col + column];
                     selected_text[column] = c == 0 ? ' ' : c;
                 }
                 selected_text[selected_columns] = '\0';
-                font.drawText(framebuffer, block_x, block_y, selected_text, {0, 0, 0, 255});
+                font.drawText(framebuffer, block_x, block_y, selected_text, pal.text);
             }
         }
     }
@@ -326,30 +342,67 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
         terminal_.cursor_col < terminal_col_offset_ + visible_columns) {
         const int32_t caret_x = text_x + static_cast<int32_t>(terminal_.cursor_col - terminal_col_offset_) * BitmapFont::advance;
         const int32_t caret_y = text_y + static_cast<int32_t>(terminal_.cursor_row - terminal_row_offset_) * BitmapFont::line_height + 1;
-        framebuffer.fillRect({caret_x, caret_y, 2, BitmapFont::line_height - 3}, {245, 245, 245, 255});
+        framebuffer.fillRect({caret_x, caret_y, 2, BitmapFont::line_height - 3}, pal.accent);
     }
 
     drawTerminalScrollbars(framebuffer, window, visible_columns, visible_rows);
+
+    char left[80];
+    int32_t index = appendText(left, sizeof(left), 0, "Ln ");
+    index = appendNum(left, sizeof(left), index, terminal_.cursor_row + 1);
+    index = appendText(left, sizeof(left), index, ", Col ");
+    index = appendNum(left, sizeof(left), index, terminal_.cursor_col + 1);
+    index = appendText(left, sizeof(left), index, "   ");
+    index = appendNum(left, sizeof(left), index, visible_columns);
+    index = appendText(left, sizeof(left), index, "x");
+    index = appendNum(left, sizeof(left), index, visible_rows);
+    if (terminal_row_offset_ > 0) {
+        index = appendText(left, sizeof(left), index, "   scroll +");
+        appendNum(left, sizeof(left), index, terminal_row_offset_);
+    }
+    (void)body;
+    drawStatusBar(framebuffer, content, pal, left,
+                  terminal_application_mode_ ? "application mode"
+                  : terminal_history_enabled_ ? "history on" : "history off");
+}
+
+bool Desktop::activateTerminalControl(const WindowModel& window) {
+    for (int32_t i = 0; i < 4; ++i) {
+        if (!pointIn(terminalButtonRect(window, i), cursor_x_, cursor_y_)) continue;
+        if (i == 0) {
+            clearTerminal();
+            terminal_block_active_ = false;
+        } else if (i == 1) {
+            terminal_history_enabled_ = true;
+            terminal_row_offset_ = 0;
+            terminal_col_offset_ = 0;
+        } else if (i == 2) {
+            scrollTerminalToCaret();
+        } else {
+            terminal_history_enabled_ = !terminal_history_enabled_;
+            if (!terminal_history_enabled_) scrollTerminalToCaret();
+        }
+        render_requested_ = true;
+        return true;
+    }
+    return false;
 }
 
 void Desktop::drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel& window, uint32_t visible_columns, uint32_t visible_rows) {
+    const AppPalette pal = paletteFor(static_cast<uint8_t>(theme_));
+    const Rect text_rect = terminalTextRect(window);
     const Rect vertical_track {
-        window.frame.x + window.frame.width - kScrollbarSize - 4,
-        window.frame.y + 30,
-        kScrollbarSize,
-        window.frame.height - 30 - kScrollbarSize - 4,
+        text_rect.x + text_rect.width + 2, text_rect.y,
+        kScrollbarSize, text_rect.height,
     };
     const Rect horizontal_track {
-        window.frame.x + kTerminalPadding,
-        window.frame.y + window.frame.height - kScrollbarSize - 4,
-        window.frame.width - kTerminalPadding - kScrollbarSize - 8,
-        kScrollbarSize,
+        text_rect.x, text_rect.y + text_rect.height + 2,
+        text_rect.width, kScrollbarSize,
     };
-
-    framebuffer.fillRect(vertical_track, terminal_history_enabled_ ? Rgba {22, 22, 22, 255} : Rgba {42, 42, 42, 255});
-    framebuffer.fillRect(horizontal_track, terminal_history_enabled_ ? Rgba {22, 22, 22, 255} : Rgba {42, 42, 42, 255});
-    framebuffer.drawRect(vertical_track, terminal_history_enabled_ ? Rgba {80, 80, 80, 255} : Rgba {58, 58, 58, 255});
-    framebuffer.drawRect(horizontal_track, terminal_history_enabled_ ? Rgba {80, 80, 80, 255} : Rgba {58, 58, 58, 255});
+    framebuffer.fillRect(vertical_track, pal.sidebar);
+    framebuffer.fillRect(horizontal_track, pal.sidebar);
+    framebuffer.drawRect(vertical_track, pal.border);
+    framebuffer.drawRect(horizontal_track, pal.border);
 
     const int32_t vertical_thumb_height = vertical_track.height <= 0 ? 0 : maxInt(18, (vertical_track.height * static_cast<int32_t>(visible_rows)) / static_cast<int32_t>(terminal_rows));
     const int32_t horizontal_thumb_width = horizontal_track.width <= 0 ? 0 : maxInt(24, (horizontal_track.width * static_cast<int32_t>(visible_columns)) / static_cast<int32_t>(terminal_columns));
@@ -360,7 +413,7 @@ void Desktop::drawTerminalScrollbars(Framebuffer& framebuffer, const WindowModel
     const int32_t vertical_thumb_y = vertical_track.y + (max_row_offset == 0 ? 0 : (vertical_range * static_cast<int32_t>(terminal_row_offset_)) / static_cast<int32_t>(max_row_offset));
     const int32_t horizontal_thumb_x = horizontal_track.x + (max_col_offset == 0 ? 0 : (horizontal_range * static_cast<int32_t>(terminal_col_offset_)) / static_cast<int32_t>(max_col_offset));
 
-    const Rgba thumb = terminal_history_enabled_ ? Rgba {150, 150, 150, 255} : Rgba {82, 82, 82, 255};
+    const Rgba thumb = terminal_history_enabled_ ? pal.accent : pal.muted;
     framebuffer.fillRect({vertical_track.x + 2, vertical_thumb_y + 2, vertical_track.width - 4, vertical_thumb_height - 4}, thumb);
     framebuffer.fillRect({horizontal_thumb_x + 2, horizontal_track.y + 2, horizontal_thumb_width - 4, horizontal_track.height - 4}, thumb);
 }
@@ -370,8 +423,9 @@ bool Desktop::updateTerminalScrollFromCursor(const WindowModel& window) {
         return false;
     }
 
-    const int32_t text_width = window.frame.width - kTerminalPadding * 2 - kScrollbarSize;
-    const int32_t text_height = window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize;
+    const Rect text_rect = terminalTextRect(window);
+    const int32_t text_width = text_rect.width;
+    const int32_t text_height = text_rect.height;
     uint32_t visible_columns = 1;
     uint32_t visible_rows = 1;
     if (text_width > BitmapFont::advance) {
@@ -388,16 +442,12 @@ bool Desktop::updateTerminalScrollFromCursor(const WindowModel& window) {
     }
 
     const Rect vertical_track {
-        window.frame.x + window.frame.width - kScrollbarSize - 4,
-        window.frame.y + 30,
-        kScrollbarSize,
-        window.frame.height - 30 - kScrollbarSize - 4,
+        text_rect.x + text_rect.width + 2, text_rect.y,
+        kScrollbarSize, text_rect.height,
     };
     const Rect horizontal_track {
-        window.frame.x + kTerminalPadding,
-        window.frame.y + window.frame.height - kScrollbarSize - 4,
-        window.frame.width - kTerminalPadding - kScrollbarSize - 8,
-        kScrollbarSize,
+        text_rect.x, text_rect.y + text_rect.height + 2,
+        text_rect.width, kScrollbarSize,
     };
 
     const uint32_t old_col_offset = terminal_col_offset_;
@@ -427,12 +477,7 @@ bool Desktop::updateTerminalScrollFromCursor(const WindowModel& window) {
 }
 
 bool Desktop::updateTerminalBlockFromCursor(const WindowModel& window) {
-    const Rect text_area {
-        window.frame.x + kTerminalPadding,
-        window.frame.y + kTerminalTextTop,
-        window.frame.width - kTerminalPadding * 2 - kScrollbarSize,
-        window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize,
-    };
+    const Rect text_area = terminalTextRect(window);
     if (!containsPoint(text_area, cursor_x_, cursor_y_)) {
         return false;
     }

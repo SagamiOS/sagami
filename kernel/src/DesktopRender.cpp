@@ -165,22 +165,31 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
 }
 
 void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
+    const AppPalette pal = paletteFor(static_cast<uint8_t>(theme_));
+    const Rect full_content = contentRect(window);
     const Rect content {
         window.frame.x + 6,
         window.frame.y + kTitlebarHeight,
         window.frame.width - 12,
-        window.frame.height - kTitlebarHeight - 6,
+        window.frame.height - kTitlebarHeight - 6 - kStatusBarHeight,
     };
     if (content.width <= 0 || content.height <= 0) {
         return;
     }
+    framebuffer.fillRect(full_content, pal.bg);
     framebuffer.fillRect(content, {0, 0, 0, 255});
 
     DisplayClientFrame frame;
     if (!displayClientFrame(frame)) {
         BitmapFont font;
-        font.drawText(framebuffer, content.x + 12, content.y + 12,
-                      "Waiting for DOOM...", {220, 220, 220, 255});
+        drawMaterialIcon(framebuffer, MaterialIcon::SportsEsports,
+                         content.x + 16, content.y + 18, 28, pal.muted);
+        font.drawText(framebuffer, content.x + 60, content.y + 20,
+                      "Waiting for DOOM client...", pal.text);
+        font.drawText(framebuffer, content.x + 60, content.y + 40,
+                      "Build with USER_PROGRAM=doom and a WAD module.", pal.muted);
+        drawStatusBar(framebuffer, full_content, pal, "no client frame yet",
+                      "640x400 native");
         return;
     }
     // Fit the client frame into the content area, keeping aspect.
@@ -200,6 +209,14 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
     };
     const BitmapSprite sprite {frame.width, frame.height, frame.pixels, false};
     framebuffer.drawSpriteScaled(sprite, destination);
+    char left[64];
+    int32_t index = appendNum(left, sizeof(left), 0, frame.width);
+    index = appendText(left, sizeof(left), index, "x");
+    index = appendNum(left, sizeof(left), index, frame.height);
+    index = appendText(left, sizeof(left), index, "  frame ");
+    appendNum(left, sizeof(left), index, frame.sequence);
+    drawStatusBar(framebuffer, full_content, pal, left,
+                  window.focused ? "keys go to DOOM" : "click to focus");
 }
 
 void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowModel& window) {
@@ -234,20 +251,13 @@ void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowMod
 
 void Desktop::drawDesktopIcons(Framebuffer& framebuffer) {
     BitmapFont font;
-    const Rgba text_color = (theme_ == AppTheme::Light) ? Rgba {30, 38, 52, 255} : Rgba {245, 245, 245, 255};
-    struct DesktopIcon {
-        int32_t y;
-        MaterialIcon icon;
-        const char* label;
-        Rgba tile;
-    };
-    const DesktopIcon icons[3] = {
-        {60, MaterialIcon::Monitor, "Monitor", {51, 80, 110, 255}},
-        {160, MaterialIcon::Brush, "Paint", {139, 26, 26, 255}},
-        {260, MaterialIcon::Apps, "Mines", {46, 125, 91, 255}},
-    };
-    for (const DesktopIcon& entry : icons) {
-        const Rect cell {40, entry.y, 80, 70};
+    const bool light = theme_ == AppTheme::Light;
+    const Rgba text_color = light ? Rgba {30, 38, 52, 255} : Rgba {245, 245, 245, 255};
+    for (int32_t i = 0; i < 8; ++i) {
+        const Rect cell = desktopIconRect(i);
+        if (cell.y + cell.height > static_cast<int32_t>(screen_height_) - kTaskbarHeight) {
+            continue;
+        }
         if (containsPoint(cell, cursor_x_, cursor_y_)) {
             framebuffer.blendRect(cell, {255, 255, 255, 30}, 255);
             framebuffer.drawRect(cell, {255, 255, 255, 50});
@@ -255,16 +265,19 @@ void Desktop::drawDesktopIcons(Framebuffer& framebuffer) {
         constexpr int32_t kTileSize = 40;
         const int32_t tile_x = cell.x + (cell.width - kTileSize) / 2;
         const int32_t tile_y = cell.y + 4;
-        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9, entry.tile);
+        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9,
+                                    kAppEntries[i].tile);
         constexpr int32_t kGlyphSize = 28;
-        drawMaterialIcon(framebuffer, entry.icon,
+        drawMaterialIcon(framebuffer, iconForWindowKind(kAppEntries[i].kind),
                          tile_x + (kTileSize - kGlyphSize) / 2,
                          tile_y + (kTileSize - kGlyphSize) / 2,
                          kGlyphSize, {255, 255, 255, 255});
-        // Label with a soft shadow so it stays readable on wallpaper.
-        const int32_t label_x = cell.x + (cell.width - stringWidth(entry.label)) / 2;
-        font.drawText(framebuffer, label_x + 1, cell.y + 53, entry.label, {0, 0, 0, 255});
-        font.drawText(framebuffer, label_x, cell.y + 52, entry.label, text_color);
+        const int32_t label_x = cell.x + (cell.width - stringWidth(kAppEntries[i].label)) / 2;
+        if (!light) {
+            font.drawText(framebuffer, label_x + 1, cell.y + 53, kAppEntries[i].label,
+                          {0, 0, 0, 255});
+        }
+        font.drawText(framebuffer, label_x, cell.y + 52, kAppEntries[i].label, text_color);
     }
 }
 
@@ -354,24 +367,28 @@ void Desktop::drawTaskbar(Framebuffer& framebuffer) {
 
 void Desktop::drawContextMenu(Framebuffer& framebuffer) {
     BitmapFont font;
-    framebuffer.fillRect({context_menu_frame_.x + 4, context_menu_frame_.y + 4, context_menu_frame_.width, context_menu_frame_.height}, {0, 0, 0, 120});
-    framebuffer.fillRect(context_menu_frame_, {24, 24, 24, 255});
-    framebuffer.drawRect(context_menu_frame_, {100, 100, 100, 255});
-
-    const char* labels[kContextMenuItems] = {"Open Terminal", "Open Files", "Open Settings", "About SagamiOS"};
-    const MaterialIcon icons[kContextMenuItems] = {
-        MaterialIcon::Terminal, MaterialIcon::Folder,
-        MaterialIcon::Settings, MaterialIcon::Info,
-    };
-    for (uint32_t i = 0; i < kContextMenuItems; ++i) {
-        const int32_t item_y = context_menu_frame_.y + static_cast<int32_t>(i) * kContextMenuItemHeight;
-        if (cursor_x_ >= context_menu_frame_.x && cursor_x_ < context_menu_frame_.x + context_menu_frame_.width &&
+    const AppPalette pal = paletteFor(static_cast<uint8_t>(theme_));
+    framebuffer.fillRect({context_menu_frame_.x + 4, context_menu_frame_.y + 4,
+                          context_menu_frame_.width, context_menu_frame_.height},
+                         {0, 0, 0, 120});
+    framebuffer.fillRect(context_menu_frame_, pal.panel);
+    framebuffer.drawRect(context_menu_frame_, pal.border);
+    for (int32_t i = 0; i < kContextMenuItems; ++i) {
+        const int32_t item_y = context_menu_frame_.y + i * kContextMenuItemHeight;
+        if (cursor_x_ >= context_menu_frame_.x &&
+            cursor_x_ < context_menu_frame_.x + context_menu_frame_.width &&
             cursor_y_ >= item_y && cursor_y_ < item_y + kContextMenuItemHeight) {
-            framebuffer.fillRect({context_menu_frame_.x + 1, item_y + 1, context_menu_frame_.width - 2, kContextMenuItemHeight - 2}, {55, 80, 120, 255});
+            framebuffer.fillRect({context_menu_frame_.x + 1, item_y + 1,
+                                  context_menu_frame_.width - 2,
+                                  kContextMenuItemHeight - 2}, pal.selected);
         }
-        drawMaterialIcon(framebuffer, icons[i], context_menu_frame_.x + 8,
-                         item_y + (kContextMenuItemHeight - 16) / 2, 16, {245, 245, 245, 255});
-        font.drawText(framebuffer, context_menu_frame_.x + 32, item_y + 5, labels[i], {245, 245, 245, 255});
+        drawMaterialIcon(framebuffer, iconForWindowKind(kAppEntries[i].kind),
+                         context_menu_frame_.x + 8,
+                         item_y + (kContextMenuItemHeight - 16) / 2, 16, pal.muted);
+        char label[32];
+        int32_t index = appendText(label, sizeof(label), 0, "Open ");
+        appendText(label, sizeof(label), index, kAppEntries[i].label);
+        font.drawText(framebuffer, context_menu_frame_.x + 32, item_y + 5, label, pal.text);
     }
 }
 

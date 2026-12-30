@@ -20,14 +20,14 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
       cursor_target_x_(cursor_x_),
       cursor_target_y_(cursor_y_),
       windows_ {
-          WindowModel {{360, 198, 560, 360}, {360, 198, 560, 360}, {}, 0, "Files", WindowKind::Files, false, false, false, false},
-          WindowModel {{340, 130, 600, 430}, {340, 130, 600, 430}, {}, 0, "Settings", WindowKind::Settings, false, false, false, true},
-          WindowModel {{320, 170, 420, 210}, {320, 170, 420, 210}, {}, 0, "About SagamiOS", WindowKind::About, false, false, false, true},
+          WindowModel {{330, 150, 640, 420}, {330, 150, 640, 420}, {}, 0, "Files", WindowKind::Files, false, false, false, false},
+          WindowModel {{320, 110, 640, 460}, {320, 110, 640, 460}, {}, 0, "Settings", WindowKind::Settings, false, false, false, true},
+          WindowModel {{300, 150, 540, 360}, {300, 150, 540, 360}, {}, 0, "About SagamiOS", WindowKind::About, false, false, false, true},
           WindowModel {{150, 44, 700, 420}, {150, 44, 700, 420}, {}, 0, "Terminal", WindowKind::Terminal, true, false, false, true},
 
-          WindowModel {{200, 120, 420, 270}, {200, 120, 420, 270}, {}, 0, "System Monitor", WindowKind::TaskManager, false, false, false, false},
-          WindowModel {{250, 150, 320, 280}, {250, 150, 320, 280}, {}, 0, "Minesweeper", WindowKind::Minesweeper, false, false, false, false},
-          WindowModel {{180, 100, 480, 280}, {180, 100, 480, 280}, {}, 0, "Paint", WindowKind::Paint, false, false, false, false},
+          WindowModel {{190, 90, 680, 440}, {190, 90, 680, 440}, {}, 0, "System Monitor", WindowKind::TaskManager, false, false, false, false},
+          WindowModel {{230, 110, 620, 440}, {230, 110, 620, 440}, {}, 0, "Minesweeper", WindowKind::Minesweeper, false, false, false, false},
+          WindowModel {{170, 90, 680, 460}, {170, 90, 680, 460}, {}, 0, "Paint", WindowKind::Paint, false, false, false, false},
           // Client area fits DOOM's native 640x400 frame.
           WindowModel {{186, 110, 652, 446}, {186, 110, 652, 446}, {}, 0, "DOOM", WindowKind::Doom, false, false, false, false},
       } {
@@ -74,6 +74,8 @@ void Desktop::moveCursor(int32_t dx, int32_t dy) {
 }
 
 bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_button, bool right_button) {
+    const int32_t old_cursor_x = cursor_x_;
+    const int32_t old_cursor_y = cursor_y_;
     moveCursor(dx, dy);
 
     const bool pressed = left_button && !left_button_;
@@ -85,6 +87,25 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
     bool scene_dirty = false;
 
     if (right_pressed) {
+        // Right button is an app action inside Minesweeper (flag),
+        // Paint (erase) and Files (select); elsewhere it opens the menu.
+        for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
+            if (!windows_[i].visible || windows_[i].closing ||
+                hitTest(windows_[i]) != HitTarget::Client) {
+                continue;
+            }
+            const WindowKind kind = windows_[i].kind;
+            if (kind == WindowKind::Minesweeper || kind == WindowKind::Paint ||
+                kind == WindowKind::Files) {
+                focusWindow(static_cast<uint32_t>(i));
+                const WindowModel& top = windows_[window_count - 1];
+                if (kind == WindowKind::Minesweeper) activateMinesweeperControl(top);
+                else if (kind == WindowKind::Paint) activatePaintControl(top);
+                else activateFilesControl(top);
+                return true;
+            }
+            break;
+        }
         context_menu_open_ = true;
         context_menu_frame_ = {
             clampInt(cursor_x_, 0, static_cast<int32_t>(screen_width_) - kContextMenuWidth - 1),
@@ -93,6 +114,35 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
             kContextMenuItemHeight * kContextMenuItems,
         };
         return true;
+    }
+
+    // Hover states need a repaint around the cursor; without this the
+    // back buffer keeps the un-hovered frame. Keep the damage to a
+    // horizontal band so fast mouse motion cannot flood the renderer
+    // and drop input packets.
+    if ((dx != 0 || dy != 0) && !dragging_ && !selecting_ && !left_button) {
+        const int32_t band_y = (old_cursor_y < cursor_y_ ? old_cursor_y : cursor_y_) - 40;
+        const int32_t band_h = (old_cursor_y > cursor_y_ ? old_cursor_y - cursor_y_
+                                                          : cursor_y_ - old_cursor_y) + 80;
+        if (context_menu_open_) {
+            requestRender(windowDamageRect(context_menu_frame_));
+        } else {
+            bool over_window = false;
+            for (int32_t i = static_cast<int32_t>(window_count) - 1; i >= 0; --i) {
+                if (windows_[i].visible && !windows_[i].closing &&
+                    rectContains(windows_[i].frame)) {
+                    requestRender({windows_[i].frame.x, band_y,
+                                   windows_[i].frame.width, band_h});
+                    over_window = true;
+                    break;
+                }
+            }
+            if (!over_window && cursor_x_ < 216 && cursor_y_ >= 28 &&
+                cursor_y_ < static_cast<int32_t>(screen_height_) - kTaskbarHeight) {
+                requestRender({16, band_y, 192, band_h});
+            }
+        }
+        (void)old_cursor_x;
     }
 
     if (wheel != 0 && terminal_history_enabled_) {
@@ -185,7 +235,9 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                 } else if (windows_[window_count - 1].kind == WindowKind::Paint && target == HitTarget::Client) {
                     scene_dirty = activatePaintControl(windows_[window_count - 1]) || scene_dirty;
                 } else if (windows_[window_count - 1].kind == WindowKind::Terminal && target == HitTarget::Client) {
-                    if (updateTerminalScrollFromCursor(windows_[window_count - 1])) {
+                    if (activateTerminalControl(windows_[window_count - 1])) {
+                        scene_dirty = true;
+                    } else if (updateTerminalScrollFromCursor(windows_[window_count - 1])) {
                         dirtyTerminalScroll = true;
                     } else {
                         terminal_block_active_ = false;
@@ -215,16 +267,12 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                 return false;
             } else {
                 bool clicked_icon = false;
-                if (containsPoint({40, 60, 80, 70}, cursor_x_, cursor_y_)) {
-                    focusWindowByKind(WindowKind::TaskManager);
-                    clicked_icon = true;
-                } else if (containsPoint({40, 160, 80, 70}, cursor_x_, cursor_y_)) {
-                    focusWindowByKind(WindowKind::Paint);
-                    clicked_icon = true;
-                } else if (containsPoint({40, 260, 80, 70}, cursor_x_, cursor_y_)) {
-                    focusWindowByKind(WindowKind::Minesweeper);
-                    clicked_icon = true;
-
+                for (int32_t icon = 0; icon < 8; ++icon) {
+                    if (containsPoint(desktopIconRect(icon), cursor_x_, cursor_y_)) {
+                        focusWindowByKind(kAppEntries[icon].kind);
+                        clicked_icon = true;
+                        break;
+                    }
                 }
 
                 if (clicked_icon) {
@@ -316,10 +364,11 @@ Rect Desktop::terminalCaretDamageRect() const {
     }
 
     const WindowModel& window = windows_[index];
-    const int32_t text_x = window.frame.x + kTerminalPadding;
-    const int32_t text_y = window.frame.y + kTerminalTextTop;
-    const int32_t text_width = window.frame.width - kTerminalPadding * 2 - kScrollbarSize;
-    const int32_t text_height = window.frame.height - (kTerminalTextTop - 2) - kTerminalPadding - kScrollbarSize;
+    const Rect text_rect = terminalTextRect(window);
+    const int32_t text_x = text_rect.x;
+    const int32_t text_y = text_rect.y;
+    const int32_t text_width = text_rect.width;
+    const int32_t text_height = text_rect.height;
     uint32_t visible_columns = 1;
     uint32_t visible_rows = 1;
     if (text_width > BitmapFont::advance) {
@@ -358,6 +407,16 @@ void Desktop::setAnimationTick(uint32_t tick) {
 void Desktop::toggleCaret() {
     caret_visible_ = !caret_visible_;
     requestRender(terminalCaretDamageRect());
+    // Twice a second is enough for timers, meters and uptime.
+    for (uint32_t i = 0; i < window_count; ++i) {
+        if (!windows_[i].visible || windows_[i].minimized) continue;
+        if (windows_[i].kind == WindowKind::TaskManager ||
+            windows_[i].kind == WindowKind::Minesweeper ||
+            windows_[i].kind == WindowKind::Paint ||
+            windows_[i].kind == WindowKind::About) {
+            requestRender(windowDamageRect(windows_[i].frame));
+        }
+    }
 }
 
 bool Desktop::animateCursor() {

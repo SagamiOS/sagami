@@ -187,16 +187,9 @@ bool Desktop::activateContextMenuItem() {
     if (!rectContains(context_menu_frame_)) {
         return true;
     }
-
     const int32_t item = (cursor_y_ - context_menu_frame_.y) / kContextMenuItemHeight;
-    if (item == 0) {
-        focusWindowByKind(WindowKind::Terminal);
-    } else if (item == 1) {
-        focusWindowByKind(WindowKind::Files);
-    } else if (item == 2) {
-        focusWindowByKind(WindowKind::Settings);
-    } else if (item == 3) {
-        focusWindowByKind(WindowKind::About);
+    if (item >= 0 && item < kContextMenuItems) {
+        focusWindowByKind(kAppEntries[item].kind);
     }
     return true;
 }
