@@ -566,6 +566,11 @@ void Desktop::drawPaint(Framebuffer& framebuffer, const WindowModel& window) {
     framebuffer.fillRect(clear_rect, {48, 54, 68, 255});
     framebuffer.drawRect(clear_rect, {84, 100, 120, 255});
     font.drawText(framebuffer, clear_rect.x + (68 - stringWidth("Clear")) / 2, clear_rect.y + 4, "Clear", {240, 245, 250, 255});
+    Rect save_rect {pal_x, pal_y + 5 * 19 + 32, 68, 20};
+    framebuffer.fillRect(save_rect, {48, 54, 68, 255});
+    framebuffer.drawRect(save_rect, {84, 100, 120, 255});
+    font.drawText(framebuffer, save_rect.x + (68 - stringWidth("Save")) / 2, save_rect.y + 4, "Save", {240, 245, 250, 255});
+    font.drawText(framebuffer, pal_x, pal_y + 5 * 19 + 58, "/tmp/paint.ppm", {150, 160, 175, 255});
 }
 
 void Desktop::drawMinesweeper(Framebuffer& framebuffer, const WindowModel& window) {
