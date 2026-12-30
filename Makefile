@@ -20,7 +20,13 @@ INIT_ELF_OBJ := $(BUILD_DIR)/init_elf.o
 FONTGEN := build/fontgen
 CURSORGEN := build/cursorgen
 WALLPAPERGEN := build/wallpapergen
-FONT_FILE := fonts/DejaVuSansMono.ttf
+# UI font: M PLUS 1 Medium. Console font: Cascadia Mono (closest open
+# face to the Consolas font Windows cmd uses). Both are SIL OFL and are
+# stored base64-encoded so the repository stays text-only.
+UI_FONT_B64 := fonts/MPLUS1-Medium-subset.ttf.b64
+CONSOLE_FONT_B64 := fonts/CascadiaMono-subset.ttf.b64
+UI_FONT_FILE := build/fonts/MPLUS1-Medium-subset.ttf
+CONSOLE_FONT_FILE := build/fonts/CascadiaMono-subset.ttf
 WALLPAPER_FILE := wallpaper/wallpaper1.bmp
 GENERATED_FONT_HPP := build/generated/sagami/kernel/generated/FontData.hpp
 GENERATED_FONT_CPP := build/generated/sagami/kernel/generated/FontData.cpp
@@ -224,8 +230,16 @@ $(WALLPAPERGEN): tools/wallpapergen.cpp
 	mkdir -p build
 	g++ -std=c++17 tools/wallpapergen.cpp -o $@
 
-$(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP): $(FONTGEN) $(FONT_FILE) | build/generated/sagami/kernel/generated
-	$(FONTGEN) $(FONT_FILE) $(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP)
+$(UI_FONT_FILE): $(UI_FONT_B64)
+	mkdir -p build/fonts
+	base64 -d $(UI_FONT_B64) > $@
+
+$(CONSOLE_FONT_FILE): $(CONSOLE_FONT_B64)
+	mkdir -p build/fonts
+	base64 -d $(CONSOLE_FONT_B64) > $@
+
+$(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP): $(FONTGEN) $(UI_FONT_FILE) $(CONSOLE_FONT_FILE) | build/generated/sagami/kernel/generated
+	$(FONTGEN) $(UI_FONT_FILE) $(CONSOLE_FONT_FILE) $(GENERATED_FONT_HPP) $(GENERATED_FONT_CPP)
 
 $(GENERATED_CURSOR_CPP): $(CURSORGEN) cursors/Normal\ Select.cur cursors/Busy.cur cursors/Working\ In\ Background.cur cursors/Move.cur cursors/Horizontal\ Resize.cur cursors/Vertical\ Resize.cur cursors/Diagonal\ Resize\ 1.cur cursors/Diagonal\ Resize\ 2.cur | build/generated/sagami/kernel/generated
 	$(CURSORGEN) $(GENERATED_CURSOR_CPP)
@@ -304,5 +318,5 @@ $(ISO): $(KERNEL) grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_DIR)
 
 clean:
-	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/generated
+	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/generated build/fonts
 -include $(OBJS:.o=.d)
