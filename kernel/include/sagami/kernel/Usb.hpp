@@ -72,6 +72,8 @@ bool usbStorageReadSectors(uint32_t index, uint64_t lba, uint32_t count,
                            uint8_t* buffer);
 bool usbStorageWriteSectors(uint32_t index, uint64_t lba, uint32_t count,
                             const uint8_t* buffer);
+// SYNCHRONIZE CACHE: flush the device write cache.
+bool usbStorageFlush(uint32_t index);
 
 // CDC-ACM serial, addressed by serial index (0 = first claimed device).
 // Received bytes are buffered by usbPoll(); reads drain that buffer.

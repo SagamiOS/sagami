@@ -3,8 +3,9 @@
 #include "sagami/kernel/Memory.hpp"
 
 // USB mass storage: Bulk-Only Transport (BOT) carrying SCSI commands.
-// INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10),
-// READ(10) and WRITE(10) are implemented; the claimed device is probed
+// INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10)/(16),
+// READ/WRITE(10) and READ/WRITE(16) for large LBAs, and SYNCHRONIZE
+// CACHE are implemented; the claimed device is probed
 // read-only at enumeration (inquiry + capacity + LBA0) and the result
 // is logged. UAS and CBI/CB transports are not implemented and are
 // reported as having no driver by the core classifier. This driver is
@@ -142,11 +143,23 @@ bool scsiReadCapacity(UsbDevice& device) {
     const uint32_t last_lba = readBe32(buffer);
     device.storage_block_size = readBe32(buffer + 4);
     if (last_lba == 0xFFFFFFFFu) {
-        // Needs READ CAPACITY(16); report honestly instead of guessing.
-        usbLogDevice(device,
-                     "capacity exceeds READ CAPACITY(10); "
-                     "READ CAPACITY(16) is not implemented\n");
-        device.storage_block_count = 0;
+        uint8_t buffer16[32] = {};
+        uint8_t command16[16] = {};
+        command16[0] = 0x9E; // READ CAPACITY(16)
+        command16[1] = 0x10; // service action
+        command16[13] = sizeof(buffer16);
+        if (botCommand(device, command16, sizeof(command16), buffer16,
+                       sizeof(buffer16), true, nullptr) != 0) {
+            usbLogDevice(device, "SCSI READ CAPACITY(16) failed\n");
+            device.storage_block_count = 0;
+            return device.storage_block_size != 0;
+        }
+        uint64_t last_lba16 = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            last_lba16 = (last_lba16 << 8) | buffer16[i];
+        }
+        device.storage_block_size = readBe32(buffer16 + 8);
+        device.storage_block_count = last_lba16 + 1;
         return device.storage_block_size != 0;
     }
     device.storage_block_count = static_cast<uint64_t>(last_lba) + 1;
@@ -155,18 +168,28 @@ bool scsiReadCapacity(UsbDevice& device) {
 
 bool scsiReadWrite10(UsbDevice& device, uint64_t lba, uint32_t count,
                      uint8_t* buffer, bool write) {
-    if (device.storage_block_size == 0 || count == 0 || count > 0xFFFFu ||
-        lba > 0xFFFFFFFFull) {
+    if (device.storage_block_size == 0 || count == 0) {
         return false;
     }
-    uint8_t command[10] = {};
-    command[0] = write ? 0x2A : 0x28;
-    storeBe32(command + 2, static_cast<uint32_t>(lba));
-    command[7] = static_cast<uint8_t>(count >> 8);
-    command[8] = static_cast<uint8_t>(count);
+    uint8_t command[16] = {};
+    uint8_t command_length = 10;
+    if (lba > 0xFFFFFFFFull || count > 0xFFFFu) {
+        command[0] = write ? 0x8A : 0x88; // WRITE(16) / READ(16)
+        for (uint32_t i = 0; i < 8; ++i) {
+            command[2 + i] =
+                static_cast<uint8_t>(lba >> (56 - i * 8));
+        }
+        storeBe32(command + 10, count);
+        command_length = 16;
+    } else {
+        command[0] = write ? 0x2A : 0x28; // WRITE(10) / READ(10)
+        storeBe32(command + 2, static_cast<uint32_t>(lba));
+        command[7] = static_cast<uint8_t>(count >> 8);
+        command[8] = static_cast<uint8_t>(count);
+    }
     const uint32_t bytes = count * device.storage_block_size;
     uint32_t residue = 0;
-    const int status = botCommand(device, command, sizeof(command), buffer,
+    const int status = botCommand(device, command, command_length, buffer,
                                   bytes, !write, &residue);
     if (status != 0) {
         if (status > 0) {
@@ -378,6 +401,16 @@ bool usbStorageWriteSectors(uint32_t index, uint64_t lba, uint32_t count,
         done += chunk;
     }
     return true;
+}
+
+bool usbStorageFlush(uint32_t index) {
+    UsbDevice* device = storageDeviceAt(index);
+    if (device == nullptr) {
+        return false;
+    }
+    const uint8_t command[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return botCommand(*device, command, sizeof(command), nullptr, 0, true,
+                      nullptr) == 0;
 }
 
 } // namespace sagami::kernel
