@@ -15,6 +15,10 @@ the kernel.
 - ELF64 userland programs loaded from an image embedded in the kernel
 - Framebuffer-based desktop with wallpaper rendering
 - Movable, resizable, minimizable, maximizable, and closable windows
+- Google Material Icons (Apache-2.0, see NOTICE) for window buttons,
+  titlebars, the topbar, taskbar, desktop and context menu, drawn by
+  a hand-written SVG path parser/rasteriser (`kernel/src/SvgPath.cpp`,
+  ported from the SagamiOS-Rust parser via SagamiLinux)
 - Terminal, Files, Settings, and About windows
 - PS/2 keyboard and mouse input, including wheel scrolling
 - Custom cursor assets generated from `.cur` files
