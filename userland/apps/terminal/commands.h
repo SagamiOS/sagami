@@ -74,3 +74,19 @@ static void command_mv(const char* args) {
     resolve_path(second, new_path, sizeof(new_path));
     if (sagami_rename(old_path, new_path) < 0) print("mv: cannot rename\n");
 }
+
+static void command_cp(const char* args) {
+    char first[64]; char second[64]; char src[64]; char dst[64];
+    split_two_args(args, first, sizeof(first), second, sizeof(second));
+    if (first[0] == '\0' || second[0] == '\0') { print("usage: cp src dst\n"); return; }
+    resolve_path(first, src, sizeof(src));
+    resolve_path(second, dst, sizeof(dst));
+    static char buffer[4096];
+    int length = read_whole_file(src, buffer, sizeof(buffer));
+    if (length < 0) { print("cp: cannot read source\n"); return; }
+    int fd = sagami_open(dst, 0100 | 01000);
+    if (fd < 0) { print("cp: cannot create destination (writable: /tmp)\n"); return; }
+    int written = sagami_write(fd, buffer, length);
+    sagami_close(fd);
+    if (written < length) print("cp: short write\n");
+}
