@@ -265,11 +265,15 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     framebuffer.fillRect(sidebar, sidebar_bg);
     framebuffer.fillRect({sidebar.x + sidebar.width - 1, sidebar.y, 1, sidebar.height}, sidebar_border);
     font.drawText(framebuffer, sidebar.x + 16, sidebar.y + 18, "Sagami", text);
-    framebuffer.fillRect({sidebar.x + 10, sidebar.y + 54, sidebar.width - 20, 28}, nav_bg);
-    framebuffer.drawRect({sidebar.x + 10, sidebar.y + 54, sidebar.width - 20, 28}, nav_border);
-    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 62, "General", nav_text);
-    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 98, "Display", muted);
-    font.drawText(framebuffer, sidebar.x + 22, sidebar.y + 124, "Input", muted);
+    const char* nav_labels[3] = {"General", "Display", "Input"};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const int32_t nav_y = sidebar.y + 54 + static_cast<int32_t>(i) * 36;
+        if (settings_page_ == i) {
+            framebuffer.fillRect({sidebar.x + 10, nav_y, sidebar.width - 20, 28}, nav_bg);
+            framebuffer.drawRect({sidebar.x + 10, nav_y, sidebar.width - 20, 28}, nav_border);
+        }
+        font.drawText(framebuffer, sidebar.x + 22, nav_y + 8, nav_labels[i], settings_page_ == i ? nav_text : muted);
+    }
 
     const int32_t main_x = content.x + kSettingsSidebarWidth + 22;
     const int32_t main_w = content.width - kSettingsSidebarWidth - 44;
