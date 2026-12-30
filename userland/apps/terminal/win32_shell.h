@@ -2921,12 +2921,19 @@ W32_SHELL_API w32_u32 w32_shell_WaitForSingleObject(void* handle,
     // the requested time (capped like the existing wait) and time
     // out. INFINITE waits would hang forever, so they time out
     // after the cap instead -- documented difference.
-    w32_Sleep(milliseconds == 0xFFFFFFFFu || milliseconds > 5000
-                  ? 5000
-                  : milliseconds);
-    if (w32_sync_is_signaled(object)) {
-        w32_sync_consume(object);
-        return 0;
+    {
+        long budget = milliseconds == 0xFFFFFFFFu ||
+                              milliseconds > 5000
+                          ? 5000
+                          : (long)milliseconds;
+        long deadline = w32_now_ms() + budget;
+        while (w32_now_ms() < deadline) {
+            w32_Sleep(10);
+            if (w32_sync_is_signaled(object)) {
+                w32_sync_consume(object);
+                return 0;
+            }
+        }
     }
     return 258;
 }

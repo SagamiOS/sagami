@@ -331,8 +331,8 @@ class Classifier:
         self.planned_names = {n for _, n in planned}
 
     def classify(self, dll, name):
-        if name.startswith("#"):
-            return "missing"  # ordinal imports are stubbed by the loader
+        # Ordinal imports resolve through "#<ordinal>" symbol
+        # registrations in the loader, like named imports.
         key = (normalise_dll(dll), name.lower())
         if key in self.implemented or key[1] in self.implemented_names:
             return "implemented"

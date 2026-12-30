@@ -47,18 +47,15 @@ static W32_API void w32_ExitProcess(w32_u32 code) {
     w32_exited = 1;
     w32_longjmp(&w32_jmp, 1);
 }
+// DLL handles are small tags (win32_explorer_kernel.h owns the
+// table); GetProcAddress resolves from them. Programs routinely
+// ask for ntdll.dll and friends, so every known module answers.
+static void* w32_module_tag_for(const char* name);
 static W32_API void* w32_GetModuleHandleA(const char* name) {
     if (!name) return w32_image_base;
-    // DLL handles are small tags; GetProcAddress resolves from them.
-    if (w32_streq_ci(name, "kernel32.dll") ||
-        w32_streq_ci(name, "kernel32"))
-        return (void*)0x1001;
-    if (w32_streq_ci(name, "user32.dll") || w32_streq_ci(name, "user32"))
-        return (void*)0x1002;
-    if (w32_streq_ci(name, "gdi32.dll") || w32_streq_ci(name, "gdi32"))
-        return (void*)0x1003;
-    w32_last_error = 126; // ERROR_MOD_NOT_FOUND
-    return (void*)0;
+    void* tag = w32_module_tag_for(name);
+    if (!tag) w32_last_error = 126; // ERROR_MOD_NOT_FOUND
+    return tag;
 }
 static W32_API void* w32_GetModuleHandleW(const unsigned short* name) {
     char buf[128];
@@ -83,10 +80,15 @@ static W32_API w32_u32 w32_GetTickCount(void) {
 static W32_API w32_u64 w32_GetTickCount64(void) {
     return (w32_u64)(w32_now_ms() - w32_start_ms);
 }
+static void w32_tp_timers_pump(void); // win32_notepad.h
 static W32_API void w32_Sleep(w32_u32 ms) {
     long end = w32_now_ms() + (long)ms;
     while (w32_now_ms() < end) {
         w32_poll_input();
+        // Threadpool timer callbacks run on this thread in this
+        // runtime; a wait that sleeps must still deliver them, or
+        // a program waiting for its own timer callback deadlocks.
+        w32_tp_timers_pump();
         sagami_sleep(2);
         sagami_yield();
     }
@@ -94,11 +96,15 @@ static W32_API void w32_Sleep(w32_u32 ms) {
 static W32_API void w32_OutputDebugStringA(const char* text) {
     if (text) print(text);
 }
-static W32_API w32_u32 w32_GetLastError(void) { return w32_last_error; }
+static W32_API w32_u32 w32_GetLastError(void) {
+    return w32_last_error;
+}
 static W32_API void w32_SetLastError(w32_u32 error) {
     w32_last_error = error;
 }
-static W32_API void* w32_GetProcessHeap(void) { return (void*)0x2001; }
+static W32_API void* w32_GetProcessHeap(void) {
+    return (void*)0x2001;
+}
 static W32_API void* w32_HeapAlloc(void* heap, w32_u32 flags,
                                     unsigned long size) {
     (void)heap;
@@ -730,10 +736,10 @@ static W32_API void* w32_LoadLibraryA(const char* name) {
     base[bi] = '\0';
     for (unsigned int i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
         if (w32_streq_ci(base, known[i]))
-            return (void*)(unsigned long)(0x1100 + i);
+            return w32_module_tag_for(base);
     }
     if (base[0] == 'a' && base[1] == 'p' && base[2] == 'i')
-        return (void*)0x11FF;
+        return w32_module_tag_for(base);
     w32_last_error = 126;
     return (void*)0;
 }
@@ -742,6 +748,8 @@ static W32_API int w32_FreeLibrary(void* module) {
     return 1;
 }
 static W32_API void* w32_GetProcAddress(void* module, const char* name) {
+    if (name && (unsigned long)name >= 0x10000) print(name);
+    print("\n");
     (void)module;
     if (!name) return (void*)0;
     if ((unsigned long)name < 0x10000) {

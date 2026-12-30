@@ -24,13 +24,41 @@ static void w32_explorer_narrow(char* dst, int cap,
 }
 
 // ---- module handles -------------------------------------------------
-// System DLL handles are tags. GetModuleHandleA only knew three
-// DLLs; a shell asks for many more by name, so share one table
-// between GetModuleHandleEx, LoadLibraryEx and GetModuleFileName.
+// System DLL handles point at small fake PE images. They used to
+// be integer tags, but real programs (the delay-load helper in
+// particular) dereference a module handle as an image base and
+// read the MZ/PE headers, which faulted on a tag. Each fake image
+// carries a valid DOS header, PE signature, PE32+ optional header
+// and SizeOfImage, with an empty export directory; functions
+// still resolve through the symbol table via GetProcAddress.
 struct W32ModuleTag {
     const char* name;
     unsigned long tag;
 };
+#define W32_MODULE_IMAGE_COUNT 27
+static unsigned char
+    w32_module_images[W32_MODULE_IMAGE_COUNT][512]
+        __attribute__((aligned(16)));
+static void* w32_module_image(int index) {
+    unsigned char* image = w32_module_images[index];
+    if (image[0] == 'M' && image[1] == 'Z') return image;
+    for (int i = 0; i < 512; ++i) image[i] = 0;
+    image[0] = 'M';
+    image[1] = 'Z';
+    image[0x3C] = 0x80; // e_lfanew
+    unsigned char* pe = image + 0x80;
+    pe[0] = 'P';
+    pe[1] = 'E';
+    pe[4] = 0x64; // Machine: x86-64 (0x8664 little-endian)
+    pe[5] = 0x86;
+    pe[0x18] = 0x0B; // Optional header magic: PE32+ (0x020B)
+    pe[0x19] = 0x02;
+    pe[0x50] = 0x00; // SizeOfImage = 0x10000
+    pe[0x51] = 0x00;
+    pe[0x52] = 0x01;
+    // Export directory (pe + 0x88) stays zero: no exports.
+    return image;
+}
 static const struct W32ModuleTag w32_module_tags[] = {
     {"kernel32", 0x1001}, {"user32", 0x1002}, {"gdi32", 0x1003},
     {"advapi32", 0x1100}, {"shell32", 0x1101}, {"comctl32", 0x1102},
@@ -40,6 +68,7 @@ static const struct W32ModuleTag w32_module_tags[] = {
     {"psapi", 0x110C},    {"imm32", 0x110D},   {"uxtheme", 0x110E},
     {"dwmapi", 0x110F},   {"bcrypt", 0x1110},  {"crypt32", 0x1111},
     {"secur32", 0x1112},  {"rpcrt4", 0x1113},  {"ntdll", 0x1114},
+    {"propsys", 0x1115},  {"winspool", 0x1116}, {"urlmon", 0x1117},
 };
 static void w32_module_base_name(const char* name, char* base, int cap) {
     const char* p = name;
@@ -60,18 +89,17 @@ static void* w32_module_tag_for(const char* name) {
     for (unsigned int i = 0;
          i < sizeof(w32_module_tags) / sizeof(w32_module_tags[0]); ++i) {
         if (w32_streq_ci(base, w32_module_tags[i].name))
-            return (void*)w32_module_tags[i].tag;
+            return w32_module_image((int)i);
     }
     if ((base[0] == 'a' && base[1] == 'p' && base[2] == 'i') ||
         (base[0] == 'e' && base[1] == 'x' && base[2] == 't'))
-        return (void*)0x11FF; // api-ms-win-*/ext-ms-win-* set
+        return w32_module_image(W32_MODULE_IMAGE_COUNT - 1);
     return (void*)0;
 }
 static const char* w32_module_name_for_tag(void* module) {
-    unsigned long tag = (unsigned long)module;
     for (unsigned int i = 0;
          i < sizeof(w32_module_tags) / sizeof(w32_module_tags[0]); ++i) {
-        if (w32_module_tags[i].tag == tag)
+        if (module == (void*)w32_module_images[i])
             return w32_module_tags[i].name;
     }
     return (const char*)0;

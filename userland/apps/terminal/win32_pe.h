@@ -312,8 +312,10 @@ static int w32_resolve_imports(unsigned char* image,
             if (!entry) break;
             void* address;
             if (entry & 0x8000000000000000ull) {
-                char ordinal[32] = "ordinal ";
-                int pos = 8;
+                // Ordinal imports resolve through "#<ordinal>"
+                // symbol registrations (comctl32 #345 and friends).
+                char ordinal[32] = "#";
+                int pos = 1;
                 w32_u32 value = (w32_u32)(entry & 0xFFFF);
                 char digits[8];
                 int dn = 0;
@@ -324,8 +326,11 @@ static int w32_resolve_imports(unsigned char* image,
                 }
                 while (dn > 0) ordinal[pos++] = digits[--dn];
                 ordinal[pos] = '\0';
-                address = w32_make_stub(dll, ordinal);
-                ++*missing_count;
+                address = w32_lookup_symbol(dll, ordinal);
+                if (!address) {
+                    address = w32_make_stub(dll, ordinal);
+                    ++*missing_count;
+                }
             } else {
                 const char* name =
                     (const char*)(image + (w32_u32)entry + 2);
@@ -380,8 +385,23 @@ static int w32_resolve_imports(unsigned char* image,
                         ++*missing_count;
                     }
                 } else {
-                    address = w32_make_stub(dll, "ordinal");
-                    ++*missing_count;
+                    char ordinal[32] = "#";
+                    int pos = 1;
+                    w32_u32 value = (w32_u32)(entry & 0xFFFF);
+                    char digits[8];
+                    int dn = 0;
+                    if (value == 0) digits[dn++] = '0';
+                    while (value > 0) {
+                        digits[dn++] = (char)('0' + value % 10);
+                        value /= 10;
+                    }
+                    while (dn > 0) ordinal[pos++] = digits[--dn];
+                    ordinal[pos] = '\0';
+                    address = w32_lookup_symbol(dll, ordinal);
+                    if (!address) {
+                        address = w32_make_stub(dll, ordinal);
+                        ++*missing_count;
+                    }
                 }
                 w32_u64 value = (w32_u64)(unsigned long)address;
                 for (int b = 0; b < 8; ++b)
