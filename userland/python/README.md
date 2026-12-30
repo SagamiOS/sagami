@@ -1,0 +1,147 @@
+# Python on SagamiOS
+
+The terminal has a built-in `python` command (alias `python3`) backed
+by a small, original Python 3 subset interpreter written for SagamiOS
+in this directory. It is **not** CPython and **not** MicroPython: no
+third-party code is used, so there is nothing extra to fetch and the
+interpreter is covered by the repository license. The trade-off is a
+deliberately limited language surface, documented honestly below.
+
+MicroPython was considered first, but porting it needs a libc shim
+(malloc/printf/setjmp), its qstr code generation step, and roughly a
+hundred translation units wired into the single-ELF userland build.
+That is a much larger change than the shell-integrated interpreter
+here; the subset below covers everyday scripting (printing, variables,
+arithmetic, control flow, functions, lists/strings/dicts, file I/O in
+`/tmp`) with zero build-time dependencies.
+
+## Usage
+
+```text
+python                  interactive REPL (>>> prompt, exit() to leave)
+python script.py        run a script file
+python /tmp/foo.py a b  script arguments land in sys.argv[1:]
+python -c "print(1+1)"  run a one-liner
+python --demo           run the built-in demo script
+python --version
+```
+
+In the REPL, blocks work as usual: a line ending with `:` opens a
+`...` continuation prompt and a blank line runs the block. Expression
+statements echo their value. Ctrl-C interrupts a running script or
+abandons the current line; Ctrl-D on an empty line leaves the REPL.
+
+Scripts live on the writable ramfs. Create one from the shell:
+
+```text
+echo print('hello from a script') > /tmp/hello.py
+echo for i in range(3): >> /tmp/hello.py
+echo "    print(i, i * i)" >> /tmp/hello.py
+python /tmp/hello.py
+```
+
+Note that `echo` redirection writes its arguments literally, so
+indentation inside the quotes above is preserved. See
+`examples/hello.py` for a fuller sample script.
+
+## Supported
+
+- Literals: int (decimal/hex/octal/binary, `_` separators), float,
+  str (single/double/triple quotes, escapes, raw and f-strings with
+  format specs like `{x:.2f}`, `{n:04x}`, `{s:>8}`), bool, None,
+  list, tuple, dict, set.
+- Operators: `+ - * / // % **`, shifts, bitwise, comparisons
+  (including chaining, `in`, `is`), `and`/`or`/`not`, conditional
+  expressions, walrus `:=`, augmented assignment, tuple unpacking
+  (including `*rest`), indexing and slicing with steps.
+- Statements: `if/elif/else`, `while`/`for` with `else`, `break`,
+  `continue`, `def` (defaults, `*args`, `**kwargs`, decorators,
+  recursion, closures, `global`/`nonlocal`, annotations parsed and
+  ignored), `lambda`, `return`, `try/except/else/finally`, `with`
+  (closes files), `import` / `from ... import ...`, `del`, `assert`,
+  `raise`, `pass`, semicolons, comments.
+- Comprehensions: list, set, dict, and generator expressions passed
+  to a call (evaluated eagerly as lists), with `if` filters.
+- Built-ins: `print` (sep/end), `input`, `len`, `range`, `enumerate`,
+  `zip`, `map`, `filter`, `sorted`/`list.sort` (key/reverse),
+  `reversed`, `sum`, `min`, `max`, `abs`, `round`, `pow`, `divmod`,
+  `int`, `float`, `str`, `bool`, `list`, `tuple`, `set`, `dict`,
+  `type`, `isinstance`, `repr`, `chr`, `ord`, `hex`, `oct`, `bin`,
+  `id`, `hash`, `callable`, `hasattr`, `getattr`, `open`, `exit`,
+  `quit`, `help`, `dir`, `globals`, `locals`, `eval`, `exec`,
+  `format`, `any`, `all`, `__import__`.
+- Methods: the common `str` methods (upper/lower/title/strip/split/
+  join/replace/startswith/endswith/find/index/count/format/zfill/
+  center/ljust/rjust/isdigit/.../partition/removeprefix/...),
+  `list`/`tuple` methods, `dict` methods (get/keys/values/items/pop/
+  setdefault/update/copy/clear), `set` methods, and file
+  `read/readline/readlines/write/close`.
+- Modules: `math` (sqrt/floor/ceil/sin/cos/tan/asin/acos/atan/atan2/
+  exp/log/log2/log10/pow/hypot/radians/degrees/gcd/factorial/isqrt/
+  trunc/isfinite/isinf/isnan/fmod/copysign/prod, pi/e/tau/inf/nan),
+  `sys` (argv/version/platform/maxsize/exit/stdout.write), `os`
+  (getcwd/listdir/name/sep, `os.path` join/basename/dirname/exists/
+  isfile/isdir/splitext), `time` (time/monotonic/sleep), `random`
+  (seed/random/randint/randrange/choice/shuffle/uniform), `string`
+  constants.
+- Errors look like Python: `NameError`, `TypeError`, `IndexError`,
+  `KeyError`, `ZeroDivisionError`, `ValueError`, `AttributeError`,
+  `SyntaxError` with file and line, and they can be caught with
+  `try/except`. The exception value bound by `except ... as e` is a
+  string like `"ZeroDivisionError: float division by zero"`.
+
+## Not supported (yet)
+
+- Classes and objects (`class` is a clear SyntaxError), generators
+  (`yield`), `async`/`await`, `match`, metaclasses, descriptors.
+- The wider standard library: only the modules listed above exist;
+  anything else raises `ModuleNotFoundError`. No `json`, `re`, `os`
+  process control, sockets, or threads from Python.
+- Arbitrary-precision integers: ints are signed 64-bit and wrap on
+  overflow. Floats are IEEE doubles; `repr` matches CPython for
+  typical values.
+- Nested comprehension clauses (`for x in a for y in x`), star
+  imports, multiple `except` handlers (the first matching handler
+  runs; `except (A, B)` matches only `A`), exception objects,
+  tracebacks beyond file/line, `iter()`/`next()` protocol objects.
+- Mutable default arguments are re-evaluated on each call (no shared
+  list surprise, but also not CPython semantics). Reading a local
+  before assignment falls back to outer scopes instead of raising
+  `UnboundLocalError`.
+- Unicode: strings are byte strings; `chr()` is ASCII-only and
+  string methods treat bytes as characters.
+- Memory: a session allocates from a fixed 1 MiB arena with no
+  garbage collection. It resets when the `python` command exits;
+  programs that allocate without bound end with `MemoryError`
+  instead of taking the shell down. Script files are read up to
+  32 KiB.
+
+## Layout
+
+```text
+sagami_python.h   public entry points (session, run, REPL)
+py_value.h        values, arena, formatting, equality
+py_lexer.h        tokenizer with INDENT/DEDENT generation
+py_parser.h       recursive-descent parser / AST
+py_eval.h         evaluator, operators, statements
+py_builtins.h     built-in table, attribute access, modules
+py_methods.h      str/list/dict/set/file methods
+py_call.h         built-in function dispatch
+examples/         sample scripts
+tests/            host-side test (run-host-test.sh)
+```
+
+The interpreter is header-only and included by exactly one
+translation unit: the terminal shell
+(`userland/apps/terminal/python_command.h` bridges it to stdin,
+stdout, and the ramfs), or the host test.
+
+## Tests
+
+```sh
+userland/python/tests/run-host-test.sh
+```
+
+builds the interpreter with the host compiler and runs script cases
+whose expected output matches CPython, including error cases and the
+REPL echo behaviour.

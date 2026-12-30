@@ -42,6 +42,9 @@ the kernel.
 - Shell commands: touch/mkdir/rm/mv/cp/head/tail/wc/grep/seq/rev/
   basename/dirname/df/id/arch/nproc/hexdump/cal/env/hostname and
   `echo text > /tmp/file` redirection
+- Python: a built-in `python` shell command (REPL, `-c`, script
+  files) running an original Python 3 subset interpreter; see
+  `userland/python/README.md` for the supported range
 - RTC-backed date/time display
 - SMP application-processor startup (APs park; scheduler is BSP-only)
 - SMEP/SMAP with stac/clac user-copy windows where the CPU supports them
@@ -183,7 +186,30 @@ cat        show known virtual files
 sysinfo    show system summary
 reboot     reboot the system
 whoami     show current user
+python     Python REPL, or python file.py / python -c "code"
 ```
+
+## Python
+
+The terminal includes a `python` command (alias `python3`) backed by
+a small original Python 3 subset interpreter in `userland/python/`
+(not CPython or MicroPython; no third-party code). It supports an
+interactive REPL, `-c` one-liners, and running script files such as
+`/tmp/hello.py` with arguments in `sys.argv`:
+
+```text
+python --demo
+echo print('hello') > /tmp/hello.py
+python /tmp/hello.py
+python -c "print(sum(range(101)))"
+```
+
+Variables, arithmetic, `if`/`for`/`while`, functions with recursion
+and closures, lists/strings/dicts/sets, comprehensions, f-strings,
+`try`/`except`, file I/O under `/tmp`, and the `math`, `sys`, `os`,
+`time`, `random`, and `string` modules work. Classes, generators,
+and the wider standard library do not; `userland/python/README.md`
+documents the exact supported range and limits.
 
 ## DOOM
 
