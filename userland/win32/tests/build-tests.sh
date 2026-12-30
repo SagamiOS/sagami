@@ -1,0 +1,49 @@
+#!/bin/sh
+# Build the eight Win32 test programs in this directory as real
+# PE32+ .exe files, the same way ../build-sample.sh builds the
+# sample: clang + lld-link, no Windows SDK, import libraries
+# generated from the .def files one directory up.
+#
+# Usage: ./build-tests.sh [output-dir]
+# The default output directory is under ${TMPDIR:-/tmp} so build
+# products never land in the repository. Each .exe is verified to
+# be a PE32+ (x86-64) image after linking; the script fails if any
+# test does not build or does not verify.
+set -eu
+cd "$(dirname "$0")"
+out="${1:-${TMPDIR:-/tmp}/sagami-win32-tests}"
+mkdir -p "$out"
+work="$out/.obj"
+mkdir -p "$work"
+dlltool="${LLVM_DLLTOOL:-$(command -v llvm-dlltool || command -v llvm-dlltool-23)}"
+lld="${LLD_LINK:-$(command -v lld-link || command -v lld-link-23)}"
+for dll in user32 gdi32 kernel32; do
+    "$dlltool" -m i386:x86-64 -d "../$dll.def" -l "$work/$dll.lib"
+done
+tests="hello gdi_drawing button messagebox menu timer child_window keyboard"
+for name in $tests; do
+    # -fno-builtin: no CRT is linked, so clang must not turn the
+    # hand-written copy loops into memcpy/memset calls.
+    clang --target=x86_64-windows-msvc -O2 -fno-stack-protector -fno-builtin \
+        -Wall -Wextra -Werror -c "$name.c" -o "$work/$name.obj"
+    "$lld" /subsystem:windows /entry:WinMain /nodefaultlib \
+        /dynamicbase /nxcompat \
+        "$work/$name.obj" "$work/user32.lib" "$work/gdi32.lib" \
+        "$work/kernel32.lib" /out:"$out/$name.exe"
+done
+python3 - "$out" $tests <<'PY'
+import os, struct, sys
+out, names = sys.argv[1], sys.argv[2:]
+for name in names:
+    path = os.path.join(out, name + '.exe')
+    data = open(path, 'rb').read()
+    assert data[:2] == b'MZ', name + ': no MZ signature'
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    assert data[pe:pe + 4] == b'PE\0\0', name + ': no PE signature'
+    machine = struct.unpack_from('<H', data, pe + 4)[0]
+    magic = struct.unpack_from('<H', data, pe + 24)[0]
+    assert machine == 0x8664, '%s: machine %#x, not x86-64' % (name, machine)
+    assert magic == 0x20B, '%s: optional magic %#x, not PE32+' % (name, magic)
+    print('%s.exe: %d bytes, PE32+ x86-64 OK' % (name, len(data)))
+print('all %d tests built in %s' % (len(names), out))
+PY
