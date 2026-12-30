@@ -1,3 +1,4 @@
+#include "sagami/kernel/RamFs.hpp"
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/DesktopInternal.hpp"
 #include "sagami/kernel/Font.hpp"
@@ -228,6 +229,25 @@ bool Desktop::activatePaintControl(const WindowModel& window) {
         }
     }
     
+    // Save button: write the canvas as a binary PPM into ramfs.
+    Rect save_rect {pal_x, pal_y + 5 * 19 + 32, 68, 20};
+    if (containsPoint(save_rect, cursor_x_, cursor_y_)) {
+        static const uint8_t rgb[5][3] = {
+            {20,24,32}, {40,150,255}, {100,255,120}, {255,100,100}, {255,220,100}};
+        char header[] = "P6\n32 16\n255\n";
+        File* file = ramfsOpen("/tmp/paint.ppm", 1 | 0100 | 01000);
+        if (file != nullptr) {
+            file->ops->write(*file, header, sizeof(header) - 1);
+            for (int idx = 0; idx < PaintState::width * PaintState::height; ++idx) {
+                uint8_t color = g_suite.paint.canvas[idx];
+                if (color > 4) color = 0;
+                file->ops->write(*file, reinterpret_cast<const char*>(rgb[color]), 3);
+            }
+            file->ops->close(*file);
+        }
+        render_requested_ = true;
+        return true;
+    }
     // Clear Button
     Rect clear_rect {pal_x, pal_y + 5 * 19 + 6, 68, 20};
     if (containsPoint(clear_rect, cursor_x_, cursor_y_)) {
