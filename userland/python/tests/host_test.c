@@ -120,6 +120,12 @@ static int host_file_rename(void* ctx, const char* old_path,
     (void)ctx;
     return rename(old_path, new_path);
 }
+static int host_file_type(void* ctx, const char* path) {
+    (void)ctx;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 2 : 1;
+}
 static int host_wall_clock(void* ctx, int* fields) {
     (void)ctx;
     fields[0] = 2026; fields[1] = 12; fields[2] = 30;
@@ -182,6 +188,7 @@ static struct PyPlatform platform = {
     .file_remove = host_file_remove,
     .file_mkdir = host_file_mkdir,
     .file_rename = host_file_rename,
+    .file_type = host_file_type,
     .wall_clock = host_wall_clock,
     .gui_open = host_gui_open,
     .gui_present = host_gui_present,
@@ -710,9 +717,10 @@ int main(void) {
              "os.remove('/tmp/sagami-host-test2.txt')\n"
              "print(os.path.exists('/tmp/sagami-host-test2.txt'))\n"
              "print(time.strftime('%Y-%m-%d %H:%M:%S'))\n"
-             "print(time.localtime()[:6])\n",
+             "print(time.localtime()[:6])\n"
+             "print(os.path.isdir('/tmp'), os.path.isfile('/tmp'))\n",
              "True\nFalse\n2026-12-30 14:05:09\n"
-             "(2026, 12, 30, 14, 5, 9)\n");
+             "(2026, 12, 30, 14, 5, 9)\nTrue False\n");
 
     run_error_case("name error", "print(undefined_name)\n",
                    "NameError: name 'undefined_name' is not defined");

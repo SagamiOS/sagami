@@ -163,6 +163,15 @@ static int python_file_rename(void* ctx, const char* old_path,
     return sagami_rename(resolved_old, resolved_new);
 }
 
+static int python_file_type(void* ctx, const char* path) {
+    (void)ctx;
+    char resolved[128];
+    resolve_path(path, resolved, sizeof(resolved));
+    struct sagami_stat st;
+    if (sagami_stat(resolved, &st) < 0) return 0;
+    return st.type == 2 ? 2 : 1;
+}
+
 static int python_wall_clock(void* ctx, int* fields) {
     (void)ctx;
     struct sagami_system_info info;
@@ -269,6 +278,7 @@ static struct PyPlatform python_platform = {
     .file_remove = python_file_remove,
     .file_mkdir = python_file_mkdir,
     .file_rename = python_file_rename,
+    .file_type = python_file_type,
     .wall_clock = python_wall_clock,
     .gui_open = python_gui_open,
     .gui_present = python_gui_present,

@@ -1077,15 +1077,22 @@ static PyValue py_call_module_function(PyValue module, const char* name, PyValue
         }
         if (py_streq(name, "exists") || py_streq(name, "isfile") ||
             py_streq(name, "isdir")) {
-            if (py_platform == PY_NONE || py_platform->file_open == PY_NONE) {
-                return py_bool(0);
+            int type = 0;
+            if (py_platform != PY_NONE && py_platform->file_type != PY_NONE) {
+                type = py_platform->file_type(py_platform->ctx, path);
+            } else if (py_platform != PY_NONE &&
+                       py_platform->file_open != PY_NONE) {
+                int handle = py_platform->file_open(py_platform->ctx, path, 0);
+                if (handle >= 0) {
+                    type = 1;
+                    if (py_platform->file_close != PY_NONE) {
+                        py_platform->file_close(py_platform->ctx, handle);
+                    }
+                }
             }
-            int handle = py_platform->file_open(py_platform->ctx, path, 0);
-            if (handle < 0) return py_bool(0);
-            if (py_platform->file_close != PY_NONE) {
-                py_platform->file_close(py_platform->ctx, handle);
-            }
-            return py_bool(py_streq(name, "isdir") ? 0 : 1);
+            if (py_streq(name, "exists")) return py_bool(type != 0);
+            if (py_streq(name, "isdir")) return py_bool(type == 2);
+            return py_bool(type == 1);
         }
     }
     py_set_error("AttributeError", "unknown module function", line);

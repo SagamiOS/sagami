@@ -57,6 +57,8 @@ struct PyPlatform {
     int (*file_remove)(void* ctx, const char* path);
     int (*file_mkdir)(void* ctx, const char* path);
     int (*file_rename)(void* ctx, const char* old_path, const char* new_path);
+    // Path type for os.path: 0 missing, 1 file, 2 directory.
+    int (*file_type)(void* ctx, const char* path);
     // Broken-down wall clock (RTC) for time.localtime/strftime.
     // Fill fields[0..5] = year, month, day, hour, minute, second;
     // return 0 on success, -1 when no clock is available.
