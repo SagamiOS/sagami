@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  rev text    reverse text\n");
     print("  seq N       print 1..N\n");
     print("  grep pat path show matching lines\n");
     print("  wc path     count lines words bytes\n");
@@ -983,6 +984,8 @@ static void run_command(const char* line) {
         command_grep(line + 4);
     } else if (streq(line, "seq") || starts_with(line, "seq ")) {
         command_seq(line + 3);
+    } else if (streq(line, "rev") || starts_with(line, "rev ")) {
+        command_rev(line + 3);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

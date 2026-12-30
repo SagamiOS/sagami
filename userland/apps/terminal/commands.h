@@ -182,3 +182,10 @@ static void command_seq(const char* args) {
         print("\n");
     }
 }
+
+static void command_rev(const char* args) {
+    args = skip_spaces(args);
+    int length = strlen_s(args);
+    for (int i = length - 1; i >= 0; --i) printn(&args[i], 1);
+    print("\n");
+}
