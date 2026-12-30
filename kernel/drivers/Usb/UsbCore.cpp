@@ -164,6 +164,11 @@ void parseConfiguration(UsbDevice& device, const uint8_t* descriptor,
                 iface.subclass = descriptor[offset + 6];
                 iface.protocol = descriptor[offset + 7];
             }
+        } else if (type == 0x21 && length >= 9 && current >= 0) { // HID
+            if (descriptor[offset + 6] == 0x22) { // report descriptor
+                device.interfaces[current].hid_report_length =
+                    usbReadLe16(descriptor + offset + 7);
+            }
         } else if (type == 5 && length >= 7 && current >= 0) { // endpoint
             UsbInterface& iface = device.interfaces[current];
             if (iface.endpoint_count < kUsbMaxEndpoints) {
@@ -206,7 +211,8 @@ UsbClaim classify(UsbDevice& device, int32_t& interface_index) {
             interface_index = static_cast<int32_t>(i);
             return UsbClaim::MassStorage;
         }
-        if (iface.class_code == 2 && iface.subclass == 2) { // CDC ACM
+        if (iface.class_code == 2 && iface.subclass == 2 &&
+            iface.protocol != 0xFF) { // CDC ACM (not RNDIS vendor)
             interface_index = static_cast<int32_t>(i);
             return UsbClaim::Serial;
         }
@@ -222,6 +228,12 @@ UsbClaim classify(UsbDevice& device, int32_t& interface_index) {
             return UsbClaim::HidKeyboard;
         }
         if (iface.class_code == 3 && iface.protocol == 2) {
+            interface_index = static_cast<int32_t>(i);
+            return UsbClaim::HidMouse;
+        }
+        if (iface.class_code == 3 && iface.protocol == 0) {
+            // Report-protocol pointer (tablet/mouse); the HID claim
+            // verifies X/Y usages in the report descriptor.
             interface_index = static_cast<int32_t>(i);
             return UsbClaim::HidMouse;
         }

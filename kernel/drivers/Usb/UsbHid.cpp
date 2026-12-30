@@ -2,9 +2,11 @@
 
 #include "sagami/kernel/InputQueue.hpp"
 
-// Boot-protocol HID keyboard/mouse. Report-protocol devices (tablets,
-// gamepads, composite HID without a boot interface) are not claimed;
-// the core logs them as having no driver.
+// HID keyboard/mouse: boot protocol, plus report-protocol pointers
+// (tablets and mice without a boot interface) whose report descriptor
+// is parsed for button/X/Y/wheel fields. Absolute coordinates are
+// converted to relative deltas for the input queue. Report-protocol
+// keyboards and gamepads are not claimed.
 
 namespace sagami::kernel {
 namespace {
@@ -120,6 +122,177 @@ void decodeMouseReport(const uint8_t* report, uint32_t length) {
     inputQueue().push(event);
 }
 
+int32_t extractBits(const uint8_t* report, uint32_t length, int32_t offset,
+                    uint32_t size, bool sign_extend) {
+    if (offset < 0 || size == 0 || size > 32) {
+        return 0;
+    }
+    uint32_t value = 0;
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t bit = static_cast<uint32_t>(offset) + i;
+        if (bit / 8 < length && (report[bit / 8] & (1u << (bit % 8))) != 0) {
+            value |= 1u << i;
+        }
+    }
+    if (sign_extend && size < 32 && (value & (1u << (size - 1))) != 0) {
+        value |= ~0u << size;
+    }
+    return static_cast<int32_t>(value);
+}
+
+// Minimal HID report-descriptor parser: tracks usage page, report
+// size/count and local usages, and records the bit offsets of the
+// pointer fields in the first input report. Report IDs are not
+// supported (devices using them are rejected by the caller when the
+// descriptor declares one before the pointer fields).
+bool parseReportDescriptor(UsbDevice& device, const uint8_t* descriptor,
+                           uint32_t length) {
+    uint32_t usage_page = 0;
+    uint32_t report_size = 0;
+    uint32_t report_count = 0;
+    int32_t logical_max = 0;
+    uint32_t usages[16] = {};
+    uint32_t usage_count = 0;
+    uint32_t bit_offset = 0;
+    bool saw_report_id = false;
+
+    uint32_t i = 0;
+    while (i < length) {
+        const uint8_t prefix = descriptor[i++];
+        if (prefix == 0xFE) { // long item
+            if (i + 1 >= length) {
+                break;
+            }
+            i += 2 + descriptor[i];
+            continue;
+        }
+        const uint32_t size_code = prefix & 0x03u;
+        const uint32_t size = size_code == 3 ? 4 : size_code;
+        const uint32_t type = (prefix >> 2) & 0x03u;
+        const uint32_t tag = (prefix >> 4) & 0x0Fu;
+        if (i + size > length) {
+            break;
+        }
+        uint32_t value = 0;
+        for (uint32_t b = 0; b < size; ++b) {
+            value |= static_cast<uint32_t>(descriptor[i + b]) << (b * 8);
+        }
+        int32_t signed_value = static_cast<int32_t>(value);
+        if (size == 1 && (value & 0x80u) != 0) {
+            signed_value = static_cast<int32_t>(value | 0xFFFFFF00u);
+        } else if (size == 2 && (value & 0x8000u) != 0) {
+            signed_value = static_cast<int32_t>(value | 0xFFFF0000u);
+        }
+        i += size;
+
+        if (type == 1) { // global
+            switch (tag) {
+            case 0: usage_page = value; break;
+            case 2: logical_max = signed_value; break;
+            case 7: report_size = value; break;
+            case 8: saw_report_id = true; break;
+            case 9: report_count = value; break;
+            default: break;
+            }
+        } else if (type == 2) { // local
+            if (tag == 0 && usage_count < 16) {
+                usages[usage_count++] = value;
+            } else if (tag == 1) { // usage minimum: expand buttons
+                for (uint32_t u = value; u < value + 3 && usage_count < 16;
+                     ++u) {
+                    usages[usage_count++] = u;
+                }
+            }
+        } else if (type == 0 && tag == 8) { // main: input
+            const bool constant = (value & 1u) != 0;
+            const bool variable = (value & 2u) != 0;
+            const bool absolute = (value & 4u) == 0;
+            if (!constant && variable) {
+                for (uint32_t field = 0; field < report_count; ++field) {
+                    const uint32_t usage =
+                        field < usage_count ? usages[field] : 0;
+                    const int32_t offset =
+                        static_cast<int32_t>(bit_offset + field * report_size);
+                    if (usage_page == 1 && usage == 0x30 &&
+                        device.hid_x_offset < 0) {
+                        device.hid_x_offset = offset;
+                        device.hid_x_size = report_size;
+                        device.hid_x_logical_max = logical_max;
+                        device.hid_absolute = absolute;
+                    } else if (usage_page == 1 && usage == 0x31 &&
+                               device.hid_y_offset < 0) {
+                        device.hid_y_offset = offset;
+                        device.hid_y_size = report_size;
+                        device.hid_y_logical_max = logical_max;
+                    } else if (usage_page == 1 && usage == 0x38 &&
+                               device.hid_wheel_offset < 0) {
+                        device.hid_wheel_offset = offset;
+                        device.hid_wheel_size = report_size;
+                    } else if (usage_page == 9 && usage == 1 &&
+                               device.hid_button_offset < 0) {
+                        device.hid_button_offset = offset;
+                    }
+                }
+            }
+            bit_offset += report_size * report_count;
+            usage_count = 0;
+        } else if (type == 0) { // other main items clear local state
+            usage_count = 0;
+        }
+    }
+    return !saw_report_id && device.hid_x_offset >= 0 &&
+           device.hid_y_offset >= 0;
+}
+
+void decodeReportPointer(UsbDevice& device, const uint8_t* report,
+                         uint32_t length) {
+    const int32_t x = extractBits(report, length, device.hid_x_offset,
+                                  device.hid_x_size, !device.hid_absolute);
+    const int32_t y = extractBits(report, length, device.hid_y_offset,
+                                  device.hid_y_size, !device.hid_absolute);
+    MousePacket packet {};
+    if (device.hid_button_offset >= 0) {
+        packet.left = extractBits(report, length, device.hid_button_offset,
+                                  1, false) != 0;
+        packet.right = extractBits(report, length,
+                                   device.hid_button_offset + 1, 1,
+                                   false) != 0;
+        packet.middle = extractBits(report, length,
+                                    device.hid_button_offset + 2, 1,
+                                    false) != 0;
+    }
+    if (device.hid_absolute) {
+        if (device.hid_previous_valid) {
+            // Scale logical units to an approximate 1024x768 screen;
+            // the desktop clamps the cursor to the real framebuffer.
+            const int32_t range_x =
+                device.hid_x_logical_max > 0 ? device.hid_x_logical_max : 32767;
+            const int32_t range_y =
+                device.hid_y_logical_max > 0 ? device.hid_y_logical_max : 32767;
+            packet.dx = static_cast<int16_t>(
+                (x - device.hid_previous_x) * 1024 / range_x);
+            packet.dy = static_cast<int16_t>(
+                (y - device.hid_previous_y) * 768 / range_y);
+        }
+        device.hid_previous_x = x;
+        device.hid_previous_y = y;
+        device.hid_previous_valid = true;
+    } else {
+        packet.dx = static_cast<int16_t>(x);
+        packet.dy = static_cast<int16_t>(y);
+    }
+    if (device.hid_wheel_offset >= 0) {
+        packet.wheel = static_cast<int16_t>(extractBits(
+            report, length, device.hid_wheel_offset, device.hid_wheel_size,
+            true));
+    }
+    packet.valid = true;
+    InputEvent event {};
+    event.type = InputEventType::Mouse;
+    event.mouse = packet;
+    inputQueue().push(event);
+}
+
 } // namespace
 
 bool usbHidClaim(UsbDevice& device) {
@@ -139,10 +312,33 @@ bool usbHidClaim(UsbDevice& device) {
         usbLogDevice(device, "HID device without interrupt-IN endpoint\n");
         return false;
     }
-    // Boot protocol and report-on-change idle; a stall here is not
-    // fatal because the report format is then the device's default.
-    if (!usbControl(device, 0x21, 0x0B, 0, iface.number, nullptr, 0,
-                    nullptr)) {
+    if (iface.protocol == 0) {
+        // Report-protocol pointer: parse the report descriptor.
+        if (iface.hid_report_length == 0 ||
+            iface.hid_report_length > kUsbMaxControlData) {
+            usbLogDevice(device, "HID report descriptor length unknown\n");
+            return false;
+        }
+        uint8_t descriptor[kUsbMaxControlData] = {};
+        uint32_t actual = 0;
+        if (!usbControl(device, 0x81, 6, 0x2200, iface.number, descriptor,
+                        iface.hid_report_length, &actual) ||
+            actual < iface.hid_report_length ||
+            !parseReportDescriptor(device, descriptor, actual)) {
+            usbLogDevice(device,
+                         "HID report descriptor has no pointer fields "
+                         "(or uses report IDs), no driver\n");
+            return false;
+        }
+        device.hid_report_protocol = true;
+        if (!usbControl(device, 0x21, 0x0B, 1, iface.number, nullptr, 0,
+                        nullptr)) {
+            usbLogDevice(device, "SET_PROTOCOL(report) not accepted\n");
+        }
+    } else if (!usbControl(device, 0x21, 0x0B, 0, iface.number, nullptr, 0,
+                           nullptr)) {
+        // Boot protocol; a stall is not fatal because the report
+        // format is then the device's default.
         usbLogDevice(device, "SET_PROTOCOL(boot) not accepted\n");
     }
     if (!usbControl(device, 0x21, 0x0A, 0, iface.number, nullptr, 0,
@@ -158,7 +354,9 @@ bool usbHidClaim(UsbDevice& device) {
     device.async_armed = true;
     usbLogDevice(device, device.claim == UsbClaim::HidKeyboard
                              ? "boot keyboard claimed\n"
-                             : "boot mouse claimed\n");
+                             : device.hid_report_protocol
+                                   ? "report-protocol pointer claimed\n"
+                                   : "boot mouse claimed\n");
     return true;
 }
 
@@ -166,7 +364,11 @@ void usbHidDecode(UsbDevice& device, const uint8_t* report, uint32_t length) {
     if (device.claim == UsbClaim::HidKeyboard) {
         decodeKeyboardReport(device, report, length);
     } else if (device.claim == UsbClaim::HidMouse) {
-        decodeMouseReport(report, length);
+        if (device.hid_report_protocol) {
+            decodeReportPointer(device, report, length);
+        } else {
+            decodeMouseReport(report, length);
+        }
     }
 }
 

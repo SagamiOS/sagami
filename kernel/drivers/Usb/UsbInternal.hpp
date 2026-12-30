@@ -45,6 +45,7 @@ struct UsbInterface {
     uint8_t protocol = 0;
     UsbEndpoint endpoints[kUsbMaxEndpoints] {};
     uint8_t endpoint_count = 0;
+    uint16_t hid_report_length = 0; // from the HID descriptor, if any
 };
 
 struct UsbController;
@@ -74,9 +75,24 @@ struct UsbDevice {
     UsbEndpoint bulk_out {};
     bool async_armed = false; // interrupt_ep transfer is queued
 
-    // HID boot-protocol state.
+    // HID state: boot keyboard keys, plus report-protocol pointer
+    // fields parsed from the report descriptor (tablet/mouse).
     uint8_t previous_keys[6] = {};
     bool caps_lock = false;
+    bool hid_report_protocol = false;
+    bool hid_absolute = false;
+    int32_t hid_x_offset = -1;
+    uint32_t hid_x_size = 0;
+    int32_t hid_x_logical_max = 0;
+    int32_t hid_y_offset = -1;
+    uint32_t hid_y_size = 0;
+    int32_t hid_y_logical_max = 0;
+    int32_t hid_button_offset = -1;
+    int32_t hid_wheel_offset = -1;
+    uint32_t hid_wheel_size = 0;
+    int32_t hid_previous_x = 0;
+    int32_t hid_previous_y = 0;
+    bool hid_previous_valid = false;
 
     // Hub state.
     uint8_t hub_ports = 0;
