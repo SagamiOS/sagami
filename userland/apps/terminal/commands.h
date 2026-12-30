@@ -259,3 +259,16 @@ static void command_id(void) {
 static void command_arch(void) {
     print("x86_64\n");
 }
+
+static void command_nproc(void) {
+    char buffer[256];
+    int length = read_whole_file("/proc/cpuinfo", buffer, sizeof(buffer));
+    int count = 0;
+    if (length > 0) {
+        for (int i = 0; i + 9 < length; ++i) {
+            if (starts_with(buffer + i, "processor")) ++count;
+        }
+    }
+    print_uint((unsigned int)(count > 0 ? count : 1));
+    print("\n");
+}
