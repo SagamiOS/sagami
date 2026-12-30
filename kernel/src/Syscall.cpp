@@ -358,6 +358,12 @@ uintptr_t sysRename(SyscallRegisters& registers) {
     return static_cast<uintptr_t>(ramfsRename(old_path, new_path));
 }
 
+
+uintptr_t sysGetPid(SyscallRegisters&) {
+    UserProcess* current = currentProcess();
+    return current != nullptr ? current->pid : 1;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -431,6 +437,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::GetPid)] = sysGetPid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Rename)] = sysRename;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Unlink)] = sysUnlink;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mkdir)] = sysMkdir;

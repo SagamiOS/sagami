@@ -130,3 +130,7 @@ static inline int sagami_unlink(const char* path) {
 static inline int sagami_rename(const char* old_path, const char* new_path) {
     return (int)sagami_syscall3(26, (long)old_path, (long)new_path, 0);
 }
+
+static inline int sagami_getpid(void) {
+    return (int)sagami_syscall3(27, 0, 0, 0);
+}
