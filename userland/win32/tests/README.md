@@ -1,6 +1,6 @@
 # Win32 test programs
 
-Twenty-eight small Win32 programs that exercise the SagamiOS Win32
+Thirty-one small Win32 programs that exercise the SagamiOS Win32
 runtime one feature at a time. Each is a real PE32+ `.exe` built
 the same way as `../sample.c` (clang + lld-link, no Windows SDK),
 and each also runs on Windows.
@@ -52,6 +52,9 @@ window closes:
 | `menu2_bitmap.c` | Menu Bitmaps | MF_BITMAP item, hbmpItem swap, check-mark bitmaps read back; exact pixel colors verified with GetPixel/BitBlt/GetObjectA; bitmap-only and swapped items chosen |
 | `menu2_accelerator.c` | Menu Accelerators | CreateAcceleratorTableA + TranslateAcceleratorA loop; Ctrl+N/F2/Alt+R arrive as WM_COMMAND HIWORD=1, menu choice as HIWORD=0 |
 | `menu2_resource.c` | Menu Resources | LoadMenuA/W, LoadAcceleratorsA, LoadStringA, LoadBitmapA, LoadIconA (name and id, NULL and module instance) all fail with NULL + last-error; hand-built menu still works |
+| `shell_test.c` | Shell / COM | CoInitializeEx apartment rules, CoCreateInstance (registered + unregistered), IShellFolder vtable, known folders, PIDL round-trip, SHGetFileInfoW, registry, path helpers, honest ShellExecuteExW failure |
+| `explorer_api_test.c` | Explorer API | Module handles, system info, heap, interlocked/SRW/InitOnce/FLS, wide file APIs, file mapping, window enumeration, scroll info, DIB sections, clip regions, ImageList |
+| `gui_gdi_com_test.c` | GUI + GDI + COM | CoInitializeEx -> CoCreateInstance(IShellFolder) -> SHGetKnownFolderPath -> window/menu/BUTTON -> WM_TIMER -> BM_CLICK (WM_COMMAND) -> WM_PAINT GDI shapes with GetPixel read-back; every stage must pass |
 
 Notes:
 
