@@ -138,3 +138,7 @@ static inline int sagami_getpid(void) {
 static inline int sagami_dup(int fd) {
     return (int)sagami_syscall3(28, fd, 0, 0);
 }
+
+static inline int sagami_access(const char* path, int mode) {
+    return (int)sagami_syscall3(29, (long)path, mode, 0);
+}

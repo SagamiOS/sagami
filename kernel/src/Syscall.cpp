@@ -371,6 +371,19 @@ uintptr_t sysDup(SyscallRegisters& registers) {
     return static_cast<uintptr_t>(kernelFdTable().install(file));
 }
 
+
+uintptr_t sysAccess(SyscallRegisters& registers) {
+    char path[128] {};
+    if (!copyUserString(registers.rbx, path, sizeof(path))) return static_cast<uintptr_t>(-14);
+    VfsStat stat;
+    if (!vfsStat(path, stat)) return static_cast<uintptr_t>(-2);
+    const uint32_t mode = static_cast<uint32_t>(registers.r10);
+    if ((mode & 2u) != 0 && (stat.mode & 0200u) == 0) return static_cast<uintptr_t>(-13);
+    if ((mode & 4u) != 0 && (stat.mode & 0400u) == 0) return static_cast<uintptr_t>(-13);
+    if ((mode & 1u) != 0 && (stat.mode & 0100u) == 0) return static_cast<uintptr_t>(-13);
+    return 0;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -444,6 +457,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Access)] = sysAccess;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Dup)] = sysDup;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetPid)] = sysGetPid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Rename)] = sysRename;
