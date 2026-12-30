@@ -621,6 +621,31 @@ void Desktop::showClientWindow() {
     client_title_[sizeof(client_title_) - 1] = '\0';
     windows_[index].title = client_title_;
     if (!windows_[index].visible) {
+        // Size the window to the client's frame so GUI programs get
+        // their exact geometry instead of letterboxing.
+        DisplayClientFrame frame;
+        if (displayClientFrame(frame) && frame.width > 0 &&
+            frame.height > 0) {
+            WindowModel& window = windows_[index];
+            window.maximized = false;
+            window.snapped = false;
+            window.frame.width = clampInt(
+                static_cast<int32_t>(frame.width) + 12, 320,
+                maxInt(320, static_cast<int32_t>(screen_width_) - 16));
+            window.frame.height = clampInt(
+                static_cast<int32_t>(frame.height) + kTitlebarHeight + 6 +
+                    kStatusBarHeight,
+                240, maxInt(240, static_cast<int32_t>(screen_height_) - 44));
+            window.frame.x = clampInt(
+                window.frame.x, 0,
+                maxInt(0, static_cast<int32_t>(screen_width_) -
+                              window.frame.width));
+            window.frame.y = clampInt(
+                window.frame.y, 28,
+                maxInt(28, static_cast<int32_t>(screen_height_) -
+                               window.frame.height));
+            window.restore_frame = window.frame;
+        }
         focusWindowByKind(WindowKind::Doom);
         title_changed = true;
     }
