@@ -2,9 +2,12 @@
 
 // M PLUS 1 Medium proportional alpha font for userland GUI programs,
 // matching the kernel UI font (fonts/MPLUS1-OFL.txt). Glyphs cover
-// printable ASCII (32..126); other bytes render as '?'.
+// printable ASCII (32..126) plus Japanese kana / punctuation /
+// fullwidth forms from Noto Sans CJK JP (fonts/NotoSansCJK-OFL.txt);
+// other codepoints render as '?'.
 
 #include "sagami_font_data.h"
+#include "sagami_font_jp_data.h"
 
 #define SAGAMI_FONT_FIRST 32
 #define SAGAMI_FONT_LAST 126
@@ -17,6 +20,36 @@
 static inline int sagami_font_char_advance(unsigned char c) {
     if (c < SAGAMI_FONT_FIRST || c > SAGAMI_FONT_LAST) c = '?';
     return sagami_font_advances[c - SAGAMI_FONT_FIRST];
+}
+
+// Index into the Japanese glyph table, or -1 when not covered.
+static inline int sagami_font_jp_index(unsigned int codepoint) {
+    if (codepoint >= 0x3000 && codepoint <= 0x30FF)
+        return (int)(codepoint - 0x3000);
+    if (codepoint >= 0xFF01 && codepoint <= 0xFF9F)
+        return 0x100 + (int)(codepoint - 0xFF01);
+    return -1;
+}
+
+static inline int sagami_font_codepoint_advance(unsigned int codepoint) {
+    if (codepoint >= SAGAMI_FONT_FIRST && codepoint <= SAGAMI_FONT_LAST)
+        return sagami_font_advances[codepoint - SAGAMI_FONT_FIRST];
+    int jp = sagami_font_jp_index(codepoint);
+    if (jp >= 0) return sagami_font_jp_advances[jp];
+    return sagami_font_advances['?' - SAGAMI_FONT_FIRST];
+}
+
+static inline int sagami_font_pixel(unsigned char c, int row, int col);
+static inline int sagami_font_codepoint_pixel(unsigned int codepoint,
+                                              int row, int col) {
+    int jp = sagami_font_jp_index(codepoint);
+    if (jp < 0)
+        return sagami_font_pixel(
+            codepoint <= 0xFF ? (unsigned char)codepoint : '?', row, col);
+    int index = (jp * SAGAMI_FONT_HEIGHT + row) * SAGAMI_FONT_WIDTH + col;
+    unsigned char packed = sagami_font_jp_alpha_packed[index / 2];
+    int level = (index % 2 == 0) ? (packed >> 4) : (packed & 0x0F);
+    return level * 17;
 }
 
 static inline int sagami_font_text_width(const char* text, int length) {

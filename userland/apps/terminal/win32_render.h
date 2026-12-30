@@ -133,6 +133,7 @@ struct W32Window {
     int edit_sel_end;
     int edit_modified;  // EM_GETMODIFY / EM_SETMODIFY
     int edit_limit;     // EM_SETLIMITTEXT (0 = capacity)
+    int edit_scroll_line; // first visible line (multiline EDIT)
 };
 
 struct W32Class {
@@ -288,6 +289,11 @@ static int w32_screen_probed;
 static int w32_hover_control = -1;
 static int w32_press_control = -1;
 static int w32_mouse_x, w32_mouse_y, w32_mouse_buttons;
+// Modifier state for GetKeyState: the desktop delivers press-only
+// key events, so a Ctrl+letter event marks Control down until the
+// next plain key event (enough for TranslateAccelerator, which
+// runs right after the WM_KEYDOWN is retrieved).
+static int w32_key_control_down, w32_key_shift_down, w32_key_alt_down;
 static w32_u32 w32_last_error;
 static int w32_quit;
 static int w32_quit_code;
@@ -342,18 +348,16 @@ static int w32_utf8_seq_len(const unsigned char* s, int avail) {
     return len;
 }
 static w32_u32 w32_utf8_decode(const unsigned char* s, int len) {
-    if (len == 2) return ((w32_u32)(s[0] & 0x1F) << 6) | (s[1] & 0x3F);
-    if (len == 3)
-        return ((w32_u32)(s[0] & 0x0F) << 12) |
-               ((w32_u32)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
-    return ((w32_u32)(s[0] & 0x07) << 18) |
-           ((w32_u32)(s[1] & 0x3F) << 12) |
-           ((w32_u32)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+    if (len < 2 || len > 4) return '?';
+    w32_u32 cp = s[0] & (0x7F >> len);
+    for (int i = 1; i < len; ++i) cp = (cp << 6) | (s[i] & 0x3F);
+    return cp;
 }
 // Bytes of one display character at text[i]: a UTF-8 sequence, a
-// Shift_JIS double-byte character, or a single byte. The frame
-// font is ASCII-only, so a non-ASCII character draws as one '?'
-// (not one per byte) while the stored bytes stay intact.
+// Shift_JIS double-byte character, or a single byte. Kana and
+// fullwidth forms have real glyphs; other non-ASCII characters
+// draw as one '?' (not one per byte) while the stored bytes stay
+// intact.
 static int w32_text_char_len(const char* text, int i, int avail) {
     unsigned char c = (unsigned char)text[i];
     if (c < 0x80 || avail <= 1) return 1;
@@ -364,6 +368,14 @@ static int w32_text_char_len(const char* text, int i, int avail) {
     int sjis_trail = (trail >= 0x40 && trail <= 0x7E) ||
                      (trail >= 0x80 && trail <= 0xFC);
     return sjis_lead && sjis_trail ? 2 : 1;
+}
+static w32_u32 w32_text_codepoint(const char* text, int i, int len) {
+    unsigned char c = (unsigned char)text[i];
+    if (c < 0x80) return c;
+    if (len >= 2 &&
+        w32_utf8_seq_len((const unsigned char*)text + i, len) == len)
+        return w32_utf8_decode((const unsigned char*)text + i, len);
+    return '?'; // Shift_JIS bytes: stored intact, shown as '?'
 }
 static void w32_copy_str(char* dst, int cap, const char* src) {
     int i = 0;
@@ -708,14 +720,47 @@ static int w32_text_width(const char* text, int length) {
     int width = 0;
     for (int i = 0; i < length;) {
         int len = w32_text_char_len(text, i, length - i);
-        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
-        width += sagami_font_char_advance(ch);
+        width += sagami_font_codepoint_advance(
+            w32_text_codepoint(text, i, len));
         i += len;
     }
     return width;
 }
-// Draw text; scale is font height in px (17 = native). Smaller text
-// samples the alpha glyphs down, larger text samples them up.
+// Area-averaged glyph alpha for one destination pixel. The baked
+// glyphs are 17 px tall but most Win32 text is drawn at 15 px;
+// nearest-neighbour sampling dropped whole source rows/columns and
+// made stems look thin and broken. Averaging the covered source
+// area keeps every stem, and the gamma lift below restores the
+// contrast the 4-bit packed alpha loses.
+static int w32_glyph_alpha(w32_u32 ch, int row, int col,
+                           int font_height, int gw) {
+    // Source rectangle in 1/256 px units.
+    int sy0 = row * SAGAMI_FONT_HEIGHT * 256 / font_height;
+    int sy1 = (row + 1) * SAGAMI_FONT_HEIGHT * 256 / font_height;
+    int sx0 = col * SAGAMI_FONT_WIDTH * 256 / gw;
+    int sx1 = (col + 1) * SAGAMI_FONT_WIDTH * 256 / gw;
+    long sum = 0;
+    long area = 0;
+    for (int sy = sy0 / 256; sy * 256 < sy1; ++sy) {
+        int wy = (sy1 < (sy + 1) * 256 ? sy1 : (sy + 1) * 256) -
+                 (sy0 > sy * 256 ? sy0 : sy * 256);
+        if (wy <= 0 || sy < 0 || sy >= SAGAMI_FONT_HEIGHT) continue;
+        for (int sx = sx0 / 256; sx * 256 < sx1; ++sx) {
+            int wx = (sx1 < (sx + 1) * 256 ? sx1 : (sx + 1) * 256) -
+                     (sx0 > sx * 256 ? sx0 : sx * 256);
+            if (wx <= 0 || sx < 0 || sx >= SAGAMI_FONT_WIDTH) continue;
+            sum += (long)sagami_font_codepoint_pixel(ch, sy, sx) * wx * wy;
+            area += (long)wx * wy;
+        }
+    }
+    if (!area) return 0;
+    int alpha = (int)(sum / area);
+    // Mild gamma lift: mid-tones move toward full coverage
+    // without turning stems blobby.
+    int lifted = 255 - (255 - alpha) * (255 - alpha) / 255;
+    return (alpha + lifted) / 2;
+}
+// Draw text; scale is font height in px (17 = native).
 static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
                           int length, w32_u32 color, int font_height) {
     if (length < 0) length = w32_strlen(text);
@@ -723,17 +768,15 @@ static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
     int cx = x;
     for (int i = 0; i < length;) {
         int len = w32_text_char_len(text, i, length - i);
-        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
+        w32_u32 ch = w32_text_codepoint(text, i, len);
         i += len;
-        int adv = sagami_font_char_advance(ch) * font_height / 17;
+        int adv = (sagami_font_codepoint_advance(ch) * font_height + 8) / 17;
         if (adv < 1) adv = 1;
-        int gw = SAGAMI_FONT_WIDTH * font_height / 17;
+        int gw = (SAGAMI_FONT_WIDTH * font_height + 8) / 17;
         if (gw < 1) gw = 1;
         for (int row = 0; row < font_height; ++row) {
-            int src_row = row * SAGAMI_FONT_HEIGHT / font_height;
             for (int col = 0; col < gw; ++col) {
-                int src_col = col * SAGAMI_FONT_WIDTH / gw;
-                int alpha = sagami_font_pixel(ch, src_row, src_col);
+                int alpha = w32_glyph_alpha(ch, row, col, font_height, gw);
                 if (!alpha) continue;
                 w32_u32 colr = (color & 0x00FFFFFFu) |
                                ((w32_u32)(alpha * (int)(color >> 24) / 255)
@@ -747,7 +790,27 @@ static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
 static int w32_text_width_scaled(const char* text, int length,
                                  int font_height) {
     if (font_height <= 0) font_height = 17;
-    return w32_text_width(text, length) * font_height / 17;
+    return (w32_text_width(text, length) * font_height + 8) / 17;
+}
+
+// Clipboard text (CF_TEXT / CF_UNICODETEXT share one UTF-8 store,
+// converted at the API boundary). Real data, not a stub: EDIT
+// copy/cut/paste and the clipboard APIs all use this.
+static char w32_clipboard_text[8192];
+static int w32_clipboard_has_text;
+static int w32_clipboard_open;
+static void w32_clipboard_set(const char* text, int length) {
+    if (!text) {
+        w32_clipboard_text[0] = '\0';
+        w32_clipboard_has_text = 0;
+        return;
+    }
+    if (length < 0) length = w32_strlen(text);
+    if (length > (int)sizeof(w32_clipboard_text) - 1)
+        length = (int)sizeof(w32_clipboard_text) - 1;
+    for (int i = 0; i < length; ++i) w32_clipboard_text[i] = text[i];
+    w32_clipboard_text[length] = '\0';
+    w32_clipboard_has_text = 1;
 }
 
 static struct W32Canvas w32_frame_canvas(void) {
@@ -1072,8 +1135,8 @@ static int w32_menu_label_width(const char* text, char stop) {
             ++i; // && draws one &
         }
         int len = w32_text_char_len(text, i, avail - i);
-        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
-        width += sagami_font_char_advance(ch) * W32_MENU_FONT_H / 17;
+        w32_u32 ch = w32_text_codepoint(text, i, len);
+        width += (sagami_font_codepoint_advance(ch) * W32_MENU_FONT_H + 8) / 17;
         i += len;
     }
     return width;
@@ -1095,8 +1158,8 @@ static void w32_menu_draw_label(struct W32Canvas* c, int x, int y,
             mnemonic = text[i] != '&';
         }
         int len = w32_text_char_len(text, i, avail - i);
-        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
-        int adv = sagami_font_char_advance(ch) * W32_MENU_FONT_H / 17;
+        w32_u32 ch = w32_text_codepoint(text, i, len);
+        int adv = (sagami_font_codepoint_advance(ch) * W32_MENU_FONT_H + 8) / 17;
         if (adv < 1) adv = 1;
         w32_draw_text(c, cx, y, text + i, len, color, W32_MENU_FONT_H);
         if (mnemonic && underline) {
@@ -1774,12 +1837,57 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
         if (win->style & 0x0004u) { // ES_MULTILINE: draw lines
             int ly = y + 3;
             const char* p = shown;
-            while (*p && ly + 15 < y + win->h) {
+            int line_no = 0;
+            int sel_lo = win->edit_sel_start < win->edit_sel_end
+                             ? win->edit_sel_start
+                             : win->edit_sel_end;
+            int sel_hi = win->edit_sel_start < win->edit_sel_end
+                             ? win->edit_sel_end
+                             : win->edit_sel_start;
+            while (1) {
                 int len = 0;
                 while (p[len] && p[len] != '\n') ++len;
-                w32_draw_text(c, x + 4, ly, p, len, w32_rgb(0, 0, 0), 15);
-                ly += 17;
-                p += len + (p[len] == '\n' ? 1 : 0);
+                int raw_len = len;
+                if (len > 0 && p[len - 1] == '\r') --len;
+                int line_start = (int)(p - shown);
+                if (line_no >= win->edit_scroll_line &&
+                    ly + 15 < y + win->h) {
+                    // Selection highlight behind the text.
+                    int from = sel_lo > line_start ? sel_lo : line_start;
+                    int to = sel_hi < line_start + len
+                                 ? sel_hi
+                                 : line_start + len;
+                    if (to > from) {
+                        int hx = x + 4 + w32_text_width_scaled(
+                                             p, from - line_start, 15);
+                        int hw = w32_text_width_scaled(
+                            p + (from - line_start), to - from, 15);
+                        w32_fill_rect(c, hx, ly, hw, 16,
+                                      w32_colorref(w32_sys_color(13)));
+                        w32_draw_text(c, x + 4, ly, p, len,
+                                      w32_rgb(0, 0, 0), 15);
+                        w32_draw_text(c, hx, ly, p + (from - line_start),
+                                      to - from, w32_rgb(255, 255, 255),
+                                      15);
+                    } else {
+                        w32_draw_text(c, x + 4, ly, p, len,
+                                      w32_rgb(0, 0, 0), 15);
+                    }
+                    if (w32_focus_index == index &&
+                        sel_lo == sel_hi &&
+                        sel_lo >= line_start &&
+                        sel_lo <= line_start + len) {
+                        int caret_x =
+                            x + 4 + w32_text_width_scaled(
+                                        p, sel_lo - line_start, 15);
+                        w32_fill_rect(c, caret_x, ly, 1, 16,
+                                      w32_rgb(0, 0, 0));
+                    }
+                    ly += 17;
+                }
+                if (!p[raw_len]) break;
+                p += raw_len + 1;
+                ++line_no;
             }
         } else {
             w32_draw_text(c, x + 4, y + (win->h - 15) / 2, shown, -1,
