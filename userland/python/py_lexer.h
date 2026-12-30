@@ -411,12 +411,8 @@ static int py_lex(const char* source, struct PyLexer* lx) {
                 if (op_len == 1) {
                     if (op[0] == '(' || op[0] == '[' || op[0] == '{') ++bracket_depth;
                     if (op[0] == ')' || op[0] == ']' || op[0] == '}') --bracket_depth;
-                    if (op[0] == ';' && bracket_depth == 0) {
-                        py_lex_push(lx, py_token(PY_TOK_NEWLINE, source + pos, 1, line));
-                        pos += 1;
-                        matched = 1;
-                        break;
-                    }
+                    // ';' stays an operator token so the parser can
+                    // keep one-line suites together: def f(): a; b
                 }
                 py_lex_push(lx, py_token(PY_TOK_OP, source + pos, op_len, line));
                 pos += op_len;

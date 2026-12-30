@@ -209,6 +209,12 @@ static void py_tk_opt_set(struct PyObj* obj, const char* name, PyValue value) {
 
 static int py_tk_opt_int(struct PyObj* obj, const char* name, int fallback) {
     PyValue v = py_tk_opt_get(obj, name);
+    // pack(padx=(24, 24)) style tuples: use the first side; the
+    // layout code applies it symmetrically.
+    if ((v.type == PY_T_LIST || v.type == PY_T_TUPLE) &&
+        v.o != PY_NONE && v.o->count > 0) {
+        v = v.o->items[0];
+    }
     if (py_is_number(v)) return (int)(v.type == PY_T_FLOAT ? v.f : (double)v.i);
     return fallback;
 }
@@ -957,8 +963,16 @@ static void py_tk_req_size(struct PyObj* obj, int* width, int* height) {
         case PY_TK_BUTTON: {
             int chars = py_tk_opt_int(obj, "width", 0);
             int lines = py_tk_opt_int(obj, "height", 0);
-            int pad_w = obj->gui_kind == PY_TK_BUTTON ? 28 : 8;
-            int pad_h = obj->gui_kind == PY_TK_BUTTON ? 14 : 6;
+            // Sizes measured from real PyQt6/Fusion: a push button
+            // hints 80x25 (text + 16 wide, at least 80), a label 17
+            // high (the font height). Tk buttons keep a little more
+            // padding than Qt ones.
+            const char* relief = py_tk_opt_str(obj, "relief", "");
+            int qt_button = obj->gui_kind == PY_TK_BUTTON &&
+                            relief[0] == 'q' && relief[1] == 't';
+            int pad_w = obj->gui_kind == PY_TK_BUTTON
+                            ? (qt_button ? 16 : 28) : 8;
+            int pad_h = obj->gui_kind == PY_TK_BUTTON ? 8 : 0;
             w = (chars > 0 ? chars * SAGAMI_FONT_ADVANCE : tw) + pad_w;
             h = (obj->gui_kind == PY_TK_LABEL && lines > 0
                      ? lines * SAGAMI_FONT_HEIGHT : th) + pad_h;
@@ -984,7 +998,8 @@ static void py_tk_req_size(struct PyObj* obj, int* width, int* height) {
                     h = ih + th + pad_h + 4;
                 }
             }
-            if (obj->gui_kind == PY_TK_BUTTON && h < 30) h = 30;
+            if (obj->gui_kind == PY_TK_BUTTON && h < 25) h = 25;
+            if (qt_button && w < 80) w = 80;
             break;
         }
         case PY_TK_SCROLLBAR: {
@@ -1003,7 +1018,7 @@ static void py_tk_req_size(struct PyObj* obj, int* width, int* height) {
         case PY_TK_ENTRY: {
             int chars = py_tk_opt_int(obj, "width", 20);
             w = chars * SAGAMI_FONT_ADVANCE + 14;
-            h = 28;
+            h = 25; // real QLineEdit/QComboBox hint height
             break;
         }
         case PY_TK_TEXT: {
@@ -1016,8 +1031,8 @@ static void py_tk_req_size(struct PyObj* obj, int* width, int* height) {
         case PY_TK_CHECK:
         case PY_TK_RADIO:
             w = tw + 30;
-            h = th + 10;
-            if (h < 26) h = 26;
+            h = th + 5;
+            if (h < 22) h = 22; // real QCheckBox hint height
             break;
         case PY_TK_SCALE: {
             int length = py_tk_opt_int(obj, "length", 160);

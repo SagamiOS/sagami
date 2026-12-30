@@ -1195,8 +1195,9 @@ static struct PyNode* py_parse_suite(struct PyParser* p) {
         struct PyNode* block = py_node_new(PY_NODE_BLOCK, py_peek(p)->line);
         while (py_peek(p)->kind != PY_TOK_DEDENT &&
                py_peek(p)->kind != PY_TOK_EOF) {
-            if (py_peek(p)->kind == PY_TOK_NEWLINE) {
-                py_advance(p);
+            if (py_peek(p)->kind == PY_TOK_NEWLINE ||
+                py_accept_op(p, ";")) {
+                if (py_peek(p)->kind == PY_TOK_NEWLINE) py_advance(p);
                 continue;
             }
             struct PyNode* stmt = py_parse_statement(p);
@@ -1207,9 +1208,13 @@ static struct PyNode* py_parse_suite(struct PyParser* p) {
         return block;
     }
     struct PyNode* block = py_node_new(PY_NODE_BLOCK, py_peek(p)->line);
-    struct PyNode* stmt = py_parse_statement(p);
-    if (stmt == PY_NONE) return PY_NONE;
-    py_node_add(block, stmt);
+    for (;;) {
+        struct PyNode* stmt = py_parse_statement(p);
+        if (stmt == PY_NONE) return PY_NONE;
+        py_node_add(block, stmt);
+        if (!py_accept_op(p, ";")) break;
+        if (py_peek(p)->kind == PY_TOK_NEWLINE) break;
+    }
     return block;
 }
 
@@ -1479,7 +1484,8 @@ static struct PyNode* py_parse_statement(struct PyParser* p) {
     if (py_peek(p)->kind == PY_TOK_NEWLINE) {
         py_advance(p);
     } else if (py_peek(p)->kind != PY_TOK_EOF &&
-               py_peek(p)->kind != PY_TOK_DEDENT) {
+               py_peek(p)->kind != PY_TOK_DEDENT &&
+               !py_at_op(p, ";")) {
         py_syntax_error(p, "invalid syntax");
         return PY_NONE;
     }
@@ -1496,8 +1502,11 @@ static struct PyNode* py_parse_module(const char* source) {
     parser.pos = 0;
     struct PyNode* block = py_node_new(PY_NODE_BLOCK, 1);
     while (py_peek(&parser)->kind != PY_TOK_EOF) {
-        if (py_peek(&parser)->kind == PY_TOK_NEWLINE) {
-            py_advance(&parser);
+        if (py_peek(&parser)->kind == PY_TOK_NEWLINE ||
+            py_accept_op(&parser, ";")) {
+            if (py_peek(&parser)->kind == PY_TOK_NEWLINE) {
+                py_advance(&parser);
+            }
             continue;
         }
         struct PyNode* stmt = py_parse_statement(&parser);
