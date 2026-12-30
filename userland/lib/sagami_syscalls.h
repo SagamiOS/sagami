@@ -150,3 +150,7 @@ static inline int sagami_getuid(void) {
 static inline int sagami_getgid(void) {
     return (int)sagami_syscall3(31, 0, 0, 0);
 }
+
+static inline int sagami_yield(void) {
+    return (int)sagami_syscall3(32, 0, 0, 0);
+}

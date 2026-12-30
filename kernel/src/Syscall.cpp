@@ -390,6 +390,17 @@ uintptr_t sysGetUid(SyscallRegisters&) { return 0; }
 
 uintptr_t sysGetGid(SyscallRegisters&) { return 0; }
 
+
+uintptr_t sysYield(SyscallRegisters&) {
+    // Hand the rest of this tick to another task: enable interrupts
+    // and halt until the next timer tick reschedules.
+    const uint64_t start = timerTicks();
+    asm volatile("sti");
+    while (timerTicks() == start) asm volatile("hlt");
+    asm volatile("cli");
+    return 0;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -463,6 +474,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Yield)] = sysYield;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetGid)] = sysGetGid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetUid)] = sysGetUid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Access)] = sysAccess;
