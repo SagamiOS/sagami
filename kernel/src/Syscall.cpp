@@ -401,6 +401,24 @@ uintptr_t sysYield(SyscallRegisters&) {
     return 0;
 }
 
+
+uintptr_t sysGetRandom(SyscallRegisters& registers) {
+    if (registers.r10 > 4096) return static_cast<uintptr_t>(-22);
+    const uint32_t length = static_cast<uint32_t>(registers.r10);
+    static uint64_t state = 0;
+    if (state == 0) {
+        const DateTime now = readRtcDateTime();
+        state = timerTicks() ^ (static_cast<uint64_t>(now.second) << 32) ^
+                (static_cast<uint64_t>(now.minute) << 16) ^ 0x9E3779B97F4A7C15ull;
+    }
+    for (uint32_t i = 0; i < length; ++i) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        g_io_buffer[i] = static_cast<char>(state >> 32);
+    }
+    if (!copyToUser(registers.rbx, g_io_buffer, length)) return static_cast<uintptr_t>(-14);
+    return length;
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -474,6 +492,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::GetRandom)] = sysGetRandom;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Yield)] = sysYield;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetGid)] = sysGetGid;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetUid)] = sysGetUid;
