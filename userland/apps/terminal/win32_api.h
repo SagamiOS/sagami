@@ -6,7 +6,9 @@
 // WM_SHOWWINDOW, WM_ACTIVATE, WM_PAINT, WM_COMMAND (controls),
 // WM_LBUTTONDOWN/UP/DBLCLK, WM_RBUTTONDOWN/UP, WM_MOUSEMOVE,
 // WM_KEYDOWN/WM_CHAR/WM_KEYUP, WM_TIMER, WM_SYSCOMMAND, WM_CLOSE,
-// WM_COMMAND (menu selection), WM_INITMENUPOPUP, WM_MENUSELECT,
+// WM_COMMAND/WM_MENUCOMMAND (menu selection), WM_INITMENU,
+// WM_INITMENUPOPUP, WM_UNINITMENUPOPUP, WM_MENUSELECT, WM_MENUCHAR,
+// WM_ENTERMENULOOP/WM_EXITMENULOOP, WM_CONTEXTMENU, WM_CANCELMODE,
 // WM_DESTROY, WM_SETFOCUS/WM_KILLFOCUS, WM_GETMINMAXINFO.
 // WM_CTLCOLOR* is not sent (controls use the system colours),
 // WM_ERASEBKGND is answered by the background fill in BeginPaint,
@@ -52,6 +54,10 @@ typedef w32_i64 (*W32WndProc)(void*, w32_u32, w32_u64, w32_i64)
 #define WM_ENTERMENULOOP 0x0211
 #define WM_EXITMENULOOP 0x0212
 #define WM_CONTEXTMENU 0x007B
+#define WM_CANCELMODE 0x001F
+#define WM_UNINITMENUPOPUP 0x0125
+#define WM_MENUCOMMAND 0x0126
+#define WM_MENURBUTTONUP 0x0122
 #define WM_HSCROLL 0x0114
 #define WM_VSCROLL 0x0115
 #define WM_MOUSEMOVE 0x0200
@@ -98,6 +104,7 @@ struct W32Timer {
 #define W32_MAX_TIMERS 16
 static struct W32Timer w32_timers[W32_MAX_TIMERS];
 static int w32_capture_index = -1;
+static int w32_menu_right_press_window = -1; // RBUTTONDOWN target
 // Caption/resize drag in progress (system modal loop, like Windows:
 // the program gets WM_MOVE/WM_SIZE but no mouse messages).
 static int w32_drag_window = -1;
@@ -134,6 +141,8 @@ static int w32_queue_pop(struct W32Msg* out) {
 
 static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
                         w32_i64 lparam);
+static void w32_menu_dismiss(int cancel_mode);
+static int w32_menu_is_active(void);
 static void w32_invalidate(int index) {
     struct W32Window* win = w32_win(index);
     if (win) win->needs_paint = 1;
@@ -477,7 +486,8 @@ static void w32_sync_state_style(struct W32Window* win) {
 static void w32_minimize_window(int index) {
     struct W32Window* win = w32_win(index);
     if (!win || win->parent >= 0 || win->minimized) return;
-    if (w32_menu_owner == index) w32_menu_close();
+    if (w32_menu_owner == index) w32_menu_dismiss(1);
+    if (!w32_win(index)) return; // handler destroyed it
     int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
     w32_save_restore_rect(win);
     win->minimized_from_maximized = win->maximized;
@@ -665,6 +675,8 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
         for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
             w32_menu_items[i].used = 0;
         w32_menu_close();
+        w32_menu_loop_active = 0;
+        w32_menu_right_press_window = -1;
         w32_menu_owner = -1;
         w32_menu_hover_bar_window = -1;
         w32_menu_hover_bar_pos = -1;
@@ -831,7 +843,11 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
     int was_active = index == w32_top_index;
-    if (w32_menu_owner == index) w32_menu_close();
+    if (w32_menu_owner == index) w32_menu_dismiss(0);
+    if (!w32_win(index)) return 1; // handler destroyed it
+    if (w32_capture_index == index) w32_capture_index = -1;
+    if (w32_menu_right_press_window == index)
+        w32_menu_right_press_window = -1;
     if (w32_menu_hover_bar_window == index) {
         w32_menu_hover_bar_window = -1;
         w32_menu_hover_bar_pos = -1;
@@ -872,6 +888,8 @@ static W32_API int w32_ShowWindow(void* hwnd, int cmd) {
     }
     switch (cmd) {
     case 0: // SW_HIDE
+        if (w32_menu_owner == index) w32_menu_dismiss(1);
+        if (!w32_win(index)) return was_visible;
         if (win->visible) {
             win->visible = 0;
             w32_send(index, WM_SHOWWINDOW, 0, 0);
@@ -1157,6 +1175,11 @@ static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
 static W32_API int w32_EnableWindow(void* hwnd, int enable) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
     if (!win) return 0;
+    // Disabling the menu owner cancels menu mode (WM_CANCELMODE).
+    if (!enable && w32_menu_owner == w32_index_of(hwnd)) {
+        w32_menu_dismiss(1);
+        if (!w32_win(w32_index_of(hwnd))) return 0;
+    }
     int was = win->enabled;
     win->enabled = enable != 0;
     w32_invalidate(w32_top_ancestor(w32_index_of(hwnd)));
@@ -1888,6 +1911,29 @@ static W32_API w32_i64 w32_DefWindowProcA(void* hwnd, w32_u32 message,
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_CANCELMODE:
+        // DefWindowProc cancels menu processing and releases capture.
+        if (w32_menu_owner == index) w32_menu_dismiss(0);
+        if (w32_capture_index == index) w32_capture_index = -1;
+        if (w32_drag_window == index) w32_drag_window = -1;
+        return 0;
+    case WM_RBUTTONUP: {
+        // DefWindowProc turns a right-button release into
+        // WM_CONTEXTMENU (screen coordinates), delivered to the
+        // parent when the click landed on a child window. An app
+        // that handles WM_RBUTTONUP itself and does not call
+        // DefWindowProc therefore gets no WM_CONTEXTMENU, as on
+        // Windows.
+        int ox, oy;
+        w32_window_client_origin(index, &ox, &oy);
+        int sx = ox + (short)(lparam & 0xFFFF);
+        int sy = oy + (short)((lparam >> 16) & 0xFFFF);
+        int target = win->parent >= 0 ? win->parent : index;
+        w32_post(target, WM_CONTEXTMENU,
+                 (w32_u64)(unsigned long)w32_hwnd_of(index),
+                 (w32_i64)(((sy & 0xFFFF) << 16) | (sx & 0xFFFF)));
+        return 0;
+    }
     case WM_SYSCOMMAND:
         switch (wparam & 0xFFF0) {
         case 0xF020: // SC_MINIMIZE
@@ -2152,68 +2198,313 @@ static void w32_client_point(int index, int fx, int fy, int* cx,
 // Escape) to close; hovering another bar item switches, hovering a
 // submenu item opens it. Selection happens on button release over
 // an enabled leaf item, so press-drag-release works like Windows.
+//
+// Message order follows Windows: WM_ENTERMENULOOP, WM_INITMENU,
+// WM_MENUSELECT (title), WM_INITMENUPOPUP (before the popup is
+// sized/shown, so the handler can still change its items), then on
+// close WM_UNINITMENUPOPUP per popup (deepest first),
+// WM_MENUSELECT with wParam 0xFFFF0000, WM_EXITMENULOOP, and only
+// then WM_COMMAND (posted) or WM_MENUCOMMAND (sent, for menus with
+// MNS_NOTIFYBYPOS). TPM_NONOTIFY suppresses all of those
+// notifications and the command; TPM_RETURNCMD returns the id
+// instead of sending a command. TPM_LEFTBUTTON (0) selects with
+// the left button only (a right click cancels); TPM_RIGHTBUTTON
+// also selects on right-button release. TPM_HORIZONTAL (0) and
+// TPM_VERTICAL only choose which alignment is accommodated first
+// around an excluded rectangle; TrackPopupMenuEx's rectangle is
+// not passed through yet (win32_misc.h), so they have no effect
+// here. TPM_RECURSE (a second TrackPopupMenu while one is already
+// displayed) likewise needs a saved-state stack in the
+// TrackPopupMenu loop itself; right-clicking a bar-menu item does
+// deliver WM_MENURBUTTONUP, but a recursive call replaces the
+// outer menu instead of nesting inside it.
+
+#define W32_TPM_RECURSE 0x0001u
+#define W32_TPM_RIGHTBUTTON 0x0002u
+#define W32_TPM_VERTICAL 0x0040u
+#define W32_TPM_NONOTIFY 0x0080u
+#define W32_TPM_RETURNCMD 0x0100u
+#define W32_MNS_NOTIFYBYPOS 0x08000000u
+#define W32_MF_MOUSESELECT 0x8000u
+
+static int w32_menu_valid(int menu) {
+    return menu >= 0 && menu < W32_MAX_MENUS && w32_menus[menu].used;
+}
+static int w32_menu_is_active(void) {
+    return w32_menu_depth > 0 || w32_menu_track ||
+           w32_menu_kbd_bar >= 0 || w32_menu_loop_active;
+}
+static int w32_menu_notify_allowed(void) {
+    return !(w32_menu_track &&
+             (w32_menu_track_flags & W32_TPM_NONOTIFY));
+}
+// Popups that received WM_INITMENUPOPUP and still owe a matching
+// WM_UNINITMENUPOPUP, by level. The HMENU value is kept so the
+// message can still be sent after DestroyMenu.
+static int w32_menu_notified[W32_MENU_MAX_DEPTH];
+static int w32_menu_notified_count;
+static int w32_menu_notified_owner = -2;
+static int w32_menu_loop_track;   // wParam for WM_EXITMENULOOP
+static int w32_menu_loop_notify = 1;
+static int w32_menu_swallow_left_up;
+static int w32_menu_swallow_right_up;
+static int w32_menu_right_armed; // 1 = tracked item, 2 = bar item
 
 static int w32_menu_last_select_menu = -1;
 static int w32_menu_last_select_pos = -1;
-static void w32_menu_notify_select(int menu, int pos) {
+// WM_MENUSELECT for `pos` in `menu`, or the "no selection" form
+// (menu < 0): wParam 0xFFFF0000, lParam NULL. For a popup item
+// the low word is its position, otherwise the command id; the
+// high word carries MF_* flags plus MF_HILITE (and
+// MF_MOUSESELECT when the pointer made the selection).
+static void w32_menu_notify_select(int menu, int pos, int mouse) {
     if (menu == w32_menu_last_select_menu &&
         pos == w32_menu_last_select_pos)
         return;
     w32_menu_last_select_menu = menu;
     w32_menu_last_select_pos = pos;
     if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return;
-    int at = pos >= 0 ? w32_menu_item_at(menu, pos) : -1;
-    w32_u64 wparam = 0xFFFF; // no item
-    if (at >= 0) {
-        struct W32MenuItem* item = &w32_menu_items[at];
-        wparam = (item->id & 0xFFFF) | ((w32_u64)item->flags << 16);
+    if (!w32_menu_notify_allowed()) return;
+    if (menu < 0 || pos < 0) {
+        w32_send(w32_menu_owner, WM_MENUSELECT, 0xFFFF0000u, 0);
+        return;
     }
-    w32_send(w32_menu_owner, WM_MENUSELECT, wparam,
+    int at = w32_menu_item_at(menu, pos);
+    if (at < 0) return;
+    struct W32MenuItem* item = &w32_menu_items[at];
+    w32_u32 flags = (item->flags & 0xFFFFu) | W32_MF_HILITE;
+    if (item->submenu >= 0) flags |= W32_MF_POPUP;
+    if (mouse) flags |= W32_MF_MOUSESELECT;
+    w32_u64 low = item->submenu >= 0 ? (w32_u64)pos
+                                     : (item->id & 0xFFFF);
+    w32_send(w32_menu_owner, WM_MENUSELECT,
+             low | ((w32_u64)flags << 16),
              (w32_i64)(unsigned long)w32_hmenu_of(menu));
 }
-static void w32_menu_notify_popup(int menu, int pos) {
-    if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return;
-    w32_send(w32_menu_owner, WM_INITMENUPOPUP,
-             (w32_u64)(unsigned long)w32_hmenu_of(menu), pos);
+// Send WM_UNINITMENUPOPUP for every notified level >= `level`,
+// deepest first, and forget them.
+static void w32_menu_uninit_from(int level) {
+    while (w32_menu_notified_count > level) {
+        int menu = w32_menu_notified[--w32_menu_notified_count];
+        if (menu < 0) continue;
+        if (w32_menu_notified_owner != w32_menu_owner) continue;
+        if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) continue;
+        if (!w32_menu_notify_allowed()) continue;
+        w32_send(w32_menu_owner, WM_UNINITMENUPOPUP,
+                 (w32_u64)(unsigned long)w32_hmenu_of(menu), 0);
+    }
 }
-// Open the popup under bar item `pos` of `window` (leaf items just
-// close any popup; selection is on release).
+// Collapse the open chain to `depth` levels, notifying as above.
+static void w32_menu_pop_to(int depth) {
+    if (depth < 0) depth = 0;
+    w32_menu_uninit_from(depth);
+    if (w32_menu_depth > depth) w32_menu_depth = depth;
+    if (depth == 0) w32_menu_bar_pos = -1;
+    w32_refit_frame();
+}
+// WM_INITMENUPOPUP for a popup about to open at `level`; sent
+// before it is sized or shown so the handler can add, remove or
+// enable items and have that reflected in the popup. Returns 0
+// when the handler destroyed the menu/owner or ended the menu,
+// in which case the caller must not open anything.
+static int w32_menu_notify_popup_at(int level, int menu, int pos) {
+    if (!w32_menu_valid(menu)) return 0;
+    if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return 0;
+    if (!w32_menu_notify_allowed()) return 1; // TPM_NONOTIFY
+    if (w32_menu_notified_owner != w32_menu_owner) {
+        w32_menu_notified_count = 0;
+        w32_menu_notified_owner = w32_menu_owner;
+    }
+    w32_menu_uninit_from(level); // replacing a popup at this level
+    while (w32_menu_notified_count < level)
+        w32_menu_notified[w32_menu_notified_count++] = -1;
+    w32_menu_notified[level] = menu;
+    w32_menu_notified_count = level + 1;
+    w32_send(w32_menu_owner, WM_INITMENUPOPUP,
+             (w32_u64)(unsigned long)w32_hmenu_of(menu),
+             pos & 0xFFFF); // high word: MF_SYSMENU, never here
+    return w32_menu_valid(menu) && w32_win(w32_menu_owner) &&
+           w32_menu_loop_active;
+}
+// TrackPopupMenu's top-level popup (win32_misc.h opens the level,
+// then calls this): same notification, plus ending the tracked
+// loop cleanly if the handler destroyed the menu or the owner.
+static void w32_menu_notify_popup(int menu, int pos) {
+    if (!w32_menu_track || w32_menu_track_done ||
+        w32_menu_depth == 0 || w32_menu_levels[0].menu != menu ||
+        !w32_menu_notify_popup_at(0, menu, pos)) {
+        if (w32_menu_track && !w32_menu_track_done)
+            w32_menu_dismiss(0);
+        return;
+    }
+    // The handler may have changed the items: resize in place.
+    int x = w32_menu_levels[0].x, y = w32_menu_levels[0].y;
+    w32_menu_open_level(0, menu, x, y);
+}
 static void w32_menu_loop_begin(int track) {
     if (w32_menu_loop_active) return;
     w32_menu_loop_active = 1;
-    if (w32_menu_owner >= 0 && w32_win(w32_menu_owner)) {
-        w32_send(w32_menu_owner, WM_INITMENU,
-                 (w32_u64)(unsigned long)
-                     w32_win(w32_menu_owner)->menu,
-                 0);
-        w32_send(w32_menu_owner, WM_ENTERMENULOOP, track ? 1 : 0, 0);
+    w32_menu_loop_track = track != 0;
+    w32_menu_loop_notify = w32_menu_notify_allowed();
+    w32_menu_last_select_menu = -1;
+    w32_menu_last_select_pos = -1;
+    if (w32_menu_notified_owner != w32_menu_owner)
+        w32_menu_notified_count = 0;
+    if (w32_menu_owner < 0 || !w32_win(w32_menu_owner)) return;
+    // Menu mode takes mouse capture; the previous holder is told.
+    int old_capture = w32_capture_index;
+    w32_capture_index = w32_menu_owner;
+    if (old_capture >= 0 && old_capture != w32_menu_owner &&
+        w32_win(old_capture)) {
+        w32_send(old_capture, WM_CAPTURECHANGED, 0,
+                 (w32_i64)(unsigned long)w32_hwnd_of(w32_menu_owner));
     }
+    if (!w32_menu_loop_notify) return;
+    w32_send(w32_menu_owner, WM_ENTERMENULOOP, track ? 1 : 0, 0);
+    if (!w32_win(w32_menu_owner)) return;
+    void* menu = track && w32_menu_depth > 0
+                     ? w32_hmenu_of(w32_menu_levels[0].menu)
+                     : w32_win(w32_menu_owner)->menu;
+    if (menu)
+        w32_send(w32_menu_owner, WM_INITMENU,
+                 (w32_u64)(unsigned long)menu, 0);
 }
 static void w32_menu_loop_end(void) {
-    if (!w32_menu_loop_active) return;
+    int was_active = w32_menu_loop_active;
+    if (!was_active && w32_menu_depth == 0 &&
+        w32_menu_notified_count == 0)
+        return;
     w32_menu_loop_active = 0;
-    if (w32_menu_owner >= 0 && w32_win(w32_menu_owner))
-        w32_send(w32_menu_owner, WM_EXITMENULOOP,
-                 w32_menu_track ? 1 : 0, 0);
+    int owner = w32_menu_owner;
+    int notify = was_active ? w32_menu_loop_notify
+                            : w32_menu_notify_allowed();
+    // The popups are gone before WM_UNINITMENUPOPUP, as on Windows.
+    w32_menu_depth = 0;
+    w32_menu_bar_pos = -1;
+    w32_menu_kbd_bar = -1;
+    w32_menu_press = 0;
+    w32_menu_right_armed = 0;
+    if (w32_capture_index == owner && owner >= 0) {
+        w32_capture_index = -1;
+        if (w32_win(owner))
+            w32_send(owner, WM_CAPTURECHANGED, 0, 0);
+    }
+    if (notify) {
+        w32_menu_uninit_from(0);
+        w32_menu_notify_select(-1, -1, 0);
+    } else {
+        w32_menu_notified_count = 0;
+        w32_menu_last_select_menu = -1;
+        w32_menu_last_select_pos = -1;
+    }
+    if (was_active && notify && owner >= 0 && w32_win(owner))
+        w32_send(owner, WM_EXITMENULOOP,
+                 w32_menu_loop_track ? 1 : 0, 0);
+    w32_menu_loop_track = 0;
+    w32_menu_loop_notify = 1;
 }
-static void w32_menu_open_bar(int window, int pos) {
+// Close the menu without a choice. With `cancel_mode`, the owner
+// first receives WM_CANCELMODE (the system-initiated cancel:
+// minimize, hide, disable, a modal dialog appearing); the menu
+// is dismissed either way, even if the handler does not pass the
+// message to DefWindowProc.
+static void w32_menu_dismiss(int cancel_mode) {
+    if (!w32_menu_is_active()) return;
+    int owner = w32_menu_owner;
+    if (cancel_mode && owner >= 0 && w32_win(owner) &&
+        w32_menu_notify_allowed()) {
+        w32_send(owner, WM_CANCELMODE, 0, 0);
+        if (!w32_menu_is_active()) return; // handler dismissed it
+    }
+    w32_menu_loop_end();
+    w32_menu_close();
+    if (w32_menu_track) {
+        w32_menu_track_result = 0;
+        w32_menu_track_done = 1;
+    }
+    w32_refit_frame();
+}
+// Reconcile state the menu APIs in win32_misc.h can change behind
+// our back: DestroyMenu/SetMenu close the chain without ending
+// the loop, and destroying the tracked menu or its owner must
+// still let TrackPopupMenu return instead of spinning.
+static void w32_menu_reconcile(void) {
+    if (w32_menu_notified_owner != w32_menu_owner)
+        w32_menu_notified_count = 0;
+    if (w32_menu_depth > 0) {
+        int bad = w32_menu_owner < 0 || !w32_win(w32_menu_owner);
+        for (int i = 0; i < w32_menu_depth && !bad; ++i)
+            bad = !w32_menu_valid(w32_menu_levels[i].menu);
+        if (bad) {
+            w32_menu_dismiss(0);
+            return;
+        }
+        for (int i = 0; i < w32_menu_notified_count &&
+                        i < w32_menu_depth; ++i) {
+            if (w32_menu_notified[i] >= 0 &&
+                w32_menu_notified[i] != w32_menu_levels[i].menu) {
+                w32_menu_uninit_from(i);
+                break;
+            }
+        }
+        if (w32_menu_notified_count > w32_menu_depth)
+            w32_menu_uninit_from(w32_menu_depth);
+    } else if (w32_menu_track) {
+        w32_menu_dismiss(0); // tracked menu/owner destroyed
+    } else if (w32_menu_loop_active && w32_menu_kbd_bar < 0 &&
+               w32_menu_bar_pos < 0) {
+        w32_menu_loop_end(); // chain closed by DestroyMenu/SetMenu
+        w32_menu_close();
+    }
+}
+// Open the popup under bar item `pos` of `window`. A leaf or
+// disabled title just closes any popup and stays selected;
+// selection is on release (mouse) or Enter (keyboard).
+static void w32_menu_open_bar(int window, int pos, int mouse) {
     struct W32Window* win = w32_win(window);
     if (!win) return;
     int menu = w32_menu_index_of(win->menu);
     int at = menu >= 0 ? w32_menu_item_at(menu, pos) : -1;
     if (at < 0) return;
-    struct W32MenuItem* item = &w32_menu_items[at];
     w32_menu_owner = window;
-    if (item->submenu < 0 || !w32_menu_item_enabled(item)) {
-        w32_menu_close();
+    w32_menu_loop_begin(0);
+    // WM_INITMENU may have rebuilt the bar: look the item up again.
+    win = w32_win(window);
+    menu = win ? w32_menu_index_of(win->menu) : -1;
+    at = menu >= 0 ? w32_menu_item_at(menu, pos) : -1;
+    if (at < 0 || !w32_menu_loop_active) {
+        w32_menu_dismiss(0);
         return;
     }
+    struct W32MenuItem* item = &w32_menu_items[at];
+    int submenu = item->submenu;
+    w32_menu_notify_select(menu, pos, mouse);
+    if (!w32_win(window) || !w32_menu_loop_active) {
+        w32_menu_dismiss(0);
+        return;
+    }
+    if (submenu < 0 || !w32_menu_valid(submenu) ||
+        !w32_menu_item_enabled(item)) {
+        w32_menu_pop_to(0);
+        w32_menu_bar_pos = pos;
+        return;
+    }
+    if (w32_menu_depth > 0 && w32_menu_bar_pos == pos &&
+        w32_menu_levels[0].menu == submenu) {
+        return; // already open
+    }
+    if (!w32_menu_notify_popup_at(0, submenu, pos)) {
+        if (w32_menu_loop_active) w32_menu_dismiss(0);
+        return;
+    }
+    win = w32_win(window);
     int x, y, w, h;
-    if (!w32_menu_bar_item_rect(win, pos, &x, &y, &w, &h)) return;
-    w32_menu_loop_begin(0);
+    if (!win || !w32_menu_bar_item_rect(win, pos, &x, &y, &w, &h)) {
+        w32_menu_dismiss(0);
+        return;
+    }
     w32_menu_bar_pos = pos;
-    w32_menu_open_level(0, item->submenu, x, y + h - 1);
-    w32_menu_notify_popup(item->submenu, pos);
+    w32_menu_open_level(0, submenu, x, y + h - 1);
     w32_refit_frame();
 }
 // Track hover inside the open chain; opens/closes submenus and
@@ -2228,80 +2519,116 @@ static int w32_menu_hover(int fx, int fy, struct W32Hit* hit) {
         w32_menu_hover_bar_pos = bar_pos;
         changed = 1;
     }
-    if (w32_menu_depth > 0 && !w32_menu_track &&
+    if (w32_menu_is_active() && !w32_menu_track &&
         hit->kind == W32_HIT_MENUBAR && bar_pos >= 0 &&
         hit->window == w32_menu_owner && bar_pos != w32_menu_bar_pos) {
-        w32_menu_open_bar(hit->window, bar_pos);
-        changed = 1;
+        w32_menu_open_bar(hit->window, bar_pos, 1);
+        return 1;
     }
     int pos;
     int level = w32_menu_popup_hit(fx, fy, &pos);
-    if (level >= 0) {
+    if (level < 0) {
+        // Pointer left the popups: clear the selection (the chain
+        // itself stays open until a click, Escape or a new title).
         for (int i = 0; i < w32_menu_depth; ++i) {
-            int want = i == level ? pos : w32_menu_levels[i].hover;
-            if (i > level) want = -1;
-            if (w32_menu_levels[i].hover != want) {
-                w32_menu_levels[i].hover = want;
+            if (w32_menu_levels[i].hover != -1) {
+                w32_menu_levels[i].hover = -1;
                 changed = 1;
             }
         }
-        struct W32MenuItem* item = w32_menu_level_item(level, pos);
-        if (item && item->submenu >= 0 &&
-            w32_menu_item_enabled(item)) {
-            if (w32_menu_depth == level + 1 ||
-                w32_menu_levels[level + 1].menu != item->submenu) {
-                int x, y, w, h;
-                if (w32_menu_level_item_rect(level, pos, &x, &y, &w,
-                                             &h)) {
-                    int px = w32_menu_levels[level].x +
-                             w32_menu_levels[level].w - 3;
-                    int pw, ph;
-                    w32_menu_popup_size(item->submenu, &pw, &ph);
-                    if (w32_frame_open &&
-                        px + pw > (int)w32_frame.width)
-                        px = w32_menu_levels[level].x - pw + 3;
-                    w32_menu_open_level(level + 1, item->submenu, px, y);
-                    w32_menu_notify_popup(item->submenu, pos);
-                    w32_refit_frame();
-                    changed = 1;
-                }
-            }
-        } else if (w32_menu_depth > level + 1) {
-            w32_menu_depth = level + 1;
-            w32_refit_frame();
+        if (w32_menu_depth > 0 && hit->kind != W32_HIT_MENUBAR)
+            w32_menu_notify_select(-1, -1, 1);
+        return changed;
+    }
+    for (int i = 0; i < w32_menu_depth; ++i) {
+        int want = i == level ? pos : w32_menu_levels[i].hover;
+        if (i > level) want = -1;
+        if (w32_menu_levels[i].hover != want) {
+            w32_menu_levels[i].hover = want;
             changed = 1;
         }
-        if (pos >= 0)
-            w32_menu_notify_select(w32_menu_levels[level].menu, pos);
+    }
+    int menu = w32_menu_levels[level].menu;
+    struct W32MenuItem* item = w32_menu_level_item(level, pos);
+    if (pos >= 0) w32_menu_notify_select(menu, pos, 1);
+    else w32_menu_notify_select(-1, -1, 1);
+    // The handler may have destroyed the menu or ended the loop.
+    if (!w32_menu_is_active() || level >= w32_menu_depth ||
+        w32_menu_levels[level].menu != menu || !w32_menu_valid(menu) ||
+        w32_menu_owner < 0 || !w32_win(w32_menu_owner))
+        return 1;
+    item = w32_menu_level_item(level, pos);
+    if (item && item->submenu >= 0 && w32_menu_valid(item->submenu) &&
+        w32_menu_item_enabled(item)) {
+        if (w32_menu_depth == level + 1 ||
+            w32_menu_levels[level + 1].menu != item->submenu) {
+            int submenu = item->submenu;
+            if (!w32_menu_notify_popup_at(level + 1, submenu, pos)) {
+                if (w32_menu_loop_active) w32_menu_dismiss(0);
+                return 1;
+            }
+            int x, y, w, h;
+            if (level < w32_menu_depth &&
+                w32_menu_level_item_rect(level, pos, &x, &y, &w, &h)) {
+                int px = w32_menu_levels[level].x +
+                         w32_menu_levels[level].w - 3;
+                int pw, ph;
+                w32_menu_popup_size(submenu, &pw, &ph);
+                if (w32_frame_open && px + pw > (int)w32_frame.width)
+                    px = w32_menu_levels[level].x - pw + 3;
+                w32_menu_open_level(level + 1, submenu, px, y);
+                w32_refit_frame();
+                changed = 1;
+            }
+        }
+    } else if (w32_menu_depth > level + 1) {
+        w32_menu_pop_to(level + 1);
+        changed = 1;
     }
     return changed;
 }
-static void w32_menu_choose(struct W32MenuItem* item) {
+// Deliver a chosen leaf item. Everything needed is copied out
+// first: WM_UNINITMENUPOPUP/WM_EXITMENULOOP handlers may destroy
+// the menu or the owner before the command is delivered.
+static void w32_menu_choose(int menu, int pos,
+                            struct W32MenuItem* item) {
+    if (!item || !item->used || !w32_menu_valid(menu)) return;
     int owner = w32_menu_owner;
     w32_u64 id = item->id;
+    int by_pos = (w32_menus[menu].style & W32_MNS_NOTIFYBYPOS) != 0;
+    int track = w32_menu_track;
+    int notify = w32_menu_notify_allowed();
     w32_menu_loop_end();
     w32_menu_close();
-    w32_menu_last_select_menu = -1;
-    w32_menu_last_select_pos = -1;
-    if (w32_menu_track) {
+    if (track) {
         if (w32_menu_track_return) {
             w32_menu_track_result = (int)id;
-        } else if (owner >= 0) {
-            w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
+        } else if (notify && owner >= 0 && w32_win(owner)) {
+            if (by_pos) {
+                w32_send(owner, WM_MENUCOMMAND, (w32_u64)pos,
+                         (w32_i64)(unsigned long)w32_hmenu_of(menu));
+            } else {
+                w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
+            }
         }
         w32_menu_track_done = 1;
-    } else if (owner >= 0) {
-        // Repaint without the popup first: the handler may open a
-        // modal dialog over the current frame (MessageBox does).
         w32_refit_frame();
-        w32_invalidate_all_tops();
-        w32_present_full();
-        w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
         return;
     }
+    // Repaint without the popup first: the handler may open a
+    // modal dialog over the current frame (MessageBox does).
     w32_refit_frame();
+    w32_invalidate_all_tops();
+    w32_present_full();
+    if (owner < 0 || !w32_win(owner)) return;
+    if (by_pos) {
+        w32_send(owner, WM_MENUCOMMAND, (w32_u64)pos,
+                 (w32_i64)(unsigned long)w32_hmenu_of(menu));
+    } else {
+        w32_post(owner, WM_COMMAND, id & 0xFFFF, 0);
+    }
 }
-// Button press. Returns 1 when the menu system consumed it.
+// Left-button press. Returns 1 when the menu system consumed it.
 static int w32_menu_press_down(int fx, int fy, struct W32Hit* hit) {
     if (hit->kind == W32_HIT_MENUPOPUP) {
         w32_menu_press = 1;
@@ -2313,37 +2640,37 @@ static int w32_menu_press_down(int fx, int fy, struct W32Hit* hit) {
         if (hit->menu_pos >= 0 && w32_menu_depth > 0 &&
             w32_menu_owner == hit->window &&
             w32_menu_bar_pos == hit->menu_pos) {
-            w32_menu_loop_end();
-            w32_menu_close(); // second click toggles shut
-            w32_refit_frame();
+            w32_menu_dismiss(0); // second click toggles shut
+            w32_menu_swallow_left_up = 1;
         } else if (hit->menu_pos >= 0) {
-            w32_menu_owner = hit->window;
-            w32_menu_open_bar(hit->window, hit->menu_pos);
+            w32_menu_open_bar(hit->window, hit->menu_pos, 1);
             w32_menu_press = 1;
-        } else if (w32_menu_depth > 0) {
-            w32_menu_close();
-            w32_refit_frame();
+        } else if (w32_menu_is_active()) {
+            w32_menu_dismiss(0);
+            w32_menu_swallow_left_up = 1;
         }
         return 1;
     }
-    if (w32_menu_depth > 0 || w32_menu_track) {
-        // Click outside cancels; the click itself is swallowed
-        // (the target window still activates, like Windows).
-        w32_menu_loop_end();
-        w32_menu_close();
-        if (w32_menu_track) {
-            w32_menu_track_result = 0;
-            w32_menu_track_done = 1;
-        }
+    if (w32_menu_is_active()) {
+        // Click outside cancels; the click (press and release) is
+        // swallowed so the target window gets no stray button
+        // messages, but it still activates, like Windows.
+        w32_menu_dismiss(0);
+        w32_menu_swallow_left_up = 1;
         if (hit->window >= 0)
             w32_activate(w32_top_ancestor(hit->window));
-        w32_refit_frame();
         return 1;
     }
     return 0;
 }
-// Button release. Returns 1 when consumed by the menu system.
+// Left-button release. Returns 1 when consumed by the menu system.
 static int w32_menu_press_up(int fx, int fy, struct W32Hit* hit) {
+    (void)fx;
+    (void)fy;
+    if (w32_menu_swallow_left_up) {
+        w32_menu_swallow_left_up = 0;
+        return 1;
+    }
     if (!w32_menu_press) return 0;
     w32_menu_press = 0;
     if (hit->kind == W32_HIT_MENUPOPUP) {
@@ -2352,7 +2679,8 @@ static int w32_menu_press_up(int fx, int fy, struct W32Hit* hit) {
         if (item && item->submenu < 0 &&
             !(item->flags & W32_MF_SEPARATOR) &&
             w32_menu_item_enabled(item)) {
-            w32_menu_choose(item);
+            w32_menu_choose(w32_menu_levels[hit->menu_level].menu,
+                            hit->menu_pos, item);
         }
         return 1;
     }
@@ -2366,14 +2694,51 @@ static int w32_menu_press_up(int fx, int fy, struct W32Hit* hit) {
             if (item->submenu < 0 &&
                 !(item->flags & W32_MF_SEPARATOR) &&
                 w32_menu_item_enabled(item)) {
-                w32_menu_choose(item);
+                w32_menu_choose(menu, hit->menu_pos, item);
             }
         }
         return 1;
     }
-    (void)fx;
-    (void)fy;
     return 1; // released outside: popup stays open (click mode)
+}
+// Right-button press while a menu is open. On a tracked popup
+// item it arms selection when TPM_RIGHTBUTTON is set, on a
+// bar-menu item it arms WM_MENURBUTTONUP; anywhere else (or with
+// TPM_LEFTBUTTON) it cancels, swallowing the release so no
+// WM_RBUTTONUP/WM_CONTEXTMENU reaches the window underneath.
+static void w32_menu_right_down(int fx, int fy, struct W32Hit* hit) {
+    if (hit->kind == W32_HIT_MENUPOPUP &&
+        (!w32_menu_track ||
+         (w32_menu_track_flags & W32_TPM_RIGHTBUTTON))) {
+        w32_menu_right_armed = w32_menu_track ? 1 : 2;
+        w32_menu_hover(fx, fy, hit);
+        return;
+    }
+    w32_menu_dismiss(0);
+    w32_menu_swallow_right_up = 1;
+    if (hit->window >= 0)
+        w32_activate(w32_top_ancestor(hit->window));
+}
+static void w32_menu_right_up(struct W32Hit* hit) {
+    int armed = w32_menu_right_armed;
+    w32_menu_right_armed = 0;
+    if (!armed || hit->kind != W32_HIT_MENUPOPUP) return;
+    struct W32MenuItem* item =
+        w32_menu_level_item(hit->menu_level, hit->menu_pos);
+    if (!item) return;
+    int menu = w32_menu_levels[hit->menu_level].menu;
+    if (armed == 1) {
+        if (item->submenu < 0 &&
+            !(item->flags & W32_MF_SEPARATOR) &&
+            w32_menu_item_enabled(item)) {
+            w32_menu_choose(menu, hit->menu_pos, item);
+        }
+    } else if (w32_menu_owner >= 0 && w32_win(w32_menu_owner) &&
+               hit->menu_pos >= 0) {
+        w32_send(w32_menu_owner, WM_MENURBUTTONUP,
+                 (w32_u64)hit->menu_pos,
+                 (w32_i64)(unsigned long)w32_hmenu_of(menu));
+    }
 }
 
 
@@ -2384,6 +2749,9 @@ static int w32_menu_press_up(int fx, int fy, struct W32Hit* hit) {
 // F1..F12 = 113..124. The desktop delivers presses only, so Alt
 // is a tap that enters menu-bar keyboard mode (like F10); the
 // next key is then an access key or an arrow, as in Windows.
+// No shift state or Menu (Apps) key is delivered, so Shift+F10
+// cannot be told apart from F10 and does not send
+// WM_CONTEXTMENU with (-1, -1) yet.
 #define W32_KEY_TAB 105
 #define W32_KEY_ALT 106
 #define W32_KEY_HOME 107
@@ -2407,6 +2775,7 @@ static char w32_menu_mnemonic(const char* text) {
 // First selectable position in `menu` at/after `from` stepping
 // `dir` (+1/-1), wrapping; -1 when there is none.
 static int w32_menu_step(int menu, int from, int dir) {
+    if (!w32_menu_valid(menu)) return -1;
     int count = w32_menu_item_count(menu);
     for (int n = 0; n < count; ++n) {
         int pos = from + dir * n;
@@ -2418,29 +2787,39 @@ static int w32_menu_step(int menu, int from, int dir) {
     return -1;
 }
 static void w32_menu_kbd_hover(int level, int pos) {
+    if (level < 0 || level >= w32_menu_depth) return;
     w32_menu_levels[level].hover = pos;
     if (pos >= 0)
-        w32_menu_notify_select(w32_menu_levels[level].menu, pos);
+        w32_menu_notify_select(w32_menu_levels[level].menu, pos, 0);
 }
 // Open the submenu of the hovered item at `level`, if any.
 static int w32_menu_kbd_open_sub(int level) {
-    struct W32MenuItem* item =
-        w32_menu_level_item(level, w32_menu_levels[level].hover);
-    if (!item || item->submenu < 0 || !w32_menu_item_enabled(item))
+    if (level < 0 || level >= w32_menu_depth) return 0;
+    int parent_pos = w32_menu_levels[level].hover;
+    struct W32MenuItem* item = w32_menu_level_item(level, parent_pos);
+    if (!item || item->submenu < 0 ||
+        !w32_menu_valid(item->submenu) ||
+        !w32_menu_item_enabled(item))
         return 0;
+    int submenu = item->submenu;
+    if (w32_menu_depth > level + 1 &&
+        w32_menu_levels[level + 1].menu == submenu)
+        return 1; // already open
+    if (!w32_menu_notify_popup_at(level + 1, submenu, parent_pos)) {
+        if (w32_menu_loop_active) w32_menu_dismiss(0);
+        return 0;
+    }
     int x, y, w, h;
-    if (!w32_menu_level_item_rect(level, w32_menu_levels[level].hover,
-                                  &x, &y, &w, &h))
+    if (level >= w32_menu_depth ||
+        !w32_menu_level_item_rect(level, parent_pos, &x, &y, &w, &h))
         return 0;
     int px = w32_menu_levels[level].x + w32_menu_levels[level].w - 3;
     int pw, ph;
-    w32_menu_popup_size(item->submenu, &pw, &ph);
+    w32_menu_popup_size(submenu, &pw, &ph);
     if (w32_frame_open && px + pw > (int)w32_frame.width)
         px = w32_menu_levels[level].x - pw + 3;
-    int parent_pos = w32_menu_levels[level].hover;
-    w32_menu_open_level(level + 1, item->submenu, px, y);
-    w32_menu_notify_popup(item->submenu, parent_pos);
-    int first = w32_menu_step(item->submenu, 0, 1);
+    w32_menu_open_level(level + 1, submenu, px, y);
+    int first = w32_menu_step(submenu, 0, 1);
     if (first >= 0) w32_menu_kbd_hover(level + 1, first);
     w32_refit_frame();
     return 1;
@@ -2458,33 +2837,24 @@ static void w32_menu_kbd_bar_move(int dir) {
     if (pos < 0) return;
     int was_open = w32_menu_depth > 0;
     w32_menu_kbd_bar = pos;
-    w32_menu_notify_select(menu, pos);
     if (was_open) {
-        w32_menu_open_bar(w32_menu_owner, pos);
+        w32_menu_open_bar(w32_menu_owner, pos, 0);
         if (w32_menu_depth > 0) {
             int first = w32_menu_step(w32_menu_levels[0].menu, 0, 1);
             if (first >= 0) w32_menu_kbd_hover(0, first);
         }
+    } else {
+        w32_menu_notify_select(menu, pos, 0);
     }
     w32_refit_frame();
 }
-static void w32_menu_kbd_exit(void) {
-    w32_menu_loop_end();
-    w32_menu_close();
-    w32_menu_last_select_menu = -1;
-    w32_menu_last_select_pos = -1;
-    if (w32_menu_track) {
-        w32_menu_track_result = 0;
-        w32_menu_track_done = 1;
-    }
-    w32_refit_frame();
-}
+static void w32_menu_kbd_exit(void) { w32_menu_dismiss(0); }
 // Returns 1 when the menu system consumed the key.
 static int w32_menu_key(int code, char ch) {
-    int in_menu = w32_menu_depth > 0 || w32_menu_track ||
-                  w32_menu_kbd_bar >= 0;
+    int in_menu = w32_menu_is_active();
     if (!in_menu) {
         if (code != W32_KEY_ALT && code != W32_KEY_F10) return 0;
+        if (w32_drag_window >= 0) return 0; // not during a drag
         struct W32Window* win = w32_win(w32_top_index);
         if (!win || !w32_menu_bar_height(win)) return 0;
         int menu = w32_menu_index_of(win->menu);
@@ -2492,8 +2862,16 @@ static int w32_menu_key(int code, char ch) {
         if (first < 0) return 0;
         w32_menu_owner = w32_top_index;
         w32_menu_loop_begin(0);
+        // WM_INITMENU may have rebuilt or destroyed the bar.
+        win = w32_win(w32_menu_owner);
+        menu = win ? w32_menu_index_of(win->menu) : -1;
+        first = menu >= 0 ? w32_menu_step(menu, 0, 1) : -1;
+        if (first < 0 || !w32_menu_loop_active) {
+            w32_menu_dismiss(0);
+            return 1;
+        }
         w32_menu_kbd_bar = first;
-        w32_menu_notify_select(menu, first);
+        w32_menu_notify_select(menu, first, 0);
         return 1;
     }
     if (code == W32_KEY_ALT || code == W32_KEY_F10) {
@@ -2502,13 +2880,18 @@ static int w32_menu_key(int code, char ch) {
     }
     if (code == 10) { // Escape: one level, then the bar, then out
         if (w32_menu_depth > 1) {
-            w32_menu_depth--;
-            w32_refit_frame();
+            w32_menu_pop_to(w32_menu_depth - 1);
+            int lvl = w32_menu_depth - 1;
+            if (lvl >= 0 && w32_menu_levels[lvl].hover >= 0)
+                w32_menu_notify_select(w32_menu_levels[lvl].menu,
+                                       w32_menu_levels[lvl].hover, 0);
         } else if (w32_menu_depth == 1 && !w32_menu_track &&
                    w32_menu_kbd_bar >= 0) {
-            w32_menu_depth = 0;
-            w32_menu_bar_pos = -1;
-            w32_refit_frame();
+            w32_menu_pop_to(0);
+            struct W32Window* win = w32_win(w32_menu_owner);
+            int menu = win ? w32_menu_index_of(win->menu) : -1;
+            if (menu >= 0)
+                w32_menu_notify_select(menu, w32_menu_kbd_bar, 0);
         } else {
             w32_menu_kbd_exit();
         }
@@ -2520,7 +2903,7 @@ static int w32_menu_key(int code, char ch) {
             // Bar mode: Down opens the popup, Up opens it with the
             // last item selected, like Windows.
             if (w32_menu_kbd_bar < 0) return 1;
-            w32_menu_open_bar(w32_menu_owner, w32_menu_kbd_bar);
+            w32_menu_open_bar(w32_menu_owner, w32_menu_kbd_bar, 0);
             if (w32_menu_depth > 0) {
                 int menu = w32_menu_levels[0].menu;
                 int pos = code == 4
@@ -2560,8 +2943,12 @@ static int w32_menu_key(int code, char ch) {
                 if (!w32_menu_kbd_open_sub(level) && !w32_menu_track)
                     w32_menu_kbd_bar_move(1);
             } else {
-                w32_menu_depth = level;
-                w32_refit_frame();
+                w32_menu_pop_to(level);
+                int lvl = level - 1;
+                if (lvl >= 0 && w32_menu_levels[lvl].hover >= 0)
+                    w32_menu_notify_select(
+                        w32_menu_levels[lvl].menu,
+                        w32_menu_levels[lvl].hover, 0);
             }
             return 1;
         }
@@ -2586,7 +2973,7 @@ static int w32_menu_key(int code, char ch) {
                     struct W32MenuItem* item = &w32_menu_items[at];
                     if (item->submenu >= 0) {
                         w32_menu_open_bar(w32_menu_owner,
-                                          w32_menu_kbd_bar);
+                                          w32_menu_kbd_bar, 0);
                         if (w32_menu_depth > 0) {
                             int first = w32_menu_step(
                                 w32_menu_levels[0].menu, 0, 1);
@@ -2595,19 +2982,19 @@ static int w32_menu_key(int code, char ch) {
                         w32_refit_frame();
                     } else if (w32_menu_item_enabled(item) &&
                                w32_menu_selectable(item)) {
-                        w32_menu_choose(item);
+                        w32_menu_choose(menu, w32_menu_kbd_bar, item);
                     }
                 }
             }
             return 1;
         }
-        struct W32MenuItem* item =
-            w32_menu_level_item(level, w32_menu_levels[level].hover);
+        int hover = w32_menu_levels[level].hover;
+        struct W32MenuItem* item = w32_menu_level_item(level, hover);
         if (item && item->submenu >= 0) {
             w32_menu_kbd_open_sub(level);
         } else if (item && w32_menu_item_enabled(item) &&
                    w32_menu_selectable(item)) {
-            w32_menu_choose(item);
+            w32_menu_choose(w32_menu_levels[level].menu, hover, item);
         }
         return 1;
     }
@@ -2643,7 +3030,7 @@ static int w32_menu_key(int code, char ch) {
                     w32_menu_kbd_bar = found;
                     if (item->submenu >= 0 &&
                         w32_menu_item_enabled(item)) {
-                        w32_menu_open_bar(w32_menu_owner, found);
+                        w32_menu_open_bar(w32_menu_owner, found, 0);
                         if (w32_menu_depth > 0) {
                             int first = w32_menu_step(
                                 w32_menu_levels[0].menu, 0, 1);
@@ -2651,7 +3038,7 @@ static int w32_menu_key(int code, char ch) {
                         }
                         w32_refit_frame();
                     } else if (w32_menu_item_enabled(item)) {
-                        w32_menu_choose(item);
+                        w32_menu_choose(menu, found, item);
                     }
                 } else if (matches > 1) {
                     w32_menu_kbd_hover(level, found);
@@ -2659,16 +3046,64 @@ static int w32_menu_key(int code, char ch) {
                     w32_menu_kbd_hover(level, found);
                     w32_menu_kbd_open_sub(level);
                 } else if (w32_menu_item_enabled(item)) {
-                    w32_menu_choose(item);
+                    w32_menu_choose(menu, found, item);
                 } else {
                     w32_menu_kbd_hover(level, found);
                 }
                 return 1;
             }
         }
-        if (w32_menu_owner >= 0 && w32_win(w32_menu_owner))
-            w32_send(w32_menu_owner, WM_MENUCHAR,
-                     (w32_u64)(unsigned char)ch, 0);
+        // No mnemonic matched: WM_MENUCHAR. wParam low word is
+        // the character, high word MF_POPUP when a popup is open;
+        // lParam is the menu. The return value's high word is
+        // MNC_IGNORE (0), MNC_CLOSE (1), MNC_EXECUTE (2) or
+        // MNC_SELECT (3), with the item index in the low word.
+        if (menu >= 0 && w32_menu_owner >= 0 &&
+            w32_win(w32_menu_owner) && w32_menu_notify_allowed()) {
+            w32_i64 result = w32_send(
+                w32_menu_owner, WM_MENUCHAR,
+                (w32_u64)(unsigned char)ch |
+                    (level >= 0 ? (w32_u64)W32_MF_POPUP << 16 : 0),
+                (w32_i64)(unsigned long)w32_hmenu_of(menu));
+            int action = (int)((result >> 16) & 0xFFFF);
+            int index = (int)(result & 0xFFFF);
+            int at = w32_menu_valid(menu)
+                         ? w32_menu_item_at(menu, index)
+                         : -1;
+            if (action == 1) {
+                w32_menu_kbd_exit();
+            } else if (at >= 0 && (action == 2 || action == 3)) {
+                struct W32MenuItem* item = &w32_menu_items[at];
+                if (!w32_menu_selectable(item)) return 1;
+                if (level < 0) {
+                    w32_menu_kbd_bar = index;
+                    if (action == 2 && item->submenu >= 0 &&
+                        w32_menu_item_enabled(item)) {
+                        w32_menu_open_bar(w32_menu_owner, index, 0);
+                        if (w32_menu_depth > 0) {
+                            int first = w32_menu_step(
+                                w32_menu_levels[0].menu, 0, 1);
+                            if (first >= 0)
+                                w32_menu_kbd_hover(0, first);
+                        }
+                        w32_refit_frame();
+                    } else if (action == 2 &&
+                               w32_menu_item_enabled(item)) {
+                        w32_menu_choose(menu, index, item);
+                    } else {
+                        w32_menu_notify_select(menu, index, 0);
+                    }
+                } else if (action == 3) {
+                    w32_menu_kbd_hover(level, index);
+                } else if (item->submenu >= 0) {
+                    w32_menu_kbd_hover(level, index);
+                    if (w32_menu_is_active())
+                        w32_menu_kbd_open_sub(level);
+                } else if (w32_menu_item_enabled(item)) {
+                    w32_menu_choose(menu, index, item);
+                }
+            }
+        }
         return 1;
     }
     return 1; // modal: other keys do not reach the window
@@ -2678,6 +3113,7 @@ static int w32_menu_key(int code, char ch) {
 // anything changed visually (hover/press), so callers can repaint.
 static int w32_poll_input(void) {
     if (!w32_frame_open) return 0;
+    w32_menu_reconcile();
     int changed = 0;
     struct sagami_window_event event;
     while (sagami_window_poll_event(&w32_frame, &event)) {
@@ -2696,7 +3132,7 @@ static int w32_poll_input(void) {
             int dragging = w32_drag_window >= 0;
             if (!dragging && w32_menu_hover(fx, fy, &hit))
                 changed = 1;
-            if (!dragging) {
+            if (!dragging && !w32_menu_is_active()) {
                 int hover_caption =
                     hit.kind == W32_HIT_CAPTION_BUTTON ? hit.caption : -1;
                 int hover_caption_window =
@@ -2721,6 +3157,7 @@ static int w32_poll_input(void) {
                 }
             }
             if (is_down && !was_down) {
+                w32_menu_swallow_left_up = 0;
                 long now = w32_now_ms();
                 int double_click =
                     now - w32_last_click_ms <= 500 &&
@@ -2946,58 +3383,62 @@ static int w32_poll_input(void) {
                         changed = 1;
                     }
                 }
-            } else if (!dragging &&
+            } else if (!dragging && !w32_menu_is_active() &&
                        (hit.kind == W32_HIT_CLIENT ||
                         hit.kind == W32_HIT_CONTROL)) {
+                // Menu mode is modal: the owner gets menu
+                // notifications, not mouse messages.
                 int cx, cy;
                 w32_client_point(hit.window, fx, fy, &cx, &cy);
                 w32_post(hit.window, WM_MOUSEMOVE, is_down ? 1 : 0,
                          w32_point_lparam(cx, cy));
             }
-            if (is_right && !was_right && w32_menu_depth > 0 &&
-                !(w32_menu_track &&
-                  (w32_menu_track_flags & 0x0002u))) { // TPM_RIGHTBUTTON
-                w32_menu_loop_end();
-                w32_menu_close();
-                if (w32_menu_track) {
-                    w32_menu_track_result = 0;
-                    w32_menu_track_done = 1;
-                }
-                w32_refit_frame();
-                changed = 1;
-            } else if (!is_right && was_right && w32_menu_track &&
-                       (w32_menu_track_flags & 0x0002u) &&
-                       hit.kind == W32_HIT_MENUPOPUP) {
-                struct W32MenuItem* item =
-                    w32_menu_level_item(hit.menu_level, hit.menu_pos);
-                if (item && item->submenu < 0 &&
-                    w32_menu_selectable(item) &&
-                    w32_menu_item_enabled(item))
-                    w32_menu_choose(item);
-                changed = 1;
-            } else if (is_right != was_right &&
-                (hit.kind == W32_HIT_CLIENT ||
-                 hit.kind == W32_HIT_CONTROL)) {
-                if (is_right) {
+            if (is_right && !was_right) {
+                w32_menu_swallow_right_up = 0;
+                if (w32_menu_is_active()) {
+                    w32_menu_right_down(fx, fy, &hit);
+                    changed = 1;
+                } else if (hit.kind == W32_HIT_CLIENT ||
+                           hit.kind == W32_HIT_CONTROL) {
                     int top = w32_top_ancestor(hit.window);
                     if (top >= 0) w32_activate(top);
                     w32_set_focus_index(hit.window);
+                    w32_menu_right_press_window = hit.window;
+                    int cx, cy;
+                    w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    w32_post(hit.window, WM_RBUTTONDOWN, 2,
+                             w32_point_lparam(cx, cy));
+                    changed = 1;
                 }
-                int cx, cy;
-                w32_client_point(hit.window, fx, fy, &cx, &cy);
-                w32_post(hit.window,
-                         is_right ? WM_RBUTTONDOWN : WM_RBUTTONUP, 2,
-                         w32_point_lparam(cx, cy));
-                if (!is_right) {
-                    // DefWindowProc turns the release into
-                    // WM_CONTEXTMENU with screen coordinates; the
-                    // app typically answers with TrackPopupMenu.
-                    w32_post(hit.window, WM_CONTEXTMENU,
-                             (w32_u64)(unsigned long)
-                                 w32_hwnd_of(hit.window),
-                             w32_point_lparam(fx, fy));
+            } else if (!is_right && was_right) {
+                if (w32_menu_swallow_right_up) {
+                    // Press cancelled a menu: no WM_RBUTTONUP and
+                    // no WM_CONTEXTMENU for the release.
+                    w32_menu_swallow_right_up = 0;
+                    changed = 1;
+                } else if (w32_menu_right_armed) {
+                    w32_menu_right_up(&hit);
+                    changed = 1;
+                } else if (w32_menu_right_press_window >= 0 &&
+                           w32_win(w32_menu_right_press_window)) {
+                    // Release goes to the window the press landed
+                    // on, even if the pointer has left it; its
+                    // DefWindowProc posts WM_CONTEXTMENU.
+                    int target = w32_menu_right_press_window;
+                    w32_menu_right_press_window = -1;
+                    int cx, cy;
+                    w32_client_point(target, fx, fy, &cx, &cy);
+                    w32_post(target, WM_RBUTTONUP, 0,
+                             w32_point_lparam(cx, cy));
+                    changed = 1;
+                } else if (hit.kind == W32_HIT_CLIENT ||
+                           hit.kind == W32_HIT_CONTROL) {
+                    int cx, cy;
+                    w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    w32_post(hit.window, WM_RBUTTONUP, 0,
+                             w32_point_lparam(cx, cy));
+                    changed = 1;
                 }
-                changed = 1;
             }
         } else if (event.type == SAGAMI_WINDOW_EVENT_KEY) {
             if (!event.value) continue; // press only from the desktop
@@ -3108,6 +3549,7 @@ static int w32_poll_input(void) {
             }
         }
     }
+    w32_menu_reconcile();
     if (changed) w32_invalidate_all_tops();
     return changed;
 }
@@ -3315,6 +3757,7 @@ static W32_API short w32_GetAsyncKeyState(int vk) {
 
 static int w32_message_box(const char* text, const char* caption,
                            w32_u32 type) {
+    if (w32_menu_is_active()) w32_menu_dismiss(1);
     if (!w32_frame_open) {
         // No window yet: report on the terminal instead of failing.
         print(caption ? caption : "Message");
