@@ -47,6 +47,7 @@ DOOM_SOURCES := dummy.c am_map.c doomdef.c doomstat.c dstrings.c \
 
 DOOM_OBJECTS := $(addprefix $(BUILD_DIR)/,$(DOOM_SOURCES:.c=.o))
 LOCAL_OBJECTS := $(BUILD_DIR)/doomgeneric_sagami.o \
+	$(BUILD_DIR)/input_sagami.o \
 	$(BUILD_DIR)/libc.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/start.o
 
 .PHONY: all clean check-sources
@@ -64,8 +65,11 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: $(DOOM_SRC)/%.c | $(BUILD_DIR) check-sources
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/doomgeneric_sagami.o: platform/doomgeneric_sagami.c | $(BUILD_DIR) check-sources
-	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD_DIR)/doomgeneric_sagami.o: platform/doomgeneric_sagami.c platform/input_sagami.h | $(BUILD_DIR) check-sources
+	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
+
+$(BUILD_DIR)/input_sagami.o: platform/input_sagami.c platform/input_sagami.h | $(BUILD_DIR) check-sources
+	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
 
 $(BUILD_DIR)/libc.o: shim/libc.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -24,6 +24,7 @@
 #include "doomgeneric.h"
 #include "doomkeys.h"
 #include "sagami_graphics.h"
+#include "input_sagami.h"
 #include "sagami_libc.h"
 #include "sagami_syscalls.h"
 
@@ -184,142 +185,21 @@ void DG_SetWindowTitle(const char* title) {
 /* ------------------------------------------------------------------ */
 /* Input                                                               */
 /*                                                                     */
-/* /dev/input/event0 delivers 24-byte records:                        */
-/*   { u32 type (1=key, 2=pointer); i32 code; i32 value;              */
-/*     i32 dx; i32 dy; u32 buttons; }                                 */
-/* code is the kernel's Key enum ordinal (Ps2Keyboard.hpp). Today     */
-/* the kernel only reports presses (value is always 1; releases and   */
-/* Shift/Ctrl/Alt/Tab/F-keys never reach user space), which DOOM      */
-/* cannot play with: movement keys would stick forever and fire/use/  */
-/* run/strafe modifiers would not exist. Until the kernel reports     */
-/* releases and modifiers (see ../README.md), synthesise a release    */
-/* 180 ms after the last press/repeat of each key. PS/2 typematic     */
-/* repeat keeps held keys alive; taps shorter than the timeout still  */
-/* register. This is a stopgap and is compiled out automatically      */
-/* once real release events (value == 0) are observed.                */
+/* /dev/input/event0 delivers 24-byte records (see input_sagami.h).  */
+/* Translation, press/release/repeat tracking and the synthetic-     */
+/* release stopgap for kernels that only report presses live in      */
+/* input_sagami.c so they can be host-tested.                        */
 /* ------------------------------------------------------------------ */
 
-struct input_event {
-    uint32_t type;
-    int32_t code;
-    int32_t value;
-    int32_t dx;
-    int32_t dy;
-    uint32_t buttons;
-};
-
-#define KEY_QUEUE_CAPACITY 64
-#define SYNTHETIC_RELEASE_MS 180u
-
 static int g_input_fd = -1;
-static struct {
-    int pressed;
-    unsigned char key;
-} g_key_queue[KEY_QUEUE_CAPACITY];
-static int g_key_head = 0;
-static int g_key_tail = 0;
-static int g_real_releases_seen = 0;
-/* Last press time per doom key, for synthetic releases. */
-static uint32_t g_key_down_since[256];
-static unsigned char g_key_is_down[256];
-
-/* Kernel Key enum ordinals (kernel/include/sagami/kernel/
- * Ps2Keyboard.hpp). Kept numeric because userland has no shared
- * header for it yet; if the enum changes, this table must follow. */
-enum sagami_key {
-    SK_UP = 3, SK_DOWN = 4, SK_LEFT = 5, SK_RIGHT = 6,
-    SK_RETURN = 7, SK_SPACE = 8, SK_BACKSPACE = 9, SK_ESCAPE = 10,
-    SK_A = 11, /* .. SK_Z = 36, letters are contiguous */
-    SK_UPPER_A = 37, /* .. SK_UPPER_Z = 62 */
-    SK_NUM0 = 63, /* .. SK_NUM9 = 72 */
-    SK_SLASH = 73, SK_DOT = 74, SK_COMMA = 75, SK_MINUS = 76,
-    SK_EQUALS = 77, SK_LEFT_BRACKET = 78, SK_RIGHT_BRACKET = 79,
-    SK_SEMICOLON = 80, SK_QUOTE = 81, SK_BACKSLASH = 82, SK_GRAVE = 83,
-    SK_EXCLAMATION = 84, SK_AT = 85, SK_HASH = 86, SK_DOLLAR = 87,
-    SK_PERCENT = 88, SK_CARET = 89, SK_AMPERSAND = 90, SK_STAR = 91,
-    SK_LEFT_PAREN = 92, SK_RIGHT_PAREN = 93, SK_UNDERSCORE = 94,
-    SK_PLUS = 95, SK_LEFT_BRACE = 96, SK_RIGHT_BRACE = 97,
-    SK_COLON = 98, SK_DOUBLE_QUOTE = 99, SK_PIPE = 100,
-    SK_LESS_THAN = 101, SK_GREATER_THAN = 102, SK_QUESTION = 103,
-    SK_TILDE = 104,
-    /* Proposed additions, not in the kernel enum yet. The numeric
-     * values are a suggestion for whoever extends it (append-only so
-     * existing ordinals do not move); see ../README.md. */
-    SK_TAB = 105, SK_LEFT_SHIFT = 106, SK_RIGHT_SHIFT = 107,
-    SK_LEFT_CTRL = 108, SK_RIGHT_CTRL = 109,
-    SK_LEFT_ALT = 110, SK_RIGHT_ALT = 111,
-    SK_F1 = 112, /* .. SK_F12 = 123 */
-    SK_CAPS_LOCK = 124, SK_HOME = 125, SK_END = 126,
-    SK_PAGE_UP = 127, SK_PAGE_DOWN = 128, SK_INSERT = 129,
-    SK_DELETE = 130,
-};
-
-static unsigned char translate_key(int32_t code) {
-    if (code >= SK_A && code <= SK_A + 25) {
-        return (unsigned char)('a' + (code - SK_A));
-    }
-    if (code >= SK_UPPER_A && code <= SK_UPPER_A + 25) {
-        return (unsigned char)('a' + (code - SK_UPPER_A));
-    }
-    if (code >= SK_NUM0 && code <= SK_NUM0 + 9) {
-        return (unsigned char)('0' + (code - SK_NUM0));
-    }
-    if (code >= SK_F1 && code <= SK_F1 + 11) {
-        static const unsigned char fkeys[] = {
-            KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
-            KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
-        };
-        return fkeys[code - SK_F1];
-    }
-    switch (code) {
-    case SK_UP: return KEY_UPARROW;
-    case SK_DOWN: return KEY_DOWNARROW;
-    case SK_LEFT: return KEY_LEFTARROW;
-    case SK_RIGHT: return KEY_RIGHTARROW;
-    case SK_RETURN: return KEY_ENTER;
-    case SK_SPACE: return KEY_USE;
-    case SK_BACKSPACE: return KEY_BACKSPACE;
-    case SK_ESCAPE: return KEY_ESCAPE;
-    case SK_COMMA: return KEY_STRAFE_L;
-    case SK_DOT: return KEY_STRAFE_R;
-    case SK_SLASH: return '/';
-    case SK_MINUS: return KEY_MINUS;
-    case SK_EQUALS: return KEY_EQUALS;
-    case SK_LEFT_BRACKET: return '[';
-    case SK_RIGHT_BRACKET: return ']';
-    case SK_SEMICOLON: return ';';
-    case SK_QUOTE: return '\'';
-    case SK_BACKSLASH: return '\\';
-    case SK_GRAVE: return '`';
-    case SK_TAB: return KEY_TAB;
-    case SK_LEFT_SHIFT:
-    case SK_RIGHT_SHIFT: return KEY_RSHIFT;
-    case SK_LEFT_CTRL:
-    case SK_RIGHT_CTRL: return KEY_FIRE;
-    case SK_LEFT_ALT:
-    case SK_RIGHT_ALT: return KEY_RALT;
-    case SK_CAPS_LOCK: return KEY_CAPSLOCK;
-    case SK_HOME: return KEY_HOME;
-    case SK_END: return KEY_END;
-    case SK_PAGE_UP: return KEY_PGUP;
-    case SK_PAGE_DOWN: return KEY_PGDN;
-    case SK_INSERT: return KEY_INS;
-    case SK_DELETE: return KEY_DEL;
-    default: return 0;
-    }
-}
-
-static void queue_key(int pressed, unsigned char key) {
-    int next = (g_key_tail + 1) % KEY_QUEUE_CAPACITY;
-    if (next == g_key_head) {
-        return; /* full: drop, DOOM polls every tic */
-    }
-    g_key_queue[g_key_tail].pressed = pressed;
-    g_key_queue[g_key_tail].key = key;
-    g_key_tail = next;
-}
+static struct sagami_input_state g_input;
+static int g_input_ready = 0;
 
 static void poll_input(void) {
+    if (!g_input_ready) {
+        sagami_input_init(&g_input);
+        g_input_ready = 1;
+    }
     if (g_input_fd < 0) {
         g_input_fd = sagami_open("/dev/input/event0", 0);
         if (g_input_fd < 0) {
@@ -327,53 +207,22 @@ static void poll_input(void) {
         }
     }
     for (;;) {
-        struct input_event event;
+        struct sagami_input_event event;
         int count = sagami_read(g_input_fd, (char*)&event, sizeof(event));
         if (count != (int)sizeof(event)) {
             break; /* -EAGAIN when empty */
         }
         if (event.type != 1) {
-            continue; /* pointer events: doomgeneric has no mouse path */
+            continue; /* pointer events are wired up separately */
         }
-        unsigned char key = translate_key(event.code);
-        if (!key) {
-            continue;
-        }
-        if (event.value == 0) {
-            g_real_releases_seen = 1;
-            if (g_key_is_down[key]) {
-                g_key_is_down[key] = 0;
-                queue_key(0, key);
-            }
-        } else {
-            if (!g_key_is_down[key]) {
-                g_key_is_down[key] = 1;
-                queue_key(1, key);
-            }
-            g_key_down_since[key] = DG_GetTicksMs();
-        }
+        sagami_input_handle(&g_input, &event, DG_GetTicksMs());
     }
-    if (!g_real_releases_seen) {
-        uint32_t now = DG_GetTicksMs();
-        for (int key = 0; key < 256; ++key) {
-            if (g_key_is_down[key] &&
-                now - g_key_down_since[key] >= SYNTHETIC_RELEASE_MS) {
-                g_key_is_down[key] = 0;
-                queue_key(0, (unsigned char)key);
-            }
-        }
-    }
+    sagami_input_poll_synthetic(&g_input, DG_GetTicksMs());
 }
 
 int DG_GetKey(int* pressed, unsigned char* key) {
     poll_input();
-    if (g_key_head == g_key_tail) {
-        return 0;
-    }
-    *pressed = g_key_queue[g_key_head].pressed;
-    *key = g_key_queue[g_key_head].key;
-    g_key_head = (g_key_head + 1) % KEY_QUEUE_CAPACITY;
-    return 1;
+    return sagami_input_next_key(&g_input, pressed, key);
 }
 
 /* ------------------------------------------------------------------ */
