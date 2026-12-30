@@ -142,6 +142,7 @@ void netStackInitialize() {
     g_polling = false;
     netdetail::arpReset();
     netdetail::udpReset();
+    netdetail::dhcpInitialize();
 }
 
 void netStackPoll() {
@@ -158,6 +159,7 @@ void netStackPoll() {
         ++g_stats.eth_rx;
         dispatchFrame(g_rx_frame, static_cast<uint32_t>(length));
     }
+    netdetail::dhcpTick();
     g_polling = false;
 }
 
@@ -181,6 +183,8 @@ bool netSetStaticConfig(Ipv4Address address, Ipv4Address netmask,
     g_config.netmask = netmask;
     g_config.gateway = gateway;
     g_config.dns = dns;
+    netdetail::dhcpCancel();
+    netdetail::arpAnnounce();
     return true;
 }
 

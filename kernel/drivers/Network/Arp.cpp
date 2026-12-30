@@ -94,6 +94,14 @@ void arpLearn(Ipv4Address ip, const uint8_t mac[6]) {
     learn(ip, mac);
 }
 
+void arpAnnounce() {
+    static constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const Ipv4Address address = configRef().address;
+    if (!ipv4IsZero(address)) {
+        sendArp(1, kBroadcastMac, address, macAddress(), address);
+    }
+}
+
 void arpSendRequest(Ipv4Address target_ip) {
     static constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     static constexpr uint8_t kZeroMac[6] = {};

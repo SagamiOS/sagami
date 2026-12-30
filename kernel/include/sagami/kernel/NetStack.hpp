@@ -110,4 +110,13 @@ void udpUnbind(uint16_t port);
 int32_t udpSend(Ipv4Address destination, uint16_t source_port,
                 uint16_t destination_port, const uint8_t* data, uint32_t length);
 
+enum class DhcpState { Idle, Discovering, Requesting, Bound, Renewing };
+
+DhcpState dhcpState();
+// Starts DHCP in the background; progress is driven by netStackPoll().
+void netDhcpStart();
+// Blocking DHCP acquisition. Returns 0, -100 (link down) or -110
+// (timeout); on timeout the state machine keeps retrying via poll.
+int32_t netDhcpAcquire(uint32_t timeout_ms);
+
 } // namespace sagami::kernel

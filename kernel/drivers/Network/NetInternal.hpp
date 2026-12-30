@@ -102,6 +102,7 @@ void arpSendRequest(Ipv4Address target_ip);
 bool resolveDestinationMac(Ipv4Address destination, uint8_t mac[6], bool blocking);
 void writeArpCache(TextWriter& writer);
 void arpLearn(Ipv4Address ip, const uint8_t mac[6]);
+void arpAnnounce();
 
 // Ipv4.cpp
 void ipv4Handle(const uint8_t source_mac[6], const uint8_t destination_mac[6],
@@ -123,5 +124,10 @@ int32_t udpSendFrom(Ipv4Address source, Ipv4Address destination,
                     uint16_t source_port, uint16_t destination_port,
                     const uint8_t* data, uint32_t length);
 uint16_t udpBindEphemeral(UdpHandler handler, void* context);
+
+// Dhcp.cpp
+void dhcpInitialize();
+void dhcpCancel();
+void dhcpTick();
 
 } // namespace sagami::kernel::netdetail
