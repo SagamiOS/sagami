@@ -139,9 +139,17 @@ __attribute__((unused)) static int py_repl_needs_more(const char* source) {
         }
     }
     if (depth > 0 || in_string) return 1;
-    // Examine the last line.
-    int start = last_newline + 1;
+    // A blank line just entered ends an indented block.
+    if (length >= 2 && source[length - 1] == '\n' &&
+        source[length - 2] == '\n') {
+        return 0;
+    }
+    // Examine the last complete line (the buffer ends with '\n').
     int end = length;
+    if (end > 0 && source[end - 1] == '\n') --end;
+    int start = end;
+    while (start > 0 && source[start - 1] != '\n') --start;
+    (void)last_newline;
     while (end > start && (source[end - 1] == ' ' || source[end - 1] == '\t' ||
                            source[end - 1] == '\r')) {
         --end;
