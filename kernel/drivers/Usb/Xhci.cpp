@@ -718,6 +718,20 @@ bool controlTransfer(UsbController& controller, UsbDevice& device,
         usbLog("xhci: control transfer failed code=");
         usbLogDec(code);
         usbLog("\n");
+        if (code == 6) { // STALL: reset EP0 so later requests work
+            submitCommand(instance, 0, 0,
+                          (kTrbResetEndpoint << 10) | (1u << 16) |
+                              (static_cast<uint32_t>(state.slot) << 24),
+                          nullptr);
+            const uint32_t dequeue =
+                static_cast<uint32_t>(state.ep0_ring.frame +
+                                      state.ep0_ring.enqueue * 16) |
+                (state.ep0_ring.cycle ? 1u : 0u);
+            submitCommand(instance, dequeue, 0,
+                          (kTrbSetTrDequeue << 10) | (1u << 16) |
+                              (static_cast<uint32_t>(state.slot) << 24),
+                          nullptr);
+        }
         return false;
     }
     const uint32_t transferred =
