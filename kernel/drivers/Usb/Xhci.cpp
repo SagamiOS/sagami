@@ -792,18 +792,83 @@ bool bulkTransfer(UsbController& controller, UsbDevice& device,
     return true;
 }
 
-bool asyncInStart(UsbController& /*controller*/, UsbDevice& device) {
-    usbLogDevice(device, "xHCI interrupt endpoints are not implemented yet\n");
-    return false;
+constexpr uint32_t kBufferReports = 0x210;
+
+bool asyncInStart(UsbController& controller, UsbDevice& device) {
+    auto& instance = *static_cast<Instance*>(controller.priv);
+    DeviceState& state = instance.devices[device.index];
+    if (!state.in_use || state.interrupt_ring.frame == 0) {
+        usbLogDevice(device, "xHCI interrupt endpoint was not configured\n");
+        return false;
+    }
+    uint32_t length = device.interrupt_ep.max_packet;
+    if (length > kReportBufferSize) {
+        length = kReportBufferSize;
+    }
+    const uintptr_t report = instance.buffers + kBufferReports +
+                             static_cast<uint32_t>(device.index) *
+                                 kReportBufferSize;
+    enqueueTrb(state.interrupt_ring, static_cast<uint32_t>(report), 0,
+               length, (kTrbNormal << 10) | (1u << 5));
+    const uint32_t ep_id = endpointId(device.interrupt_ep);
+    state.ep_done[ep_id] = false;
+    state.async_pending = true;
+    barrier();
+    ringDoorbell(instance, state.slot, ep_id);
+    return true;
 }
 
-int asyncInPoll(UsbController& /*controller*/, UsbDevice& /*device*/,
-                uint8_t* /*buffer*/, uint32_t /*capacity*/,
-                uint32_t* /*length*/) {
-    return -1;
+int asyncInPoll(UsbController& controller, UsbDevice& device, uint8_t* buffer,
+                uint32_t capacity, uint32_t* length) {
+    auto& instance = *static_cast<Instance*>(controller.priv);
+    DeviceState& state = instance.devices[device.index];
+    if (!state.in_use || !state.async_pending) {
+        return -1;
+    }
+    pumpEvents(instance);
+    const uint32_t ep_id = endpointId(device.interrupt_ep);
+    if (!state.ep_done[ep_id]) {
+        return 0;
+    }
+    state.ep_done[ep_id] = false;
+    state.async_pending = false;
+    const uint8_t code = state.ep_code[ep_id];
+    if (code != kCcSuccess && code != kCcShortPacket) {
+        usbLog("xhci: interrupt transfer error code=");
+        usbLogDec(code);
+        usbLog("\n");
+        return -1;
+    }
+    uint32_t requested = device.interrupt_ep.max_packet;
+    if (requested > kReportBufferSize) {
+        requested = kReportBufferSize;
+    }
+    uint32_t actual =
+        requested > state.ep_residual[ep_id]
+            ? requested - state.ep_residual[ep_id]
+            : 0;
+    if (actual > capacity) {
+        actual = capacity;
+    }
+    memcpy(buffer,
+           reinterpret_cast<const uint8_t*>(
+               instance.buffers + kBufferReports +
+               static_cast<uint32_t>(device.index) * kReportBufferSize),
+           actual);
+    *length = actual;
+    return 1;
 }
 
-void asyncInStop(UsbController& /*controller*/, UsbDevice& /*device*/) {}
+void asyncInStop(UsbController& controller, UsbDevice& device) {
+    auto& instance = *static_cast<Instance*>(controller.priv);
+    DeviceState& state = instance.devices[device.index];
+    if (!state.in_use || !state.async_pending) {
+        return;
+    }
+    state.async_pending = false;
+    recoverEndpoint(instance, state, state.interrupt_ring,
+                    endpointId(device.interrupt_ep));
+}
 
 bool clearHalt(UsbController& controller, UsbDevice& device,
                UsbEndpoint& endpoint) {
