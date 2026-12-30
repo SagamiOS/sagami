@@ -1,14 +1,18 @@
 # SagamiOS
 
-SagamiOS is a small experimental x86 operating system with a GRUB Multiboot2
-boot path, a framebuffer desktop, PS/2 input, a simple userland, and a
-kernel-integrated terminal.
+SagamiOS is a small experimental x86-64 operating system with a GRUB
+Multiboot2 boot path, a framebuffer desktop, PS/2 input, a simple userland,
+and a kernel-integrated terminal. GRUB enters the kernel in 32-bit protected
+mode, and the boot stub switches the CPU to 64-bit long mode before calling
+the kernel.
 
 ![SagamiOS desktop screenshot](docs/1.png)
 
 ## Features
 
-- 32-bit freestanding kernel booted by GRUB Multiboot2
+- 64-bit freestanding kernel (long mode) booted by GRUB Multiboot2
+- 4-level paging with an identity-mapped kernel and a separate user region
+- ELF64 userland programs loaded from an image embedded in the kernel
 - Framebuffer-based desktop with wallpaper rendering
 - Movable, resizable, minimizable, maximizable, and closable windows
 - Terminal, Files, Settings, and About windows
@@ -34,8 +38,7 @@ userland/    User programs and syscall helpers
 wallpaper/   Wallpaper assets
 ```
 
-Generated files are written to `build/`, `kernel/generated/`, and
-`kernel/include/sagami/kernel/generated/`.
+Generated files are written to `build/` (including `build/generated/`).
 
 ## Requirements
 
@@ -45,7 +48,7 @@ On Ubuntu / WSL:
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential grub-pc-bin xorriso mtools qemu-system-x86 libfreetype-dev pkg-config
+sudo apt install -y build-essential grub-pc-bin grub-efi-amd64-bin xorriso mtools qemu-system-x86 libfreetype-dev pkg-config
 ```
 
 The generated font data requires FreeType development files. QEMU is only
@@ -86,6 +89,15 @@ You can also run the Makefile target directly:
 make run-qemu
 ```
 
+For UEFI firmware, use the OVMF target instead:
+
+```sh
+make run-qemu-uefi
+```
+
+This needs `grub-efi-amd64-bin` at ISO build time and an OVMF firmware
+image at `/usr/share/OVMF/OVMF_CODE.fd` (override with `OVMF_CODE=...`).
+
 ## Display Resolution
 
 SagamiOS asks GRUB for a 1024x768x32 graphics mode by default and keeps that
@@ -104,8 +116,7 @@ the framebuffer handed over by GRUB.
 ## Userland Program Selection
 
 `USER_PROGRAM` selects the userland ELF that is embedded as the init program.
-The default in the Makefile is `init`, while `run-qemu-wsl.sh` defaults to
-`terminal`.
+The Makefile default is `terminal`.
 
 Examples:
 
