@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  arch        show machine architecture\n");
     print("  id          show user and group ids\n");
     print("  df          show filesystem usage\n");
     print("  dirname p   strip last component\n");
@@ -1000,6 +1001,8 @@ static void run_command(const char* line) {
         command_df();
     } else if (streq(line, "id")) {
         command_id();
+    } else if (streq(line, "arch")) {
+        command_arch();
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

@@ -255,3 +255,7 @@ static void command_id(void) {
     print_uint((unsigned int)sagami_getgid());
     print("(root) groups=0(root),10(wheel)\n");
 }
+
+static void command_arch(void) {
+    print("x86_64\n");
+}
