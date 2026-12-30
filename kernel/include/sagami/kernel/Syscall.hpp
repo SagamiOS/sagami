@@ -30,6 +30,7 @@ enum class SyscallNumber : uint32_t {
     ClockMs = 23,
     Mkdir = 24,
     Unlink = 25,
+    Rename = 26,
 };
 
 struct KernelSystemInfo {
