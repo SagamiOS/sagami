@@ -312,10 +312,183 @@ static int preload_wad(void) {
     return 0;
 }
 
-/* Seed an in-memory default.cfg so A/D strafe while the arrows keep
- * DOOM's classic move/turn role. The shim serves this back to
- * M_LoadDefaults; nothing is persisted across boots. */
+/* ------------------------------------------------------------------ */
+/* Config / savegame persistence                                       */
+/*                                                                     */
+/* DOOM writes default.cfg, chocolate-doom.cfg and doomsavN.dsg     */
+/* through the shim's in-memory registry. The shim calls the hook    */
+/* below on fclose/fflush; here they are written to the ramfs at     */
+/* /tmp/doom-<name> when they fit its 4096-byte per-file cap         */
+/* (config does, savegames usually do not) and loaded back at        */
+/* startup, so they survive a DOOM restart but not a reboot. A       */
+/* copy placed on the FAT32 disk as /disk/<name> is also loaded      */
+/* (read-only there, and the kernel caps /disk reads at 2047         */
+/* bytes, which is detected and reported rather than silently        */
+/* truncating). Anything that cannot be persisted is reported on     */
+/* the console; nothing pretends to have saved.                      */
+/* ------------------------------------------------------------------ */
+
+#define RAMFS_FILE_CAP 4096u
+#define DISK_READ_CAP 2047u
+
+static const char* const g_persist_names[] = {
+    "default.cfg", "chocolate-doom.cfg",
+    "doomsav0.dsg", "doomsav1.dsg", "doomsav2.dsg",
+    "doomsav3.dsg", "doomsav4.dsg", "doomsav5.dsg",
+};
+#define PERSIST_NAME_COUNT \
+    (sizeof(g_persist_names) / sizeof(g_persist_names[0]))
+
+static int persist_name_index(const char* name) {
+    for (size_t i = 0; i < PERSIST_NAME_COUNT; ++i) {
+        if (strcmp(g_persist_names[i], name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void persist_hook(const char* name, const unsigned char* data,
+                         size_t length) {
+    static unsigned char reported_too_big[PERSIST_NAME_COUNT];
+    int index = persist_name_index(name);
+    if (index < 0) {
+        return;
+    }
+    if (length > RAMFS_FILE_CAP) {
+        if (!reported_too_big[index]) {
+            reported_too_big[index] = 1;
+            printf("doom: %s is %u bytes, over the %u-byte ramfs cap; "
+                   "kept in memory only, not persisted\n",
+                   name, (unsigned int)length, RAMFS_FILE_CAP);
+        }
+        return;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/doom-%s", name);
+    /* O_WRONLY | O_CREAT | O_TRUNC (POSIX octal values). */
+    int fd = sagami_open(path, 1 | 0100 | 01000);
+    if (fd < 0) {
+        printf("doom: could not open %s for writing; %s not persisted\n",
+               path, name);
+        return;
+    }
+    size_t done = 0;
+    while (done < length) {
+        size_t remaining = length - done;
+        int chunk = remaining > 4096 ? 4096 : (int)remaining;
+        int written = sagami_write(fd, (const char*)data + done, chunk);
+        if (written <= 0) {
+            break;
+        }
+        done += (size_t)written;
+    }
+    sagami_close(fd);
+    if (done == length) {
+        printf("doom: saved %s to %s (%u bytes, ramfs: lost on reboot)\n",
+               name, path, (unsigned int)length);
+    } else {
+        printf("doom: short write on %s (%u/%u); %s not persisted\n",
+               path, (unsigned int)done, (unsigned int)length, name);
+    }
+}
+
+/* Load one file fully; returns malloc'd buffer or NULL. A short read
+ * against the statted size (the /disk cap) is an error, not a
+ * truncated load. */
+static unsigned char* load_whole_file(const char* path, size_t* out_length) {
+    struct sagami_stat stat;
+    memset(&stat, 0, sizeof(stat));
+    if (sagami_stat(path, &stat) != 0 || stat.size == 0 ||
+        stat.size > 1024u * 1024u) {
+        return NULL;
+    }
+    int fd = sagami_open(path, 0);
+    if (fd < 0) {
+        return NULL;
+    }
+    unsigned char* data = malloc(stat.size);
+    if (!data) {
+        sagami_close(fd);
+        return NULL;
+    }
+    size_t done = 0;
+    while (done < stat.size) {
+        size_t remaining = stat.size - done;
+        int chunk = remaining > 4096 ? 4096 : (int)remaining;
+        int count = sagami_read(fd, (char*)data + done, chunk);
+        if (count <= 0) {
+            break;
+        }
+        done += (size_t)count;
+    }
+    sagami_close(fd);
+    if (done != stat.size) {
+        printf("doom: %s read %u/%u bytes (kernel read cap?); ignored\n",
+               path, (unsigned int)done, stat.size);
+        free(data);
+        return NULL;
+    }
+    *out_length = done;
+    return data;
+}
+
+static int g_config_restored = 0;
+
+static void restore_persisted_files(void) {
+    for (size_t i = 0; i < PERSIST_NAME_COUNT; ++i) {
+        const char* name = g_persist_names[i];
+        char path[64];
+        size_t length = 0;
+        unsigned char* data = NULL;
+        snprintf(path, sizeof(path), "/tmp/doom-%s", name);
+        data = load_whole_file(path, &length);
+        if (!data) {
+            snprintf(path, sizeof(path), "/disk/%s", name);
+            data = load_whole_file(path, &length);
+        }
+        if (!data) {
+            continue;
+        }
+        sagami_libc_register_memfile(name, data, length);
+        printf("doom: restored %s from %s (%u bytes)\n", name, path,
+               (unsigned int)length);
+        if (strcmp(name, "default.cfg") == 0) {
+            g_config_restored = 1;
+        }
+        free(data);
+    }
+}
+
+/* Seed default.cfg so A/D strafe while the arrows keep DOOM's
+ * classic move/turn role. A restored config is kept as-is; the seed
+ * lines are only appended when it has no strafe bindings. */
 static void seed_config(void) {
+    if (g_config_restored) {
+        FILE* config = fopen("default.cfg", "r");
+        int has_strafe = 0;
+        if (config) {
+            char line[128];
+            while (fgets(line, sizeof(line), config)) {
+                if (strncmp(line, "key_strafeleft", 14) == 0) {
+                    has_strafe = 1;
+                    break;
+                }
+            }
+            fclose(config);
+        }
+        if (has_strafe) {
+            return;
+        }
+        config = fopen("default.cfg", "a");
+        if (!config) {
+            return;
+        }
+        fprintf(config, "key_strafeleft %d\n", 'a');
+        fprintf(config, "key_straferight %d\n", 'd');
+        fclose(config);
+        return;
+    }
     FILE* config = fopen("default.cfg", "w");
     if (!config) {
         return;
@@ -331,6 +504,9 @@ int main(int argc, char** argv) {
     if (preload_wad() != 0) {
         return 1;
     }
+    sagami_libc_set_persist_hook(persist_hook);
+    atexit(sagami_libc_flush_memfiles);
+    restore_persisted_files();
     seed_config();
     static char* doom_argv[] = {
         (char*)"doom",

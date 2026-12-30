@@ -38,7 +38,23 @@ struct memfile {
     size_t length;
     size_t capacity;
     int used;
+    int dirty;
 };
+
+static sagami_persist_hook g_persist_hook = NULL;
+
+void sagami_libc_set_persist_hook(sagami_persist_hook hook) {
+    g_persist_hook = hook;
+}
+
+static void persist_memfile(struct memfile* memfile) {
+    if (g_persist_hook && memfile->dirty) {
+        g_persist_hook(memfile->name, memfile->data, memfile->length);
+        memfile->dirty = 0;
+    }
+}
+
+void sagami_libc_flush_memfiles(void); /* defined after the registry */
 
 static struct preload g_preloads[MAX_PRELOADS];
 static int g_preload_count = 0;
@@ -207,6 +223,32 @@ static struct memfile* find_memfile(const char* path, int create) {
     return NULL;
 }
 
+void sagami_libc_register_memfile(const char* name, const void* data,
+                                  size_t length) {
+    struct memfile* memfile = find_memfile(name, 1);
+    if (!memfile) {
+        return;
+    }
+    unsigned char* copy = malloc(length ? length : 1);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, data, length);
+    free(memfile->data);
+    memfile->data = copy;
+    memfile->length = length;
+    memfile->capacity = length;
+    memfile->dirty = 0;
+}
+
+void sagami_libc_flush_memfiles(void) {
+    for (int i = 0; i < MAX_MEMFILES; ++i) {
+        if (g_memfiles[i].used) {
+            persist_memfile(&g_memfiles[i]);
+        }
+    }
+}
+
 int sagami_shim_access(const char* path) {
     if (is_virtual_dir(path) || find_preload(path) ||
         find_memfile(path, 0)) {
@@ -261,6 +303,7 @@ FILE* fopen(const char* path, const char* mode) {
         }
         if (write_mode) {
             memfile->length = 0;
+            memfile->dirty = 1;
         }
         file->kind = KIND_MEMFILE;
         file->memfile = memfile;
@@ -289,6 +332,9 @@ FILE* fopen(const char* path, const char* mode) {
 int fclose(FILE* stream) {
     if (!stream || stream == stdin || stream == stdout || stream == stderr) {
         return 0;
+    }
+    if (stream->kind == KIND_MEMFILE && stream->writable) {
+        persist_memfile(stream->memfile);
     }
     free(stream);
     return 0;
@@ -368,6 +414,7 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
                stream->position - memfile->length);
     }
     memcpy(memfile->data + stream->position, ptr, want);
+    memfile->dirty = 1;
     stream->position = needed;
     if (needed > memfile->length) {
         memfile->length = needed;
@@ -411,7 +458,13 @@ void clearerr(FILE* stream) {
     }
 }
 int fflush(FILE* stream) {
-    (void)stream;
+    if (!stream) {
+        sagami_libc_flush_memfiles();
+        return 0;
+    }
+    if (stream->kind == KIND_MEMFILE && stream->writable) {
+        persist_memfile(stream->memfile);
+    }
     return 0;
 }
 
