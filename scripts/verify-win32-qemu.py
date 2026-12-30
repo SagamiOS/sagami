@@ -99,6 +99,7 @@ PLANS = {
     "shell_test": [("wait", 2.0)],
     "gui_gdi_com_test": [("wait", 3.0)],  # timer + BM_CLICK inside
     "notepad_api_test": [("wait", 2.0)],  # self-driving checks
+    "explorer_cc_test": [("wait", 2.0)],  # self-driving checks
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],

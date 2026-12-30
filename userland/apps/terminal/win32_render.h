@@ -93,6 +93,14 @@ enum W32ControlKind {
     W32_CTRL_SCROLLBAR,
     W32_CTRL_GROUPBOX,
     W32_CTRL_STATUSBAR,
+    W32_CTRL_LISTVIEW,
+    W32_CTRL_TREEVIEW,
+    W32_CTRL_TABCONTROL,
+    W32_CTRL_HEADER,
+    W32_CTRL_PROGRESS,
+    W32_CTRL_TRACKBAR,
+    W32_CTRL_TOOLBAR,
+    W32_CTRL_REBAR,
 };
 
 struct W32Window {
@@ -159,6 +167,11 @@ struct W32Class {
 static struct W32Window w32_windows[W32_MAX_WINDOWS];
 // Status bar part right-edges per window (SB_SETPARTS).
 static int w32_status_edges[W32_MAX_WINDOWS][8];
+// Common-control column titles / tree levels, per window slot.
+static char w32_cc_columns[W32_MAX_WINDOWS][8][32];
+static int w32_cc_col_count[W32_MAX_WINDOWS];
+static int w32_cc_level[W32_MAX_WINDOWS][24];
+static int w32_cc_state[W32_MAX_WINDOWS][24];
 static struct W32Class w32_classes[W32_MAX_CLASSES];
 
 // Menus. HMENU values are 0x6000 + index + 1. Items keep a
@@ -2206,6 +2219,144 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
                               part_text, -1, w32_rgb(0, 0, 0), 15);
             }
             left = right;
+        }
+        break;
+    }
+    case W32_CTRL_LISTVIEW:
+    case W32_CTRL_TREEVIEW:
+    case W32_CTRL_HEADER: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(255, 255, 255));
+        w32_frame_rect(c, x, y, win->w, win->h, w32_rgb(171, 173, 179));
+        int top = y + 1;
+        if (win->control_kind != W32_CTRL_TREEVIEW) {
+            int cols = w32_cc_col_count[index];
+            if (cols < 1) cols = 1;
+            int cx = x + 1;
+            w32_gradient_v(c, x + 1, top, win->w - 2, 22,
+                           w32_rgb(255, 255, 255), w32_rgb(240, 240, 240));
+            for (int col = 0; col < cols && col < 8; ++col) {
+                int cw = w32_status_edges[index][col];
+                if (cw <= 0) cw = (win->w - 2) / cols;
+                if (cx + cw > x + win->w - 1) cw = x + win->w - 1 - cx;
+                if (cw > 4) {
+                    w32_frame_rect(c, cx, top, cw, 22,
+                                   w32_rgb(220, 220, 220));
+                    const char* title = w32_cc_columns[index][col];
+                    if (win->control_kind == W32_CTRL_HEADER &&
+                        col < win->list_count)
+                        title = win->list_items[col];
+                    w32_draw_text(c, cx + 5, top + 3, title, -1,
+                                  w32_rgb(0, 0, 0), 15);
+                }
+                cx += cw;
+                if (cx >= x + win->w - 1) break;
+            }
+            top += 22;
+            if (win->control_kind == W32_CTRL_HEADER) break;
+        }
+        for (int i = 0; i < win->list_count; ++i) {
+            int iy = top + i * 20;
+            if (iy + 20 > y + win->h - 1) break;
+            int indent = win->control_kind == W32_CTRL_TREEVIEW
+                             ? w32_cc_level[index][i] * 18 + 18
+                             : 22;
+            if (i == win->list_sel) {
+                w32_fill_rect(c, x + 1, iy, win->w - 2, 20,
+                              w32_rgb(204, 232, 255));
+                w32_frame_rect(c, x + 1, iy, win->w - 2, 20,
+                               w32_rgb(153, 209, 255));
+            }
+            // Generic item glyph: folder/file tag square (no pixels
+            // are claimed to be a system icon).
+            w32_fill_rect(c, x + indent - 16, iy + 3, 14, 12,
+                          w32_rgb(255, 213, 79));
+            w32_frame_rect(c, x + indent - 16, iy + 3, 14, 12,
+                           w32_rgb(190, 150, 40));
+            w32_draw_text(c, x + indent + 3, iy + 2, win->list_items[i],
+                          -1, w32_rgb(0, 0, 0), 15);
+        }
+        break;
+    }
+    case W32_CTRL_TABCONTROL: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(240, 240, 240));
+        int tx = x + 2;
+        for (int i = 0; i < win->list_count; ++i) {
+            int tw = w32_text_width_scaled(win->list_items[i], -1, 15) + 18;
+            int ty = y + (i == win->list_sel ? 2 : 5);
+            w32_fill_rect(c, tx, ty, tw, 24 - (ty - y),
+                          i == win->list_sel ? w32_rgb(255, 255, 255)
+                                             : w32_rgb(230, 230, 230));
+            w32_frame_rect(c, tx, ty, tw, 24 - (ty - y),
+                           w32_rgb(180, 180, 180));
+            w32_draw_text(c, tx + 9, ty + 3, win->list_items[i], -1,
+                          w32_rgb(0, 0, 0), 15);
+            tx += tw + 2;
+            if (tx > x + win->w) break;
+        }
+        w32_fill_rect(c, x + 1, y + 26, win->w - 2, win->h - 27,
+                      w32_rgb(255, 255, 255));
+        w32_frame_rect(c, x + 1, y + 26, win->w - 2, win->h - 27,
+                       w32_rgb(180, 180, 180));
+        break;
+    }
+    case W32_CTRL_PROGRESS: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(230, 230, 230));
+        w32_frame_rect(c, x, y, win->w, win->h, w32_rgb(160, 160, 160));
+        int range = win->scroll_max - win->scroll_min;
+        if (range < 1) range = 1;
+        int pos = win->scroll_pos - win->scroll_min;
+        if (pos < 0) pos = 0;
+        if (pos > range) pos = range;
+        int fw = (win->w - 2) * pos / range;
+        if (fw > 0)
+            w32_gradient_v(c, x + 1, y + 1, fw, win->h - 2,
+                           w32_rgb(120, 220, 120), w32_rgb(30, 160, 60));
+        break;
+    }
+    case W32_CTRL_TRACKBAR: {
+        int vertical = (win->style & 2) != 0; // TBS_VERT
+        int range = win->scroll_max - win->scroll_min;
+        if (range < 1) range = 1;
+        int pos = win->scroll_pos - win->scroll_min;
+        if (pos < 0) pos = 0;
+        if (pos > range) pos = range;
+        if (vertical) {
+            w32_fill_rect(c, x + win->w / 2 - 2, y + 8, 4, win->h - 16,
+                          w32_rgb(180, 180, 180));
+            int ty = y + 8 + (win->h - 16) * pos / range;
+            w32_gradient_v(c, x + win->w / 2 - 6, ty - 5, 12, 10,
+                           w32_rgb(245, 245, 245), w32_rgb(210, 210, 210));
+            w32_frame_rect(c, x + win->w / 2 - 6, ty - 5, 12, 10,
+                           w32_rgb(140, 140, 140));
+        } else {
+            w32_fill_rect(c, x + 8, y + win->h / 2 - 2, win->w - 16, 4,
+                          w32_rgb(180, 180, 180));
+            int tx = x + 8 + (win->w - 16) * pos / range;
+            w32_gradient_v(c, tx - 5, y + win->h / 2 - 6, 10, 12,
+                           w32_rgb(245, 245, 245), w32_rgb(210, 210, 210));
+            w32_frame_rect(c, tx - 5, y + win->h / 2 - 6, 10, 12,
+                           w32_rgb(140, 140, 140));
+        }
+        break;
+    }
+    case W32_CTRL_TOOLBAR:
+    case W32_CTRL_REBAR: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(240, 240, 240));
+        w32_fill_rect(c, x, y + win->h - 1, win->w, 1,
+                      w32_rgb(200, 200, 200));
+        int tx = x + 4;
+        for (int i = 0; i < win->list_count; ++i) {
+            int tw = w32_text_width_scaled(win->list_items[i], -1, 15) + 16;
+            if (tw < 28) tw = 28;
+            if (tx + tw > x + win->w - 2) break;
+            if (i == win->list_sel)
+                w32_fill_rect(c, tx, y + 3, tw, win->h - 6,
+                              w32_rgb(204, 232, 255));
+            w32_frame_rect(c, tx, y + 3, tw, win->h - 6,
+                           w32_rgb(190, 190, 190));
+            w32_draw_text(c, tx + 8, y + (win->h - 15) / 2,
+                          win->list_items[i], -1, w32_rgb(0, 0, 0), 15);
+            tx += tw + 3;
         }
         break;
     }

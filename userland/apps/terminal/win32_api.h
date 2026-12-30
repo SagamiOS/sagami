@@ -167,6 +167,20 @@ static int w32_control_kind_of(const char* class_name) {
     if (w32_streq_ci(class_name, "SCROLLBAR")) return W32_CTRL_SCROLLBAR;
     if (w32_streq_ci(class_name, "msctls_statusbar32"))
         return W32_CTRL_STATUSBAR;
+    if (w32_streq_ci(class_name, "SysListView32"))
+        return W32_CTRL_LISTVIEW;
+    if (w32_streq_ci(class_name, "SysTreeView32"))
+        return W32_CTRL_TREEVIEW;
+    if (w32_streq_ci(class_name, "SysTabControl32"))
+        return W32_CTRL_TABCONTROL;
+    if (w32_streq_ci(class_name, "SysHeader32")) return W32_CTRL_HEADER;
+    if (w32_streq_ci(class_name, "msctls_progress32"))
+        return W32_CTRL_PROGRESS;
+    if (w32_streq_ci(class_name, "msctls_trackbar32"))
+        return W32_CTRL_TRACKBAR;
+    if (w32_streq_ci(class_name, "ToolbarWindow32"))
+        return W32_CTRL_TOOLBAR;
+    if (w32_streq_ci(class_name, "RebarWindow32")) return W32_CTRL_REBAR;
     return W32_CTRL_NONE;
 }
 static struct W32Class* w32_find_class(const char* name) {
@@ -1868,6 +1882,341 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
     }
     if (message == WM_GETFONT)
         return (w32_i64)(unsigned long)win->font_handle;
+
+    // Common controls. Item text is stored in list_items (24 slots,
+    // the same cap as LISTBOX); counts/selection in list_count/
+    // list_sel; columns in w32_cc_columns + w32_status_edges widths.
+    // Messages not handled here fall through to DefWindowProc (0),
+    // they do not fake success for data they did not store.
+    if (win->control_kind >= W32_CTRL_LISTVIEW) {
+        const unsigned char* item =
+            (const unsigned char*)(unsigned long)lparam;
+        // LVITEMW/TCITEMW/HDITEMW pszText offsets differ; read the
+        // wide text pointer for the *W message forms.
+        if (win->control_kind == W32_CTRL_LISTVIEW) {
+            if (message == 0x1004) return win->list_count; // GETITEMCOUNT
+            if (message == 0x1032) // GETSELECTEDCOUNT
+                return win->list_sel >= 0 ? 1 : 0;
+            if (message == 0x1009) { // DELETEALLITEMS
+                win->list_count = 0; win->list_sel = -1;
+                w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x1008) { // DELETEITEM
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                for (int i = at; i + 1 < win->list_count; ++i) {
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i + 1]);
+                    w32_cc_state[index][i] = w32_cc_state[index][i + 1];
+                }
+                --win->list_count; w32_invalidate_all_tops(); return 1;
+            }
+            if ((message == 0x1007 || message == 0x104D) && item) {
+                // INSERTITEMA/W: iItem at +4, pszText at +24.
+                if (win->list_count >= 24) return -1;
+                int at = *(const int*)(item + 4);
+                if (at < 0 || at > win->list_count) at = win->list_count;
+                for (int i = win->list_count; i > at; --i) {
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i - 1]);
+                    w32_cc_state[index][i] = w32_cc_state[index][i - 1];
+                }
+                void* text = *(void* const*)(item + 24);
+                if (message == 0x104D)
+                    w32_copy_wstr(win->list_items[at], 64,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(win->list_items[at], 64,
+                                 (const char*)text);
+                w32_cc_state[index][at] = 0;
+                ++win->list_count; w32_invalidate_all_tops();
+                return at;
+            }
+            if ((message == 0x1005 || message == 0x104B) && item) {
+                // GETITEMA/W
+                int at = *(const int*)(item + 4);
+                if (at < 0 || at >= win->list_count) return 0;
+                void* text = *(void* const*)(item + 24);
+                int cap = *(const int*)(item + 32);
+                if (text && cap > 0) {
+                    if (message == 0x104B)
+                        w32_copy_to_wstr((unsigned short*)text, cap,
+                                         win->list_items[at]);
+                    else
+                        w32_copy_str((char*)text, cap,
+                                     win->list_items[at]);
+                }
+                return 1;
+            }
+            if ((message == 0x1006 || message == 0x104C) && item) {
+                int at = *(const int*)(item + 4);
+                if (at < 0 || at >= win->list_count) return 0;
+                void* text = *(void* const*)(item + 24);
+                if (text) {
+                    if (message == 0x104C)
+                        w32_copy_wstr(win->list_items[at], 64,
+                                      (const unsigned short*)text);
+                    else
+                        w32_copy_str(win->list_items[at], 64,
+                                     (const char*)text);
+                }
+                w32_invalidate_all_tops(); return 1;
+            }
+            if ((message == 0x101B || message == 0x1061) && item) {
+                // INSERTCOLUMNA/W: LVCOLUMN pszText at +16, cx at +8.
+                int col = (int)wparam;
+                if (col < 0) col = w32_cc_col_count[index];
+                if (col >= 8) return -1;
+                if (col >= w32_cc_col_count[index])
+                    w32_cc_col_count[index] = col + 1;
+                void* text = *(void* const*)(item + 16);
+                if (message == 0x1061)
+                    w32_copy_wstr(w32_cc_columns[index][col], 32,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(w32_cc_columns[index][col], 32,
+                                 (const char*)text);
+                int cx = *(const int*)(item + 8);
+                if (cx > 0) w32_status_edges[index][col] = cx;
+                w32_invalidate_all_tops(); return col;
+            }
+            if (message == 0x101E) { // SETCOLUMNWIDTH
+                int col = (int)wparam;
+                if (col < 0 || col >= 8) return 0;
+                w32_status_edges[index][col] = (int)lparam;
+                w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x101D) { // GETCOLUMNWIDTH
+                int col = (int)wparam;
+                if (col < 0 || col >= 8) return 0;
+                return w32_status_edges[index][col];
+            }
+            if (message == 0x100C) { // GETNEXTITEM (selected only)
+                if ((wparam & 2) && win->list_sel > (int)lparam)
+                    return win->list_sel;
+                return -1;
+            }
+            if (message == 0x102B && item) { // SETITEMSTATE
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                w32_u32 state = *(const w32_u32*)(item + 12);
+                w32_cc_state[index][at] = (int)state;
+                if (state & 2) win->list_sel = at; // LVIS_SELECTED
+                w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x102C) { // GETITEMSTATE
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                return w32_cc_state[index][at] & (int)lparam;
+            }
+            if (message == 0x1013 || message == 0x102A) return 1;
+            if (message == 0x1036 || message == 0x1037)
+                return win->scroll_page; // extended style slot
+            if (message == 0x1003) return 0; // SETIMAGELIST: old = none
+            if (message == 0x101F) return 0; // GETHEADER: no child yet
+        }
+        if (win->control_kind == W32_CTRL_TREEVIEW) {
+            if (message == 0x1105) return win->list_count; // GETCOUNT
+            if ((message == 0x1100 || message == 0x114A) && item) {
+                // INSERTITEM: TVINSERTSTRUCT pszText at +40.
+                if (win->list_count >= 24) return 0;
+                int at = win->list_count++;
+                void* text = *(void* const*)(item + 40);
+                if (message == 0x114A)
+                    w32_copy_wstr(win->list_items[at], 64,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(win->list_items[at], 64,
+                                 (const char*)text);
+                void* parent = *(void* const*)item;
+                int level = 0;
+                if (parent) {
+                    int pi = (int)(unsigned long)parent - 0x7000;
+                    if (pi >= 0 && pi < at)
+                        level = w32_cc_level[index][pi] + 1;
+                }
+                w32_cc_level[index][at] = level;
+                w32_invalidate_all_tops();
+                return 0x7000 + at; // HTREEITEM tag
+            }
+            if (message == 0x1101) { // DELETEITEM (TVI_ROOT = all)
+                if ((unsigned long)lparam == 0xFFFF0000UL ||
+                    lparam == 0) {
+                    win->list_count = 0; win->list_sel = -1;
+                    w32_invalidate_all_tops(); return 1;
+                }
+                int at = (int)(unsigned long)lparam - 0x7000;
+                if (at < 0 || at >= win->list_count) return 0;
+                for (int i = at; i + 1 < win->list_count; ++i) {
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i + 1]);
+                    w32_cc_level[index][i] = w32_cc_level[index][i + 1];
+                }
+                --win->list_count; w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x110B) { // SELECTITEM
+                int at = (int)(unsigned long)lparam - 0x7000;
+                if (at < 0 || at >= win->list_count) return 0;
+                win->list_sel = at; w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x1102) return 1; // EXPAND: all shown
+            if (message == 0x1109) return 0; // SETIMAGELIST old
+        }
+        if (win->control_kind == W32_CTRL_TABCONTROL) {
+            if (message == 0x1304) return win->list_count;
+            if (message == 0x130B) return win->list_sel;
+            if (message == 0x130C) {
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return -1;
+                int old = win->list_sel; win->list_sel = at;
+                w32_invalidate_all_tops(); return old;
+            }
+            if (message == 0x1309) {
+                win->list_count = 0; win->list_sel = -1;
+                w32_invalidate_all_tops(); return 1;
+            }
+            if ((message == 0x1307 || message == 0x133E) && item) {
+                // INSERTITEM: TCITEM pszText at +16.
+                if (win->list_count >= 24) return -1;
+                int at = (int)wparam;
+                if (at < 0 || at > win->list_count) at = win->list_count;
+                for (int i = win->list_count; i > at; --i)
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i - 1]);
+                void* text = *(void* const*)(item + 16);
+                if (message == 0x133E)
+                    w32_copy_wstr(win->list_items[at], 64,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(win->list_items[at], 64,
+                                 (const char*)text);
+                ++win->list_count;
+                if (win->list_sel < 0) win->list_sel = 0;
+                w32_invalidate_all_tops(); return at;
+            }
+        }
+        if (win->control_kind == W32_CTRL_HEADER) {
+            if (message == 0x1200) return win->list_count;
+            if ((message == 0x1201 || message == 0x120A) && item) {
+                // INSERTITEM: HDITEM cxy +4, pszText +8.
+                if (win->list_count >= 8) return -1;
+                int at = (int)wparam;
+                if (at < 0 || at > win->list_count) at = win->list_count;
+                for (int i = win->list_count; i > at; --i) {
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i - 1]);
+                    w32_status_edges[index][i] =
+                        w32_status_edges[index][i - 1];
+                }
+                void* text = *(void* const*)(item + 8);
+                if (message == 0x120A)
+                    w32_copy_wstr(win->list_items[at], 64,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(win->list_items[at], 64,
+                                 (const char*)text);
+                int cx = *(const int*)(item + 4);
+                w32_status_edges[index][at] = cx > 0 ? cx : 100;
+                ++win->list_count;
+                w32_cc_col_count[index] = win->list_count;
+                w32_invalidate_all_tops(); return at;
+            }
+        }
+        if (win->control_kind == W32_CTRL_PROGRESS) {
+            if (message == 0x401) { // SETRANGE (packed lo/hi)
+                win->scroll_min = (short)(lparam & 0xFFFF);
+                win->scroll_max = (short)((lparam >> 16) & 0xFFFF);
+                w32_invalidate_all_tops(); return 0;
+            }
+            if (message == 0x402) { // SETPOS
+                int old = win->scroll_pos;
+                win->scroll_pos = (int)wparam;
+                w32_invalidate_all_tops(); return old;
+            }
+            if (message == 0x404) { win->scroll_page = (int)wparam; return 0; }
+            if (message == 0x405) { // STEPIT
+                int old = win->scroll_pos;
+                win->scroll_pos += win->scroll_page ? win->scroll_page : 1;
+                if (win->scroll_pos > win->scroll_max)
+                    win->scroll_pos = win->scroll_min;
+                w32_invalidate_all_tops(); return old;
+            }
+            if (message == 0x408) return win->scroll_pos; // GETPOS
+            if (message == 0x407) { // GETRANGE
+                if (wparam) return win->scroll_min;
+                return win->scroll_max;
+            }
+        }
+        if (win->control_kind == W32_CTRL_TRACKBAR) {
+            if (message == 0x400) return win->scroll_pos;
+            if (message == 0x401) return win->scroll_min;
+            if (message == 0x402) return win->scroll_max;
+            if (message == 0x405) {
+                win->scroll_pos = (int)lparam;
+                w32_invalidate_all_tops(); return 0;
+            }
+            if (message == 0x406) {
+                win->scroll_min = (short)(lparam & 0xFFFF);
+                win->scroll_max = (short)((lparam >> 16) & 0xFFFF);
+                w32_invalidate_all_tops(); return 0;
+            }
+            if (message == 0x407) { win->scroll_min = (int)lparam; return 0; }
+            if (message == 0x408) { win->scroll_max = (int)lparam; return 0; }
+        }
+        if (win->control_kind == W32_CTRL_TOOLBAR) {
+            if (message == 0x418) return win->list_count; // BUTTONCOUNT
+            if (message == 0x421) return 0; // AUTOSIZE
+            if (message == 0x430) return 0; // SETIMAGELIST old
+            if ((message == 0x41C || message == 0x44C) && item) {
+                // ADDSTRING: NUL-separated, double-NUL terminated.
+                int added = 0;
+                if (message == 0x44C) {
+                    const unsigned short* p = (const unsigned short*)item;
+                    while (*p && win->list_count < 24) {
+                        w32_copy_wstr(win->list_items[win->list_count],
+                                      64, p);
+                        ++win->list_count; ++added;
+                        while (*p) ++p;
+                        ++p;
+                    }
+                } else {
+                    const char* p = (const char*)item;
+                    while (*p && win->list_count < 24) {
+                        w32_copy_str(win->list_items[win->list_count],
+                                     64, p);
+                        ++win->list_count; ++added;
+                        while (*p) ++p;
+                        ++p;
+                    }
+                }
+                w32_invalidate_all_tops(); return added;
+            }
+        }
+        if (win->control_kind == W32_CTRL_REBAR) {
+            if (message == 0x40C) return win->list_count; // GETBANDCOUNT
+            if ((message == 0x401 || message == 0x40A) && item) {
+                // INSERTBAND: REBARBANDINFO lpText at +32 (x64).
+                if (win->list_count >= 24) return 0;
+                int at = win->list_count++;
+                void* text = *(void* const*)(item + 32);
+                if (message == 0x40A)
+                    w32_copy_wstr(win->list_items[at], 64,
+                                  (const unsigned short*)text);
+                else
+                    w32_copy_str(win->list_items[at], 64,
+                                 (const char*)text);
+                w32_invalidate_all_tops(); return 1;
+            }
+            if (message == 0x402) { // DELETEBAND
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                for (int i = at; i + 1 < win->list_count; ++i)
+                    w32_copy_str(win->list_items[i], 64,
+                                 win->list_items[i + 1]);
+                --win->list_count; w32_invalidate_all_tops(); return 1;
+            }
+        }
+    }
     // Listbox / combobox messages (LB_* 0x180, CB_* 0x140).
     if (win->control_kind == W32_CTRL_LISTBOX ||
         win->control_kind == W32_CTRL_COMBOBOX) {

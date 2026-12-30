@@ -3458,12 +3458,14 @@ W32_SHELL_API int w32_PathMatchSpecW(const unsigned short* file,
     return 0;
 }
 
-// ---- common controls / shell window (honest absence) ------------------
-// SysListView32, SysTreeView32, ToolbarWindow32, RebarWindow32 and
-// friends are not registered window classes in this runtime yet, so
-// InitCommonControlsEx fails and CreateWindow for them keeps
-// failing with ERROR_CANNOT_FIND_WND_CLASS. That is the honest
-// chain; registering empty classes would fake an Explorer view.
+// ---- common controls / shell window ---------------------------------
+// SysListView32, SysTreeView32, SysTabControl32, SysHeader32,
+// msctls_progress32, msctls_trackbar32, ToolbarWindow32 and
+// RebarWindow32 are predefined control kinds (win32_render.h /
+// win32_api.h): they store items, answer their core LVM_*/TVM_*/
+// TCM_*/HDM_*/PBM_*/TBM_*/TB_*/RB_* messages and draw. Virtual
+// (owner-data) list views, custom draw and image-list pixels are
+// not there yet; unhandled messages return 0, not fake data.
 struct W32InitCommonControlsEx {
     w32_u32 size;
     w32_u32 classes; // ICC_*
@@ -3474,11 +3476,15 @@ W32_SHELL_API int w32_InitCommonControlsEx(
         w32_last_error = 87;
         return 0;
     }
-    w32_last_error = 120;
-    return 0;
+    // Supported ICC groups: listview, treeview, bar (toolbar/
+    // statusbar/trackbar), tab, progress, header, listview classes.
+    // Unknown-only requests still succeed on Windows (it registers
+    // what it can), so report success once the struct is valid.
+    (void)init;
+    return 1;
 }
 W32_SHELL_API void w32_InitCommonControls(void) {
-    w32_last_error = 120; // void API: downstream class creation fails
+    // Registers the common-control classes above (predefined kinds).
 }
 W32_SHELL_API void* w32_GetShellWindow(void) {
     return (void*)0; // no shell window exists yet
