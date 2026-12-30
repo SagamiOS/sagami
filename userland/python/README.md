@@ -28,6 +28,7 @@ python /tmp/foo.py a b  script arguments land in sys.argv[1:]
 python -c "print(1+1)"  run a one-liner
 python --demo           run the built-in demo script
 python --gui-demo       run the built-in tkinter GUI demo
+python --pyqt-demo      run the built-in PyQt GUI demo
 python --apps           list the bundled tkinter apps
 python --app NAME       run a bundled app (see below)
 python --version
@@ -98,7 +99,7 @@ REPL. See `examples/hello.py` for a fuller sample script.
   (time/monotonic/sleep, plus `localtime`/`gmtime`/`strftime` from
   the RTC; `tm_wday`/`tm_yday` are not tracked), `random`
   (seed/random/randint/randrange/choice/shuffle/uniform), `string`
-  constants, and `tkinter` (see below).
+  constants, `tkinter`, and `PyQt5`/`PyQt6` (see below).
 - Errors look like Python: `NameError`, `TypeError`, `IndexError`,
   `KeyError`, `ZeroDivisionError`, `ValueError`, `AttributeError`,
   `SyntaxError` with file and line, and they can be caught with
@@ -167,9 +168,91 @@ Not supported, honestly:
   and many fine widget options are likewise accepted without
   visual effect.
 
-## Bundled tkinter apps
+## GUI programs (PyQt5 / PyQt6)
 
-Five practical programs in `apps/` are embedded into the shell at
+`from PyQt6.QtWidgets import QApplication, QMainWindow, ...` and
+the PyQt5 spellings both work, including
+`from PyQt5.QtWidgets import *`, `import PyQt6.QtWidgets`, scoped
+PyQt6 enums (`Qt.AlignmentFlag.AlignCenter`) and unscoped PyQt5
+enums (`Qt.AlignCenter`), and `app.exec()` / `app.exec_()`.
+Try `python --pyqt-demo`, or see `examples/pyqt_counter.py`; the
+same file runs on real PyQt6. Ctrl-Q quits, as with tkinter.
+
+This is a PyQt-compatible API layer written in Python
+(`pyqt_core.py`, `pyqt_widgets.py`, `pyqt_dialogs.py`, embedded by
+`tools/regen_pyqt_source.py` and executed lazily on first import)
+on top of the tkinter layer above. It is **not** Qt and not PyQt:
+there is no Qt library, no moc/sip, and no third-party code.
+
+Supported, close enough that ordinary small PyQt programs run as
+written:
+
+- Core: `QApplication`/`QGuiApplication`/`QCoreApplication`
+  (`exec`/`exec_`, `quit`, `processEvents`, `instance`),
+  `QObject`, `pyqtSignal`/`pyqtSlot` with `connect`/`disconnect`/
+  `emit` (slots may take fewer arguments than the signal emits, so
+  `clicked` connects to a no-argument slot), `QTimer`
+  (`start`/`stop`/`singleShot`, `timeout`), `QSettings` (ini file
+  under `/tmp`), `QEventLoop`, `QSize`/`QPoint`/`QRect`, `QDate`/
+  `QTime`/`QDateTime`, `QUrl`, `Qt` enums (both spellings).
+- Widgets: `QMainWindow` (central widget, `menuBar`, `statusBar`,
+  `addToolBar`, `addDockWidget`), `QWidget`, `QDialog`
+  (`exec`/`accept`/`reject`), `QLabel`, `QPushButton`,
+  `QToolButton`, `QCheckBox`, `QRadioButton`, `QButtonGroup`,
+  `QLineEdit` (echo modes, placeholder, `returnPressed`,
+  `textChanged`), `QTextEdit`/`QPlainTextEdit`, `QListWidget`,
+  `QComboBox`, `QSpinBox`/`QDoubleSpinBox`, `QSlider`/`QDial`/
+  `QScrollBar`, `QProgressBar`, `QGroupBox`, `QTabWidget`,
+  `QStackedWidget`, `QSplitter`, `QScrollArea`, `QTableWidget`,
+  `QTreeWidget`, `QCalendarWidget`, `QLCDNumber`, `QDateEdit`,
+  `QTimeEdit`, `QFrame`, with the usual `setText`/`text`,
+  `setEnabled`, `show`/`hide`/`close`, `resize`/`move`/
+  `setGeometry`, `setWindowTitle`, `setStyleSheet` (color and
+  background-color), `setToolTip`, and subclassing with
+  `mousePressEvent`/`keyPressEvent`/`paintEvent`/`closeEvent`
+  overrides.
+- Layouts: `QVBoxLayout`, `QHBoxLayout`, `QBoxLayout`,
+  `QGridLayout` (row/column spans and stretch), `QFormLayout`
+  (`addRow`), nested `addLayout`, `addStretch`/`addSpacing`,
+  contents margins and spacing. Widgets are reparented into the
+  layout as in Qt, so creating them without a parent and adding
+  them to a layout works.
+- Menus and actions: `QAction` (`triggered`, checkable,
+  Ctrl+letter shortcuts), `QMenu`/`QMenuBar` (`addMenu`,
+  `addAction`, `addSeparator`, context-menu `exec`), `QToolBar`,
+  `QStatusBar.showMessage`, `QDockWidget`.
+- Dialogs: `QMessageBox` (`information`/`warning`/`critical`/
+  `question`/`about`, `StandardButton` values), `QFileDialog`
+  (`getOpenFileName`/`getSaveFileName`/`getExistingDirectory`
+  returning the usual tuples), `QInputDialog`
+  (`getText`/`getInt`/`getDouble`/`getItem`), `QColorDialog`,
+  `QFontDialog`, `QProgressDialog`, `QDialogButtonBox`.
+- Gui: `QColor`, `QFont`, `QIcon`, `QPixmap` (size only),
+  `QBrush`, `QPen`, `QPalette`, `QCursor`, `QKeySequence`,
+  `QPainter` (`drawLine`/`drawRect`/`fillRect`/`drawEllipse`/
+  `drawText`/`drawPoint` on a canvas-backed widget), validators.
+
+Not supported, honestly:
+
+- This is not complete PyQt: no `QtNetwork`, `QtSql`,
+  `QtMultimedia`, `QtWebEngine`, `QGraphicsView` scene graph,
+  model/view (`QAbstractItemModel`), `QUiLoader`/`.ui` files,
+  `QResource`, translations (`tr()` is not provided), or
+  `QObject` meta-object introspection. Unknown names raise
+  `AttributeError` instead of silently succeeding.
+- One client frame, as with tkinter: the first top-level window
+  uses it, `QDialog` opens as a child window inside it, and DOOM
+  cannot run at the same time. Multiple independent top-level
+  `QWidget` windows are not separate OS windows.
+- `QThread.start()` runs `run()` synchronously (no real threads);
+  `QPixmap` does not load image files; stylesheets only apply
+  `color`/`background-color`; fonts are the fixed bitmap font;
+  text is printable ASCII. `QFileDialog` filters are accepted but
+  not applied to the listing.
+
+## Bundled apps
+
+Six practical programs in `apps/` are embedded into the shell at
 build time (`tools/appgen.cpp` turns the `.py` files into a header;
 the `.py` files are the single source of truth):
 
@@ -180,6 +263,7 @@ python --app calculator Calculator: keypad, history in /tmp
 python --app todo       Todo: tasks persisted in /tmp/todo.txt
 python --app clock      Clock: analog/digital RTC clock, stopwatch, timer
 python --app files      PyFiles: browse/preview/create/rename/delete
+python --app pyqt       PyQt demo (same as python --pyqt-demo)
 ```
 
 The shell shortcuts `notepad`, `calc`, `todo`, `clock`, and
@@ -198,8 +282,9 @@ the stopwatch/timer tick once a second.
 ## Not supported (yet)
 
 - Generators (`yield`), `async`/`await`, `match`, metaclasses
-  (the `metaclass=` keyword is parsed and ignored), descriptors
-  beyond `@property`, `__slots__` (ignored), dataclasses/Enum.
+  (the `metaclass=` keyword is parsed and ignored), `__slots__`
+  (ignored), dataclasses/Enum. Python-defined descriptors
+  (`__get__`) and `@property` do work.
   `str`/`int`/`list` subclasses pass `isinstance` but do not carry
   the built-in storage, so they do not behave as strings/lists.
 - The wider standard library: only the modules listed above exist;
@@ -218,7 +303,7 @@ the stopwatch/timer tick once a second.
   `UnboundLocalError`.
 - Unicode: strings are byte strings; `chr()` is ASCII-only and
   string methods treat bytes as characters.
-- Memory: a session allocates from a fixed 8 MiB arena with no
+- Memory: a session allocates from a fixed 24 MiB arena with no
   garbage collection. It resets when the `python` command exits;
   programs that allocate without bound end with `MemoryError`
   instead of taking the shell down. Script files are read up to
@@ -243,7 +328,12 @@ py_tk_image.h     PhotoImage/BitmapImage (PPM/PGM/PBM/XBM)
 py_tk_render.h    tkinter drawing into the client frame
 py_tk_api.h       tkinter constructors and widget methods
 py_tk_events.h    tkinter pointer/key events, timers, dialogs
-apps/             bundled tkinter apps (embedded at build time)
+py_pyqt.h         PyQt5/PyQt6 module wiring (lazy shim load)
+pyqt_core.py      PyQt shim: signals, enums, QObject, QApplication
+pyqt_widgets.py   PyQt shim: widgets and layouts
+pyqt_dialogs.py   PyQt shim: main window, menus, dialogs, painter
+py_pyqt_source.h  generated embedding of the three pyqt_*.py files
+apps/             bundled apps (embedded at build time)
 examples/         sample scripts
 tests/            host-side test (run-host-test.sh)
 ```

@@ -66,10 +66,13 @@ the kernel.
   `echo text > /tmp/file` redirection
 - Python: a built-in `python` shell command (REPL, `-c`, script
   files) running an original Python 3 subset interpreter with
-  classes/inheritance/`super()` and a tkinter-compatible GUI API
+  classes/inheritance/`super()`, a tkinter-compatible GUI API
   (`class App(tk.Tk)`, Toplevel, Menu, Scrollbar, PhotoImage;
-  `python --gui-demo`), plus five bundled tkinter apps (Notepad,
-  Calculator, Todo, Clock, PyFiles) launchable from the desktop
+  `python --gui-demo`), and a PyQt5/PyQt6-compatible GUI API
+  (`QApplication`, `QMainWindow`, widgets, layouts,
+  signals/slots, dialogs; `python --pyqt-demo`; not Qt itself),
+  plus six bundled apps (Notepad, Calculator, Todo, Clock,
+  PyFiles, PyQt demo) launchable from the desktop
   icons, the right-click menu, or `python --app NAME`;
   see `userland/python/README.md`
 - Linux compatibility: statically linked Linux x86-64 ELF programs
@@ -233,6 +236,7 @@ interactive REPL, `-c` one-liners, and running script files such as
 ```text
 python --demo
 python --gui-demo
+python --pyqt-demo
 python --apps
 python --app notepad   # or just: notepad / calc / todo / clock / pyfiles
 echo print('hello') > /tmp/hello.py
@@ -249,15 +253,23 @@ also works, including the usual `class App(tk.Tk)` pattern:
 GUI programs (Label/Button/Entry/Canvas/Toplevel/Menu/Scrollbar/
 PhotoImage, pack/grid/place, messagebox, mainloop) open in the
 desktop client window with real pointer and keyboard input.
+`from PyQt6.QtWidgets import ...` (and the PyQt5 spellings) also
+works: QApplication/QMainWindow, the common widgets, box/grid/
+form layouts, signals/slots with `pyqtSignal`, menus, timers and
+the standard dialogs, as a Python-level compatibility layer on
+top of the tkinter layer. It is not Qt/PyQt itself and does not
+cover QtNetwork/QtSql/model-view/.ui files; the exact range is
+documented in `userland/python/README.md`.
 Generators, `async`, and the wider standard library do not;
 `userland/python/README.md` documents the exact supported range.
 
-Five practical tkinter programs are bundled in
+Six practical programs are bundled in
 `userland/python/apps/` and embedded into the shell: **Notepad**
 (open/save/find/word count), **Calculator** (keypad, history saved
 to `/tmp/calc-history.txt`), **Todo** (tasks persisted in
 `/tmp/todo.txt`), **Clock** (analog/digital RTC clock, stopwatch,
-timer), and **PyFiles** (browse/preview/create/rename/delete).
+timer), **PyFiles** (browse/preview/create/rename/delete), and a
+**PyQt demo** (`python --pyqt-demo`).
 Launch them from the desktop icons above the taskbar, from the
 right-click menu, with `python --app NAME`, or with the shell
 commands `notepad`, `calc`, `todo`, `clock`, `pyfiles`. A desktop
