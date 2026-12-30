@@ -577,10 +577,14 @@ static void py_tk_pointer_event(struct PyGuiEvent* event, int line) {
                 return;
             }
         }
-        if (py_tk_focusable(hit)) py_tk_set_focus(hit);
+        if (py_tk_focusable(hit) && !py_tk_disabled(hit)) {
+            py_tk_set_focus(hit);
+        }
         py_tk_pressed_widget = hit;
-        if (hit->gui_kind == PY_TK_BUTTON || hit->gui_kind == PY_TK_CHECK ||
-            hit->gui_kind == PY_TK_RADIO) {
+        if ((hit->gui_kind == PY_TK_BUTTON ||
+             hit->gui_kind == PY_TK_CHECK ||
+             hit->gui_kind == PY_TK_RADIO) &&
+            !py_tk_disabled(hit)) {
             hit->gui_state |= PY_TK_PRESSED;
         }
         if (hit->gui_kind == PY_TK_CHECK || hit->gui_kind == PY_TK_RADIO) {
@@ -648,6 +652,20 @@ static void py_tk_pointer_event(struct PyGuiEvent* event, int line) {
         py_tk_fire_binding(hit, "<Button-3>", ev, line);
     }
     if (buttons & 1) {
+        // Button feel: dragging off a pressed button pops it back up,
+        // dragging back on sinks it again (release outside cancels).
+        if (!pressed && py_tk_pressed_widget != PY_NONE &&
+            (py_tk_pressed_widget->gui_kind == PY_TK_BUTTON ||
+             py_tk_pressed_widget->gui_kind == PY_TK_CHECK ||
+             py_tk_pressed_widget->gui_kind == PY_TK_RADIO) &&
+            !py_tk_disabled(py_tk_pressed_widget)) {
+            if (hit == py_tk_pressed_widget) {
+                py_tk_pressed_widget->gui_state |= PY_TK_PRESSED;
+            } else {
+                py_tk_pressed_widget->gui_state &= ~PY_TK_PRESSED;
+            }
+            py_tk_dirty = 1;
+        }
         if (!pressed && py_tk_pressed_widget != PY_NONE &&
             py_tk_pressed_widget->gui_kind == PY_TK_SCALE &&
             !py_tk_disabled(py_tk_pressed_widget)) {

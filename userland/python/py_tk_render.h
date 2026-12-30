@@ -264,6 +264,173 @@ static int py_tk_var_checked(struct PyObj* obj) {
     return (obj->gui_state & PY_TK_CHECKED) != 0;
 }
 
+// ---- button faces ----
+// Two bevel styles share the state logic (normal / hover / pressed /
+// checked / focused / disabled / default):
+//  - "qt" relief: the light Fusion-style face real PyQt draws on
+//    Linux (measured from PyQt6: #ABABAB border, #FEFEFE -> #EEEEEE
+//    gradient, hover keeps the bottom lighter, pressed/checked is a
+//    flat sunken #DBDBDB with a lighter inner edge, the default
+//    button gets a #26709E border and a bluish gradient, disabled
+//    keeps the gradient with a #C4C4C4 border).
+//  - raised/sunken (tkinter default): the same bevel idea in the
+//    dark desktop theme, with the classic 1px text shift when sunk.
+static unsigned int py_tk_lerp_color(unsigned int a, unsigned int b,
+                                     int num, int den) {
+    if (den <= 0) return a;
+    int r = (int)((a >> 16) & 0xFF) +
+            ((int)((b >> 16) & 0xFF) - (int)((a >> 16) & 0xFF)) * num / den;
+    int g = (int)((a >> 8) & 0xFF) +
+            ((int)((b >> 8) & 0xFF) - (int)((a >> 8) & 0xFF)) * num / den;
+    int bl = (int)(a & 0xFF) +
+             ((int)(b & 0xFF) - (int)(a & 0xFF)) * num / den;
+    return 0xFF000000u | ((unsigned int)r << 16) |
+           ((unsigned int)g << 8) | (unsigned int)bl;
+}
+
+// Rounded rectangle with a vertical gradient and a 1px border.
+// Corner pixels are blended so the curve does not look jagged.
+static void py_tk_rounded_face(int x, int y, int w, int h,
+                               unsigned int top, unsigned int bottom,
+                               unsigned int border) {
+    if (w < 4 || h < 4) {
+        py_tk_fill(x, y, w, h, top);
+        py_tk_border(x, y, w, h, border);
+        return;
+    }
+    for (int row = 0; row < h; ++row) {
+        int edge = row < h - 1 - row ? row : h - 1 - row;
+        int inset = edge == 0 ? 2 : edge == 1 ? 1 : 0;
+        unsigned int face = py_tk_lerp_color(top, bottom, row, h - 1);
+        int span_x = x + inset;
+        int span_w = w - inset * 2;
+        if (row == 0 || row == h - 1) {
+            py_tk_fill(span_x, y + row, span_w, 1, border);
+        } else {
+            py_tk_fill(span_x, y + row, span_w, 1, face);
+            py_tk_fill(span_x, y + row, 1, 1, border);
+            py_tk_fill(span_x + span_w - 1, y + row, 1, 1, border);
+        }
+        if (inset > 0) {
+            // Anti-alias the two corner steps against what is below.
+            py_tk_blend_pixel(span_x - 1, y + row, border, 110);
+            py_tk_blend_pixel(span_x + span_w, y + row, border, 110);
+        }
+    }
+}
+
+// Dotted focus rectangle just inside the face, like classic Tk/Qt
+// keyboard focus. Drawn only for the focused, enabled button.
+static void py_tk_focus_dots(int x, int y, int w, int h,
+                             unsigned int color) {
+    if (w < 10 || h < 10) return;
+    for (int px = x + 3; px < x + w - 3; px += 2) {
+        py_tk_fill(px, y + 3, 1, 1, color);
+        py_tk_fill(px, y + h - 4, 1, 1, color);
+    }
+    for (int py = y + 3; py < y + h - 3; py += 2) {
+        py_tk_fill(x + 3, py, 1, 1, color);
+        py_tk_fill(x + w - 4, py, 1, 1, color);
+    }
+}
+
+// Draw one button face. Returns the content shift (0 or 1) the
+// caller applies to text/image so a sunk button feels pressed.
+static int py_tk_draw_button_face(struct PyObj* obj, int x, int y,
+                                  int w, int h, int disabled) {
+    const char* relief = py_tk_opt_str(obj, "relief", "raised");
+    int qt = py_streq(relief, "qt") || py_streq(relief, "qtsunken") ||
+             py_streq(relief, "qtflat");
+    int flat = py_streq(relief, "flat") || py_streq(relief, "qtflat");
+    int sunken = py_streq(relief, "sunken") ||
+                 py_streq(relief, "qtsunken") ||
+                 (!disabled && (obj->gui_state & PY_TK_PRESSED));
+    int hover = !disabled && (obj->gui_state & PY_TK_HOVER);
+    int focused = !disabled && (obj->gui_state & PY_TK_FOCUSED);
+    int is_default =
+        py_streq(py_tk_opt_str(obj, "default", "normal"), "active");
+    int custom_bg = py_tk_opt_has(obj, "bg") ||
+                    py_tk_opt_has(obj, "background");
+
+    if (qt) {
+        if (flat && !hover && !sunken && !focused) {
+            return 0; // QToolButton: no face until hovered/pressed
+        }
+        unsigned int border = 0xFFABABABu;
+        unsigned int top = 0xFFFEFEFEu;
+        unsigned int bottom = hover ? 0xFFF7F7F7u : 0xFFEEEEEEu;
+        if (disabled) {
+            border = 0xFFC4C4C4u;
+            bottom = 0xFFEEEEEEu;
+        } else if (sunken) {
+            top = 0xFFDBDBDBu;
+            bottom = 0xFFDBDBDBu;
+        } else if (is_default) {
+            border = 0xFF26709Eu;
+            top = 0xFFFCFDFDu;
+            bottom = 0xFFDDE5EAu;
+        }
+        if (custom_bg) {
+            unsigned int bg = py_tk_bg(obj, top);
+            top = bg;
+            bottom = py_tk_lerp_color(bg, 0xFF000000u, sunken ? 28 : 12,
+                                      255);
+        }
+        py_tk_rounded_face(x, y, w, h, top, bottom, border);
+        if (sunken && !disabled && h > 6) {
+            // Sunken inner edge: lighter line under the top border.
+            py_tk_fill(x + 2, y + 1, w - 4, 1, 0xFFDFDFDFu);
+            py_tk_fill(x + 2, y + h - 2, w - 4, 1, 0xFFDFDFDFu);
+        }
+        if (focused && !is_default) {
+            py_tk_focus_dots(x, y, w, h, 0xFF6E6E6Eu);
+        }
+        return 0; // Fusion keeps the label still when pressed
+    }
+
+    if (flat && !hover && !sunken) {
+        if (custom_bg) py_tk_fill(x, y, w, h, py_tk_bg(obj, PY_TK_BG));
+        if (focused) py_tk_focus_dots(x, y, w, h, PY_TK_MUTED);
+        return 0;
+    }
+    // Dark bevel for tkinter buttons (raised by default).
+    unsigned int face_top = hover ? 0xFF454E5Eu : 0xFF39404Du;
+    unsigned int face_bottom = hover ? 0xFF39404Du : 0xFF2F3540u;
+    if (custom_bg) {
+        unsigned int bg = py_tk_bg(obj, PY_TK_BUTTON_BG);
+        face_top = py_tk_lerp_color(bg, 0xFFFFFFFFu, 18, 255);
+        face_bottom = py_tk_lerp_color(bg, 0xFF000000u, 18, 255);
+    }
+    if (disabled) {
+        face_top = 0xFF2C313Au;
+        face_bottom = 0xFF282C34u;
+    } else if (sunken) {
+        face_top = 0xFF262B33u;
+        face_bottom = 0xFF2C313Au;
+    }
+    py_tk_rounded_face(x, y, w, h, face_top, face_bottom,
+                       is_default && !disabled ? PY_TK_ACCENT
+                                                : 0xFF16181Du);
+    if (!disabled && w > 6 && h > 6) {
+        // Bevel light: top/left when raised, bottom/right when sunk.
+        unsigned int light = 0xFF5A6478u;
+        unsigned int shade = 0xFF1D2026u;
+        if (sunken) {
+            py_tk_fill(x + 2, y + 1, w - 4, 1, shade);
+            py_tk_fill(x + 1, y + 2, 1, h - 4, shade);
+            py_tk_fill(x + 2, y + h - 2, w - 4, 1, light);
+            py_tk_fill(x + w - 2, y + 2, 1, h - 4, light);
+        } else {
+            py_tk_fill(x + 2, y + 1, w - 4, 1, light);
+            py_tk_fill(x + 1, y + 2, 1, h - 4, light);
+            py_tk_fill(x + 2, y + h - 2, w - 4, 1, shade);
+            py_tk_fill(x + w - 2, y + 2, 1, h - 4, shade);
+        }
+    }
+    if (focused) py_tk_focus_dots(x, y, w, h, PY_TK_MUTED);
+    return sunken && !disabled ? 1 : 0;
+}
+
 static void py_tk_draw_widget(struct PyObj* obj) {
     int x = obj->gui_x;
     int y = obj->gui_y;
@@ -412,24 +579,31 @@ static void py_tk_draw_widget(struct PyObj* obj) {
             break;
         }
         case PY_TK_BUTTON: {
-            unsigned int bg = py_tk_bg(obj, PY_TK_BUTTON_BG);
-            if (!disabled && (obj->gui_state & PY_TK_PRESSED)) {
-                bg = PY_TK_ACCENT;
-            } else if (!disabled && (obj->gui_state & PY_TK_HOVER) &&
-                       !py_tk_opt_has(obj, "bg")) {
-                bg = PY_TK_BUTTON_HOVER;
-            }
-            py_tk_fill(x, y, w, h, bg);
-            py_tk_border(x, y, w, h,
-                         (obj->gui_state & PY_TK_FOCUSED) ? PY_TK_ACCENT
-                                                          : PY_TK_BORDER);
+            int shift = py_tk_draw_button_face(obj, x, y, w, h, disabled);
+            x += shift;
+            y += shift;
             {
                 struct PyObj* image = py_tk_image_of(obj);
                 const char* compound =
                     py_tk_opt_str(obj, "compound", "none");
-                unsigned int text_color =
-                    (obj->gui_state & PY_TK_PRESSED) && !disabled
-                        ? 0xFFFFFFFFu : fg;
+                const char* relief = py_tk_opt_str(obj, "relief", "raised");
+                int qt = py_streq(relief, "qt") ||
+                         py_streq(relief, "qtsunken") ||
+                         py_streq(relief, "qtflat");
+                unsigned int text_color = fg;
+                if (qt && !py_tk_opt_has(obj, "fg") &&
+                    !py_tk_opt_has(obj, "foreground")) {
+                    // Fusion label: black, grey when disabled. A flat
+                    // tool button has no face until hovered, so its
+                    // label uses the window foreground instead.
+                    int face_shown =
+                        !py_streq(relief, "qtflat") ||
+                        (obj->gui_state & (PY_TK_HOVER | PY_TK_PRESSED |
+                                           PY_TK_FOCUSED));
+                    text_color = disabled ? 0xFFBEBEBEu
+                                 : face_shown ? 0xFF000000u
+                                              : PY_TK_FG;
+                }
                 if (image != PY_NONE) {
                     int iw = py_tk_image_w(image);
                     int ih = py_tk_image_h(image);
@@ -962,15 +1136,18 @@ static void py_tk_draw_dialog(void) {
     py_tk_draw_text(x + 16, y + 44, py_tk_dialog_text,
                     py_str_len(py_tk_dialog_text), PY_TK_MUTED);
     if (py_tk_dialog_kind == 2) {
-        py_tk_fill(x + w - 196, y + h - 44, 84, 30, PY_TK_BUTTON_BG);
-        py_tk_border(x + w - 196, y + h - 44, 84, 30, PY_TK_BORDER);
+        py_tk_rounded_face(x + w - 196, y + h - 44, 84, 30, 0xFF39404Du,
+                           0xFF2F3540u, PY_TK_ACCENT);
+        py_tk_fill(x + w - 194, y + h - 43, 80, 1, 0xFF5A6478u);
         py_tk_draw_text(x + w - 196 + 30, y + h - 38, "Yes", 3, PY_TK_FG);
-        py_tk_fill(x + w - 100, y + h - 44, 84, 30, PY_TK_BUTTON_BG);
-        py_tk_border(x + w - 100, y + h - 44, 84, 30, PY_TK_BORDER);
+        py_tk_rounded_face(x + w - 100, y + h - 44, 84, 30, 0xFF39404Du,
+                           0xFF2F3540u, 0xFF16181Du);
+        py_tk_fill(x + w - 98, y + h - 43, 80, 1, 0xFF5A6478u);
         py_tk_draw_text(x + w - 100 + 33, y + h - 38, "No", 2, PY_TK_FG);
     } else {
-        py_tk_fill(x + w - 100, y + h - 44, 84, 30, PY_TK_BUTTON_BG);
-        py_tk_border(x + w - 100, y + h - 44, 84, 30, PY_TK_BORDER);
+        py_tk_rounded_face(x + w - 100, y + h - 44, 84, 30, 0xFF39404Du,
+                           0xFF2F3540u, PY_TK_ACCENT);
+        py_tk_fill(x + w - 98, y + h - 43, 80, 1, 0xFF5A6478u);
         py_tk_draw_text(x + w - 100 + 33, y + h - 38, "OK", 2, PY_TK_FG);
     }
 }
