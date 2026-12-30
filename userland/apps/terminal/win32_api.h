@@ -1374,6 +1374,68 @@ static W32_API void* w32_SetFocus(void* hwnd) {
 static W32_API void* w32_GetFocus(void) {
     return w32_focus_index >= 0 ? w32_hwnd_of(w32_focus_index) : (void*)0;
 }
+// Application caret. One per thread like Windows; Show/Hide nest.
+// EDIT controls keep their own insertion caret, so an app caret
+// on an EDIT is recorded but not double-drawn.
+static W32_API int w32_CreateCaret(void* hwnd, void* bitmap, int width,
+                                   int height) {
+    int index = w32_index_of(hwnd);
+    if (!w32_win(index)) return 0;
+    (void)bitmap; // bitmap carets draw as a solid block here
+    w32_caret_window = index;
+    w32_caret_w = width > 0 ? width : 1;
+    w32_caret_h = height > 0 ? height : 16;
+    w32_caret_shown = 0;
+    w32_caret_touch();
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_DestroyCaret(void) {
+    w32_caret_window = -1;
+    w32_caret_shown = 0;
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_SetCaretPos(int x, int y) {
+    if (w32_caret_window < 0) return 0;
+    w32_caret_x = x;
+    w32_caret_y = y;
+    w32_caret_touch();
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_GetCaretPos(struct W32Point* point) {
+    if (!point || w32_caret_window < 0) return 0;
+    point->x = w32_caret_x;
+    point->y = w32_caret_y;
+    return 1;
+}
+static W32_API int w32_ShowCaret(void* hwnd) {
+    if (w32_caret_window < 0 ||
+        w32_index_of(hwnd) != w32_caret_window)
+        return 0;
+    if (w32_caret_shown < 0) ++w32_caret_shown;
+    else w32_caret_shown = 1;
+    w32_caret_touch();
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API int w32_HideCaret(void* hwnd) {
+    if (w32_caret_window < 0 ||
+        w32_index_of(hwnd) != w32_caret_window)
+        return 0;
+    --w32_caret_shown;
+    w32_invalidate_all_tops();
+    return 1;
+}
+static W32_API w32_u32 w32_GetCaretBlinkTime(void) {
+    return (w32_u32)w32_caret_blink_ms;
+}
+static W32_API int w32_SetCaretBlinkTime(w32_u32 ms) {
+    w32_caret_blink_ms = (int)ms;
+    w32_caret_touch();
+    return 1;
+}
 static W32_API void* w32_SetCapture(void* hwnd) {
     int old = w32_capture_index;
     w32_capture_index = w32_index_of(hwnd);
@@ -1784,6 +1846,28 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
                                    w32_u64 wparam, w32_i64 lparam) {
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    if (message == WM_SETFONT) {
+        // Copy the metrics: the app may delete the HFONT right
+        // after setting it (Notepad's font dialog path does).
+        win->font_handle = (void*)(unsigned long)wparam;
+        int gi = w32_gdi_index(win->font_handle, W32_GDI_FONT);
+        if (gi >= 0) {
+            win->font_height = w32_gdi[gi].height;
+            win->font_weight = w32_gdi[gi].style;
+            win->font_italic = w32_gdi[gi].italic;
+            win->font_underline = w32_gdi[gi].underline;
+        } else {
+            win->font_height = 0;
+            win->font_weight = 0;
+            win->font_italic = 0;
+            win->font_underline = 0;
+        }
+        win->edit_scroll_x = 0;
+        if (lparam) w32_invalidate_all_tops(); // fRedraw
+        return 0;
+    }
+    if (message == WM_GETFONT)
+        return (w32_i64)(unsigned long)win->font_handle;
     // Listbox / combobox messages (LB_* 0x180, CB_* 0x140).
     if (win->control_kind == W32_CTRL_LISTBOX ||
         win->control_kind == W32_CTRL_COMBOBOX) {
@@ -1958,7 +2042,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
                 for (int i = 0; i < win->edit_caret && win->text[i];
                      ++i)
                     if (win->text[i] == '\n') ++line;
-                int visible = (win->h - 6) / 17;
+                int visible = (win->h - 6) / w32_edit_line_height(win);
                 if (visible < 1) visible = 1;
                 if (line < win->edit_scroll_line)
                     win->edit_scroll_line = line;
@@ -2065,7 +2149,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             int line = 0;
             for (int i = 0; i < win->edit_caret && win->text[i]; ++i)
                 if (win->text[i] == '\n') ++line;
-            int visible = (win->h - 6) / 17;
+            int visible = (win->h - 6) / w32_edit_line_height(win);
             if (visible < 1) visible = 1;
             if (line < win->edit_scroll_line)
                 win->edit_scroll_line = line;
@@ -2116,7 +2200,7 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             return 1;
         }
         if (message == 0x00B5) { // EM_SCROLL (SB_* in wParam)
-            int visible = (win->h - 6) / 17;
+            int visible = (win->h - 6) / w32_edit_line_height(win);
             if (visible < 1) visible = 1;
             if (wparam == 0) win->edit_scroll_line -= 1;       // LINEUP
             else if (wparam == 1) win->edit_scroll_line += 1;  // LINEDOWN
@@ -2135,43 +2219,33 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
                 if (win->text[i] == '\n') ++line;
             return line;
         }
-        if (message == 0x00D7) {         // EM_POSFROMCHAR
-            return 0;
-        }
-        if (message == 0x00D8) { // EM_CHARFROMPOS
-            // For an EDIT control lParam packs the client
-            // coordinates (MAKELPARAM x, y); a rich-edit style
-            // POINT pointer is also accepted. Return the
-            // character index in the low word and the line in
-            // the high word. Returning -1 here made a real
-            // editor spin waiting for a valid position, and
-            // dereferencing the packed form faulted.
+        if (message == 0x00D7) { // EM_POSFROMCHAR
             int px, py;
-            if (lparam > 0x10000) {
-                const int* point = (const int*)(unsigned long)lparam;
-                px = point[0];
-                py = point[1];
-            } else {
-                px = (short)(lparam & 0xFFFF);
-                py = (short)((lparam >> 16) & 0xFFFF);
+            w32_edit_pos_from_char(win, (int)wparam, &px, &py);
+            if (lparam) { // POINT* form (rich-edit style)
+                int* point = (int*)(unsigned long)lparam;
+                point[0] = px;
+                point[1] = py;
             }
-            if (px < 0) px = 0;
-            if (py < 0) py = 0;
-            int want_line = py / 16;
-            int want_col = px / 8;
-            int line = 0, col = 0, index_at = 0;
-            for (int i = 0; win->text[i]; ++i) {
-                if (line == want_line && col >= want_col) break;
-                if (win->text[i] == '\n') {
-                    if (line == want_line) break;
-                    ++line;
-                    col = 0;
-                } else {
-                    ++col;
-                }
-                index_at = i + 1;
-            }
-            return (w32_i64)((line << 16) | (index_at & 0xFFFF));
+            return (w32_i64)(((py & 0xFFFF) << 16) | (px & 0xFFFF));
+        }
+        if (message == 0x00CE) // EM_GETFIRSTVISIBLELINE
+            return (win->style & 0x0004u) ? win->edit_scroll_line : 0;
+        if (message == 0x00D8) { // EM_CHARFROMPOS
+            // lParam packs client coordinates (MAKELPARAM x, y);
+            // a POINT pointer is also accepted. The character is
+            // the one nearest the point under the real font
+            // metrics, so mouse placement and this message agree.
+            // Always the packed form for an EDIT control: a
+            // y of 7 already makes lParam > 0x10000, so guessing
+            // "pointer" from the value dereferences coordinates.
+            int px = (short)(lparam & 0xFFFF);
+            int py = (short)((lparam >> 16) & 0xFFFF);
+            int at = w32_edit_char_from_point(win, px, py);
+            int line = 0;
+            for (int i = 0; i < at && win->text[i]; ++i)
+                if (win->text[i] == '\n') ++line;
+            return (w32_i64)((line << 16) | (at & 0xFFFF));
         }
     }
     // Status bar messages (SB_* = WM_USER + n).
@@ -3523,6 +3597,40 @@ static int w32_menu_key(int code, char ch) {
     return 1; // modal: other keys do not reach the window
 }
 
+// Byte offset of the character before/after `at` in EDIT text
+// (UTF-8 sequences move as one character, like Windows).
+static int w32_edit_prev_char(struct W32Window* win, int at) {
+    if (at <= 0) return 0;
+    int i = at - 1;
+    while (i > 0 && ((unsigned char)win->text[i] & 0xC0) == 0x80) --i;
+    return i;
+}
+static int w32_edit_next_char(struct W32Window* win, int at) {
+    int length = w32_strlen(win->text);
+    if (at >= length) return length;
+    return at + w32_text_char_len(win->text, at, length - at);
+}
+static int w32_edit_is_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' ||
+           (unsigned char)c >= 0x80;
+}
+static int w32_edit_word_left(struct W32Window* win, int at) {
+    while (at > 0 && !w32_edit_is_word_char(win->text[at - 1]))
+        at = w32_edit_prev_char(win, at);
+    while (at > 0 && w32_edit_is_word_char(win->text[at - 1]))
+        at = w32_edit_prev_char(win, at);
+    return at;
+}
+static int w32_edit_word_right(struct W32Window* win, int at) {
+    int length = w32_strlen(win->text);
+    while (at < length && w32_edit_is_word_char(win->text[at]))
+        at = w32_edit_next_char(win, at);
+    while (at < length && !w32_edit_is_word_char(win->text[at]))
+        at = w32_edit_next_char(win, at);
+    return at;
+}
+
 // Poll desktop input once; queue translated messages. Returns 1 if
 // anything changed visually (hover/press), so callers can repaint.
 static int w32_poll_input(void) {
@@ -3641,6 +3749,42 @@ static int w32_poll_input(void) {
                     w32_set_focus_index(hit.window);
                     int cx, cy;
                     w32_client_point(hit.window, fx, fy, &cx, &cy);
+                    {
+                        // EDIT: click places the caret, drag
+                        // selects, double-click selects the word
+                        // (Windows behaviour; coordinates are the
+                        // control's own client coords).
+                        struct W32Window* ew = w32_win(hit.window);
+                        if (ew && ew->control_kind == W32_CTRL_EDIT &&
+                            ew->enabled) {
+                            int at = w32_edit_char_from_point(
+                                ew, cx - ew->x, cy - ew->y);
+                            if (double_click) {
+                                int len = w32_strlen(ew->text);
+                                int a = at, b = at;
+                                while (a > 0 &&
+                                       ew->text[a - 1] != ' ' &&
+                                       ew->text[a - 1] != '\n' &&
+                                       ew->text[a - 1] != '\t' &&
+                                       ew->text[a - 1] != '\r')
+                                    --a;
+                                while (b < len && ew->text[b] != ' ' &&
+                                       ew->text[b] != '\n' &&
+                                       ew->text[b] != '\t' &&
+                                       ew->text[b] != '\r')
+                                    ++b;
+                                ew->edit_sel_start = a;
+                                ew->edit_sel_end = b;
+                                w32_edit_drag_window = -1;
+                            } else {
+                                ew->edit_sel_start = ew->edit_sel_end = at;
+                                w32_edit_drag_window = hit.window;
+                                w32_edit_drag_anchor = at;
+                            }
+                            ew->edit_caret = ew->edit_sel_end;
+                            w32_caret_touch();
+                        }
+                    }
                     w32_post(hit.window,
                              double_click ? WM_LBUTTONDBLCLK
                                           : WM_LBUTTONDOWN,
@@ -3665,6 +3809,7 @@ static int w32_poll_input(void) {
                     break;
                 }
             } else if (!is_down && was_down) {
+                w32_edit_drag_window = -1;
                 if (w32_menu_press_up(fx, fy, &hit)) {
                     changed = 1;
                 } else if (w32_drag_window >= 0) {
@@ -3797,6 +3942,19 @@ static int w32_poll_input(void) {
                         changed = 1;
                     }
                 }
+            } else if (is_down && w32_edit_drag_window >= 0 &&
+                       w32_win(w32_edit_drag_window)) {
+                // Drag-selection inside an EDIT control.
+                struct W32Window* ew = w32_win(w32_edit_drag_window);
+                int cx, cy;
+                w32_client_point(w32_edit_drag_window, fx, fy, &cx, &cy);
+                int at = w32_edit_char_from_point(ew, cx - ew->x,
+                                                  cy - ew->y);
+                ew->edit_sel_start = w32_edit_drag_anchor;
+                ew->edit_sel_end = at;
+                ew->edit_caret = at;
+                w32_caret_touch();
+                changed = 1;
             } else if (!dragging && !w32_menu_is_active() &&
                        (hit.kind == W32_HIT_CLIENT ||
                         hit.kind == W32_HIT_CONTROL)) {
@@ -3951,17 +4109,41 @@ static int w32_poll_input(void) {
                         win->edit_caret = length;
                         changed = 1;
                     } else if (code == 5) { // Left
-                        if (win->edit_sel_start != win->edit_sel_end)
-                            win->edit_sel_end = win->edit_sel_start;
-                        else if (win->edit_sel_start > 0)
-                            --win->edit_sel_start, --win->edit_sel_end;
+                        if (w32_key_control_down) {
+                            int at = w32_edit_word_left(
+                                win, win->edit_sel_end);
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        } else if (win->edit_sel_start !=
+                                   win->edit_sel_end) {
+                            int at = win->edit_sel_start <
+                                             win->edit_sel_end
+                                         ? win->edit_sel_start
+                                         : win->edit_sel_end;
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        } else {
+                            int at = w32_edit_prev_char(
+                                win, win->edit_sel_start);
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        }
                         win->edit_caret = win->edit_sel_end;
                         changed = 1;
                     } else if (code == 6) { // Right
-                        if (win->edit_sel_start != win->edit_sel_end)
-                            win->edit_sel_start = win->edit_sel_end;
-                        else if (win->edit_sel_end < length)
-                            ++win->edit_sel_start, ++win->edit_sel_end;
+                        if (w32_key_control_down) {
+                            int at = w32_edit_word_right(
+                                win, win->edit_sel_end);
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        } else if (win->edit_sel_start !=
+                                   win->edit_sel_end) {
+                            int at = win->edit_sel_start >
+                                             win->edit_sel_end
+                                         ? win->edit_sel_start
+                                         : win->edit_sel_end;
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        } else {
+                            int at = w32_edit_next_char(
+                                win, win->edit_sel_end);
+                            win->edit_sel_start = win->edit_sel_end = at;
+                        }
                         win->edit_caret = win->edit_sel_end;
                         changed = 1;
                     } else if (code == 3 || code == 4) { // Up/Down
@@ -4019,7 +4201,8 @@ static int w32_poll_input(void) {
                     } else if (code == 111) { // Delete
                         if (win->edit_sel_start == win->edit_sel_end &&
                             win->edit_sel_end < length)
-                            ++win->edit_sel_end;
+                            win->edit_sel_end = w32_edit_next_char(
+                                win, win->edit_sel_end);
                         w32_control_message(
                             target, 0x00C5, 0,
                             (w32_i64)(unsigned long) "");
@@ -4033,13 +4216,18 @@ static int w32_poll_input(void) {
                     if (ch == '\b' &&
                         win->edit_sel_start == win->edit_sel_end &&
                         win->edit_sel_start > 0) {
-                        win->edit_sel_start -= 1;
+                        win->edit_sel_start = w32_edit_prev_char(
+                            win, win->edit_sel_start);
                     }
                     if (insert[0] || ch == '\b') {
                         w32_control_message(
                             target, 0x00C5 /* EM_REPLACESEL */, 0,
                             (w32_i64)(unsigned long)insert);
                         changed = 1;
+                    }
+                    if (changed) {
+                        w32_caret_touch();
+                        w32_control_message(target, 0x00D3, 0, 0);
                     }
                     if (changed && win->parent >= 0) {
                         w32_post(win->parent, WM_COMMAND,
@@ -4116,6 +4304,19 @@ static void w32_tp_timers_pump(void); // win32_notepad.h
 static int w32_pump_once(struct W32MsgOut* out) {
     w32_tp_timers_pump();
     w32_poll_input();
+    {
+        // Caret blink: repaint when the phase flips while a
+        // caret (EDIT insertion or application) is on screen.
+        static int last_blink = -1;
+        int blink = w32_caret_blink_visible();
+        if (blink != last_blink) {
+            last_blink = blink;
+            struct W32Window* focus = w32_win(w32_focus_index);
+            if ((focus && focus->control_kind == W32_CTRL_EDIT) ||
+                (w32_caret_window >= 0 && w32_caret_shown > 0))
+                w32_invalidate_all_tops();
+        }
+    }
     struct W32Msg m;
     if (w32_queue_pop(&m)) {
         w32_fill_msg(out, &m);
