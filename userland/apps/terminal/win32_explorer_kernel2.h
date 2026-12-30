@@ -841,22 +841,33 @@ static W32_API int w32_InitializeCriticalSectionAndSpinCount(
     return 1;
 }
 static W32_API int w32_InitOnceBeginInitialize(void** once, w32_u32 flags,
-                                               int* pending, void** context) {
-    (void)flags;
+                                               int* pending,
+                                               void** context) {
     if (!once) return 0;
-    if (*once) {
+    unsigned long state = (unsigned long)*once;
+    if ((state & 3ul) == 2ul) {
         if (pending) *pending = 0;
-        if (context) *context = *once;
+        if (context) *context = (void*)(state & ~3ul);
         return 1;
     }
+    if (flags & 1u) { // INIT_ONCE_CHECK_ONLY
+        if (pending) *pending = 1;
+        w32_last_error = 87;
+        return 0;
+    }
+    *once = (void*)1ul; // in progress (single thread: no waiter)
     if (pending) *pending = 1;
+    if (context) *context = (void*)0;
     return 1;
 }
 static W32_API int w32_InitOnceComplete(void** once, w32_u32 flags,
                                         void* context) {
     if (!once) return 0;
-    *once = (flags & 2) ? (void*)0 : (context ? context
-                                               : (void*)(unsigned long)1);
+    if (flags & 4u) { // INIT_ONCE_INIT_FAILED
+        *once = (void*)0;
+        return 1;
+    }
+    *once = (void*)(((unsigned long)context & ~3ul) | 2ul);
     return 1;
 }
 static W32_API void* w32_InterlockedPushEntrySList(void* head, void* entry) {

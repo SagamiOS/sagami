@@ -399,9 +399,20 @@ static W32_API int w32_InitOnceExecuteOnce(void** once, W32InitOnceFn fn,
         w32_last_error = 87;
         return 0;
     }
-    if (*once == (void*)2) return 1; // already initialised
-    if (!fn(once, param, context)) return 0;
-    *once = (void*)2;
+    // INIT_ONCE state lives in the low two bits (2 = complete);
+    // the context pointer occupies the remaining bits.
+    if (((unsigned long)*once & 3ul) == 2ul) {
+        if (context)
+            *context = (void*)((unsigned long)*once & ~3ul);
+        return 1;
+    }
+    void* produced = (void*)0;
+    if (!fn(once, param, &produced)) {
+        *once = (void*)0;
+        return 0;
+    }
+    if (context) *context = produced;
+    *once = (void*)(((unsigned long)produced & ~3ul) | 2ul);
     return 1;
 }
 // Fiber-local storage slots (callbacks run on FlsFree).
