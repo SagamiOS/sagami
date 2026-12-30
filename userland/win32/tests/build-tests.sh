@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the eighteen Win32 test programs in this directory as real
+# Build the twenty-nine Win32 test programs in this directory as real
 # PE32+ .exe files, the same way ../build-sample.sh builds the
 # sample: clang + lld-link, no Windows SDK, import libraries
 # generated from the .def files one directory up.
@@ -17,12 +17,15 @@ work="$out/.obj"
 mkdir -p "$work"
 dlltool="${LLVM_DLLTOOL:-$(command -v llvm-dlltool || command -v llvm-dlltool-23)}"
 lld="${LLD_LINK:-$(command -v lld-link || command -v lld-link-23)}"
-for dll in user32 gdi32 kernel32; do
+for dll in user32 gdi32 kernel32 ole32 shell32 advapi32 shlwapi comctl32; do
     "$dlltool" -m i386:x86-64 -d "../$dll.def" -l "$work/$dll.lib"
 done
 tests="hello gdi_drawing button messagebox menu timer child_window keyboard
 menu_basic menu_nested menu_checked menu_disabled menu_keyboard
-menu_context menu_dynamic menu_icon menu_radio menu_unicode"
+menu_context menu_dynamic menu_icon menu_radio menu_unicode
+menu2_message menu2_trackpopup menu2_focus menu2_ownerdraw
+menu2_dynamic menu2_unicode menu2_radio menu2_bitmap
+menu2_accelerator menu2_resource shell_test"
 for name in $tests; do
     # -fno-builtin: no CRT is linked, so clang must not turn the
     # hand-written copy loops into memcpy/memset calls.
@@ -31,7 +34,8 @@ for name in $tests; do
     "$lld" /subsystem:windows /entry:WinMain /nodefaultlib \
         /dynamicbase /nxcompat \
         "$work/$name.obj" "$work/user32.lib" "$work/gdi32.lib" \
-        "$work/kernel32.lib" /out:"$out/$name.exe"
+        "$work/kernel32.lib" "$work/ole32.lib" "$work/shell32.lib" \
+        "$work/advapi32.lib" "$work/shlwapi.lib" "$work/comctl32.lib" /out:"$out/$name.exe"
 done
 python3 - "$out" $tests <<'PY'
 import os, struct, sys

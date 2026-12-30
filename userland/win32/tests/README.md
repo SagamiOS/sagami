@@ -1,6 +1,6 @@
 # Win32 test programs
 
-Eighteen small Win32 programs that exercise the SagamiOS Win32
+Twenty-eight small Win32 programs that exercise the SagamiOS Win32
 runtime one feature at a time. Each is a real PE32+ `.exe` built
 the same way as `../sample.c` (clang + lld-link, no Windows SDK),
 and each also runs on Windows.
@@ -42,6 +42,16 @@ window closes:
 | `menu_icon.c` | Menu Icons | `hbmpItem` bitmaps read back OK; Red square and check-mark item chosen |
 | `menu_radio.c` | Menu Radio | Large, then Small, then Dark chosen; radio groups stay exclusive |
 | `menu_unicode.c` | Menu Unicode | Bar built with the W APIs and read back OK; File > New and Help > About chosen |
+| `menu2_message.c` | Menu Messages | ENTER/INIT/INITPOPUP/SELECT/UNINIT/EXIT/COMMAND order and parameters verified for bar, context popup and WM_MENUCHAR (Y ignored, Z executes); WM_CANCELMODE from EnableWindow |
+| `menu2_trackpopup.c` | TrackPopupMenu Flags | RETURNCMD id vs WM_COMMAND distinguished, NONOTIFY sends no notifications, Esc returns 0; alignment/animation/RTL/work-area/recurse flags accepted and popup usable |
+| `menu2_focus.c` | Menu Focus | Focus child A/B via clicks (SETFOCUS/KILLFOCUS wParam checked); focus restored to the same child after bar menu, context popup and Esc cancel |
+| `menu2_ownerdraw.c` | Owner Draw | WM_MEASUREITEM/WM_DRAWITEM parameters checked, items painted by the program; both owner items measured, drawn and chosen (no messages = FAIL, not PASS) |
+| `menu2_dynamic.c` | Menu Dynamic 2 | Runtime submenu add, separator round-trip, state/data/default set+clear, whole-bar swap, popup emptied and rebuilt; rebuilt item chosen |
+| `menu2_unicode.c` | Menu Unicode 2 | Japanese labels via W APIs read back exactly; MENUITEMINFOW cch sizing, exact/too-small buffers truncate with NUL; New and About chosen |
+| `menu2_radio.c` | Menu Radio 2 | Three radio groups stay exclusive across popups; disabled-item radio select and CheckMenuItem non-exclusivity probed; Large, Dark, High chosen |
+| `menu2_bitmap.c` | Menu Bitmaps | MF_BITMAP item, hbmpItem swap, check-mark bitmaps read back; exact pixel colors verified with GetPixel/BitBlt/GetObjectA; bitmap-only and swapped items chosen |
+| `menu2_accelerator.c` | Menu Accelerators | CreateAcceleratorTableA + TranslateAcceleratorA loop; Ctrl+N/F2/Alt+R arrive as WM_COMMAND HIWORD=1, menu choice as HIWORD=0 |
+| `menu2_resource.c` | Menu Resources | LoadMenuA/W, LoadAcceleratorsA, LoadStringA, LoadBitmapA, LoadIconA (name and id, NULL and module instance) all fail with NULL + last-error; hand-built menu still works |
 
 Notes:
 
@@ -60,6 +70,16 @@ Notes:
   `WM_CONTEXTMENU` menu; the button covers `TPM_RETURNCMD`.
 - **Menu dynamic**: the EndMenu button only reports its return
   value, since no menu is open when it is clicked.
+- **Menu test 2 series** (`menu2_*.c`): a second, deeper round
+  of menu tests. They follow the same rules (API read-back
+  self-checks, on-screen PASS/Pending/FAIL, exit codes), and
+  unsupported behavior is reported as FAIL or left Pending,
+  never counted as PASS. A few checks are visual by nature and
+  say so in the source: TrackPopupMenu alignment/animation/RTL
+  placement and whether menu bitmaps are painted in the popup
+  (their handles and pixel colors are verified by API). The
+  focus value sampled while a menu is open is shown for
+  diagnosis only; PASS checks focus after the menu closes.
 - **Keyboard**: on SagamiOS, Escape closes the window (like a
   dialog), so Escape is not part of the test.
 - `test_ext.h` declares the Win32 constants/prototypes the tests
