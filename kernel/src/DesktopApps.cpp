@@ -4,6 +4,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/Vfs.hpp"
 
 
 namespace sagami::kernel {
@@ -44,7 +45,8 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
                                      file_browser_location_ == 2 ? 66 :
                                      file_browser_location_ == 1 ? 90 :
                                      file_browser_location_ == 4 || file_browser_location_ == 5 || file_browser_location_ == 6 ? 114 :
-                                     file_browser_location_ == 7 || file_browser_location_ == 8 || file_browser_location_ == 9 ? 138 : 42;
+                                     file_browser_location_ == 7 || file_browser_location_ == 8 || file_browser_location_ == 9 ? 138 :
+                                     file_browser_location_ == 10 ? 162 : 42;
     framebuffer.fillRect({sidebar.x + 8, sidebar.y + active_sidebar_y, sidebar.width - 16, 24}, selected_bg);
     font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 48, "Home", text);
     font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 72, "System", item_text);
@@ -56,6 +58,9 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
     }
     if (content.height > 166) {
         font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 144, "FAT32 Disk", item_text);
+    }
+    if (content.height > 190) {
+        font.drawText(framebuffer, sidebar.x + 14, sidebar.y + 168, "Tmp (ramfs)", item_text);
     }
 
     const int32_t main_x = content.x + sidebar.width + 12;
@@ -72,7 +77,8 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
                        file_browser_location_ == 6 ? "/iso/boot/grub" :
                        file_browser_location_ == 7 ? "/disk" :
                        file_browser_location_ == 8 ? "/disk/scripts" :
-                       file_browser_location_ == 9 ? "/disk/docs" : "/";
+                       file_browser_location_ == 9 ? "/disk/docs" :
+                       file_browser_location_ == 10 ? "/tmp" : "/";
 
     const Rect back_button {main_x, content.y + 12, 26, 26};
     framebuffer.fillRect(back_button, sidebar_bg);
@@ -162,6 +168,28 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
         count = 1;
     }
 
+    // /tmp contents are dynamic (ramfs), so list them from the VFS
+    // instead of the static tables above.
+    char tmp_names[16][32] {};
+    const char* tmp_name_ptrs[16] {};
+    const char* tmp_type_ptrs[16] {};
+    if (file_browser_location_ == 10) {
+        count = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+            VfsDirEntry entry;
+            if (!vfsReadDir("/tmp", i, entry)) break;
+            for (uint32_t j = 0; j < sizeof(tmp_names[i]); ++j) tmp_names[i][j] = entry.name[j];
+            tmp_name_ptrs[i] = tmp_names[i];
+            tmp_type_ptrs[i] = entry.type == VfsNodeType::Directory ? "Folder" : "Text";
+            ++count;
+        }
+        names = tmp_name_ptrs;
+        types = tmp_type_ptrs;
+        if (count == 0) {
+            font.drawText(framebuffer, main_x + 10, y + 5, "(empty - create files with touch / echo >)", muted);
+        }
+    }
+
     for (uint32_t i = 0; i < count; ++i) {
         if (y + 24 > content.y + content.height - 8) {
             break;
@@ -197,6 +225,7 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
                                   file_browser_location_ == 7 ? "FAT32 partition direct from IDE master drive." :
                                   file_browser_location_ == 8 ? "Shell scripts directory." :
                                   file_browser_location_ == 9 ? "System documents directory." :
+                                  file_browser_location_ == 10 ? "Writable ramfs. Lost on reboot." :
                                   "Root of the Sagami virtual filesystem.";
         font.drawText(framebuffer, details.x + 10, details.y + 26, description, text);
     }

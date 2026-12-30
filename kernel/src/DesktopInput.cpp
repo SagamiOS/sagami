@@ -394,6 +394,13 @@ bool Desktop::activateFilesControl(const WindowModel& window) {
             return true;
         }
     }
+    if (content.height > 190) {
+        if (containsPoint({sidebar.x + 8, sidebar.y + 162, sidebar.width - 16, 24}, cursor_x_, cursor_y_)) {
+            file_browser_location_ = 10;
+            render_requested_ = true;
+            return true;
+        }
+    }
 
     const int32_t main_x = content.x + sidebar_width + 12;
     const int32_t main_w = content.width - sidebar_width - 24;
