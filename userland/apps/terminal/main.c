@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  mkdir path  create directory in /tmp\n");
     print("  touch path  create empty file in /tmp\n");
 }
 
@@ -956,6 +957,8 @@ static void run_command(const char* line) {
         command_hostname();
     } else if (streq(line, "touch") || starts_with(line, "touch ")) {
         command_touch(line + 5);
+    } else if (streq(line, "mkdir") || starts_with(line, "mkdir ")) {
+        command_mkdir(line + 5);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

@@ -46,3 +46,11 @@ static void command_touch(const char* args) {
     if (fd < 0) { print("touch: cannot create (writable: /tmp)\n"); return; }
     sagami_close(fd);
 }
+
+static void command_mkdir(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: mkdir path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    if (sagami_mkdir(path) < 0) print("mkdir: cannot create directory\n");
+}
