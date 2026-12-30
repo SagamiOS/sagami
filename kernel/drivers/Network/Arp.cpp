@@ -90,6 +90,10 @@ void arpReset() {
     g_next_slot = 0;
 }
 
+void arpLearn(Ipv4Address ip, const uint8_t mac[6]) {
+    learn(ip, mac);
+}
+
 void arpSendRequest(Ipv4Address target_ip) {
     static constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     static constexpr uint8_t kZeroMac[6] = {};

@@ -37,6 +37,9 @@ void dispatchFrame(const uint8_t* frame, uint32_t length) {
     const uint8_t* payload = frame + 14;
     const uint32_t payload_length = length - 14;
     switch (ether_type) {
+    case netdetail::kEtherTypeIpv4:
+        netdetail::ipv4Handle(frame + 6, frame, payload, payload_length);
+        break;
     case netdetail::kEtherTypeArp:
         netdetail::arpHandle(frame + 6, payload, payload_length);
         break;

@@ -101,5 +101,14 @@ void arpSendRequest(Ipv4Address target_ip);
 // returns false instead of waiting.
 bool resolveDestinationMac(Ipv4Address destination, uint8_t mac[6], bool blocking);
 void writeArpCache(TextWriter& writer);
+void arpLearn(Ipv4Address ip, const uint8_t mac[6]);
+
+// Ipv4.cpp
+void ipv4Handle(const uint8_t source_mac[6], const uint8_t destination_mac[6],
+                const uint8_t* payload, uint32_t length);
+bool ipv4Send(Ipv4Address destination, uint8_t protocol,
+              const uint8_t* payload, uint32_t length);
+bool ipv4SendFrom(Ipv4Address source, Ipv4Address destination, uint8_t protocol,
+                  const uint8_t* payload, uint32_t length);
 
 } // namespace sagami::kernel::netdetail
