@@ -144,3 +144,32 @@ static void command_wc(const char* args) {
     print_uint((unsigned int)length); print(" ");
     print(path); print("\n");
 }
+
+static void command_grep(const char* args) {
+    char pattern[64]; char name[64]; char path[64];
+    split_two_args(args, pattern, sizeof(pattern), name, sizeof(name));
+    if (pattern[0] == '\0' || name[0] == '\0') { print("usage: grep pattern path\n"); return; }
+    resolve_path(name, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("grep: no such file\n"); return; }
+    int pattern_len = strlen_s(pattern);
+    int line_start = 0;
+    for (int i = 0; i <= length; ++i) {
+        if (i == length || buffer[i] == '\n') {
+            int matched = 0;
+            for (int j = line_start; j + pattern_len <= i && !matched; ++j) {
+                int equal = 1;
+                for (int k = 0; k < pattern_len; ++k) {
+                    if (buffer[j + k] != pattern[k]) equal = 0;
+                }
+                matched = equal;
+            }
+            if (matched) {
+                printn(buffer + line_start, i - line_start);
+                print("\n");
+            }
+            line_start = i + 1;
+        }
+    }
+}
