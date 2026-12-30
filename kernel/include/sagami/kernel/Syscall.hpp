@@ -39,6 +39,7 @@ enum class SyscallNumber : uint32_t {
     Yield = 32,
     GetRandom = 33,
     Umask = 34,
+    Lseek = 35,
 };
 
 struct KernelSystemInfo {

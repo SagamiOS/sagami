@@ -427,6 +427,16 @@ uintptr_t sysUmask(SyscallRegisters& registers) {
     return previous;
 }
 
+
+uintptr_t sysLseek(SyscallRegisters& registers) {
+    File* file = kernelFdTable().get(static_cast<uint32_t>(registers.rbx));
+    if (file == nullptr || file->ops == nullptr || file->ops->seek == nullptr) {
+        return static_cast<uintptr_t>(-29); // ESPIPE
+    }
+    return static_cast<uintptr_t>(file->ops->seek(
+        *file, static_cast<int32_t>(registers.r10), static_cast<uint32_t>(registers.rdx)));
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
 Handler g_handlers[64] {};
@@ -500,6 +510,7 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Lseek)] = sysLseek;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Umask)] = sysUmask;
     g_handlers[static_cast<uint32_t>(SyscallNumber::GetRandom)] = sysGetRandom;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Yield)] = sysYield;

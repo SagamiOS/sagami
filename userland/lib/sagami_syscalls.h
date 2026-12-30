@@ -162,3 +162,7 @@ static inline int sagami_getrandom(void* buffer, int length) {
 static inline int sagami_umask(int mask) {
     return (int)sagami_syscall3(34, mask, 0, 0);
 }
+
+static inline int sagami_lseek(int fd, int offset, int whence) {
+    return (int)sagami_syscall3(35, fd, offset, whence);
+}
