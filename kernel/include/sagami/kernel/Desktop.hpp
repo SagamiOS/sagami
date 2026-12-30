@@ -203,6 +203,7 @@ private:
     bool cursor_moved_since_last_frame_ = false;
     bool terminal_history_enabled_ = true;
     uint8_t file_browser_location_ = 0;
+    uint8_t settings_page_ = 0; // 0 General, 1 Display, 2 Input
     uint32_t animation_tick_ = 0;
     bool window_animation_damage_pending_ = false;
     Rect window_animation_damage_ {};
