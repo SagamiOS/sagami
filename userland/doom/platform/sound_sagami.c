@@ -112,6 +112,9 @@ static void pump_audio(void) {
     }
 }
 
+/* Entry point for the platform layer's sleep/frame pacing. */
+void sagami_sound_pump(void) { pump_audio(); }
+
 /* ------------------------------------------------------------------ */
 /* SFX module                                                          */
 /* ------------------------------------------------------------------ */

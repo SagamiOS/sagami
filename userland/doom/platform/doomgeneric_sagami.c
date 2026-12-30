@@ -29,8 +29,8 @@
 #include "sagami_libc.h"
 #include "sagami_syscalls.h"
 
-/* Proposed syscall numbers, not yet in the kernel (see ../README.md).
- * Both are probed at runtime and fall back gracefully on -ENOSYS. */
+/* Syscall 23 is clock_ms in the kernel (Syscall.hpp). It is still
+ * probed at runtime so an older kernel falls back to TSC timing. */
 #define SAGAMI_SYSCALL_CLOCK_MS 23
 #define BACKBUFFER_ADDRESS ((void*)0x43000000u)
 #define WAD_PATH "/doom.wad"
@@ -101,13 +101,23 @@ uint32_t sagami_platform_ticks_ms(void) {
 
 uint32_t DG_GetTicksMs(void) { return sagami_platform_ticks_ms(); }
 
+/* Defined in sound_sagami.c; keeps /dev/dsp fed while DOOM sleeps
+ * between tics so music does not depend on the tic rate alone. */
+void sagami_sound_pump(void);
+
 void DG_SleepMs(uint32_t ms) {
-    /* sagami_sleep() is currently a no-op in the kernel; if it becomes
-     * a real sleep this still works, the busy-wait just ends early. */
+    /* Kernel sleep is real but rounds up to the 120 Hz timer tick
+     * (~8.3 ms), so sleep most of the interval in the kernel and
+     * spin only the remainder. Pump audio in slices meanwhile. */
     uint32_t start = DG_GetTicksMs();
-    sagami_sleep((int)ms);
     while (DG_GetTicksMs() - start < ms) {
+        uint32_t remaining = ms - (DG_GetTicksMs() - start);
+        sagami_sound_pump();
+        if (remaining > 12) {
+            sagami_sleep((int)(remaining - 9));
+        }
     }
+    sagami_sound_pump();
 }
 
 /* ------------------------------------------------------------------ */
@@ -172,9 +182,12 @@ void DG_DrawFrame(void) {
      * of 0x00RRGGBB (doomgeneric's default rgba8888 offsets). Copy
      * 1:1 with opaque alpha; the desktop scales it into the window. */
     const int count = DOOMGENERIC_RESX * DOOMGENERIC_RESY;
-    for (int i = 0; i < count; ++i) {
-        g_gfx.backbuffer[i] =
-            0xFF000000u | (DG_ScreenBuffer[i] & 0x00FFFFFFu);
+    /* Two pixels per 64-bit store, forcing opaque alpha. */
+    uint64_t* dest = (uint64_t*)g_gfx.backbuffer;
+    const uint64_t* source = (const uint64_t*)DG_ScreenBuffer;
+    for (int i = 0; i < count / 2; ++i) {
+        dest[i] = (source[i] & 0x00FFFFFF00FFFFFFull) |
+                  0xFF000000FF000000ull;
     }
     sagami_gfx_present_window(&g_gfx, DOOMGENERIC_RESX, DOOMGENERIC_RESY);
 }
