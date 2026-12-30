@@ -819,6 +819,10 @@ static PyValue py_file_method(PyValue self, const char* name, PyValue* args, int
     return py_none();
 }
 
+static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
+                                 int argc, struct PyName* kw_names,
+                                 PyValue* kw_values, int kw_count, int line);
+
 static PyValue py_call_method(PyValue self, const char* name, PyValue* args, int argc,
                               struct PyName* kw_names, PyValue* kw_values,
                               int kw_count, int line) {
@@ -837,6 +841,9 @@ static PyValue py_call_method(PyValue self, const char* name, PyValue* args, int
             return py_set_method(self, name, args, argc, line);
         case PY_T_FILE:
             return py_file_method(self, name, args, argc, line);
+        case PY_T_WIDGET:
+            return py_tk_call_method(self, name, args, argc, kw_names,
+                                     kw_values, kw_count, line);
         default:
             py_set_error("AttributeError", "object has no methods", line);
             return py_none();

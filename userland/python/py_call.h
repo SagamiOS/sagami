@@ -41,7 +41,8 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
             py_set_error("TypeError", "unbound module function", line);
             return py_none();
         }
-        return py_call_module_function(*bound_self, name, args, argc, line);
+        return py_call_module_function(*bound_self, name, args, argc, kw_names,
+                                       kw_values, kw_count, line);
     }
     if (id == PY_B_EXCEPTION) {
         // Exception("message") evaluates to the message string; `raise`

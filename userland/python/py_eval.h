@@ -35,6 +35,10 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
 static PyValue py_make_module(const char* name, int length, int line);
 static PyValue py_iterate(PyValue value, int line);
 static PyValue py_binary(const char* op, PyValue a, PyValue b, int line);
+static int py_tk_star_import(struct PyEnv* env, int line);
+static void py_tk_set_option(PyValue widget, PyValue key, PyValue value,
+                             int line);
+static PyValue py_tk_get_option(PyValue widget, PyValue key, int line);
 
 static struct PyEnv* py_env_new(struct PyEnv* parent, int is_function) {
     struct PyEnv* env = (struct PyEnv*)py_alloc((int)sizeof(struct PyEnv));
@@ -636,6 +640,9 @@ static int py_contains(PyValue container, PyValue item, int line) {
 }
 
 static PyValue py_index_value(PyValue object, PyValue index, int line) {
+    if (object.type == PY_T_WIDGET) {
+        return py_tk_get_option(object, index, line);
+    }
     if (object.type == PY_T_DICT) {
         int found = py_dict_find(object, index);
         if (found < 0) {
@@ -868,6 +875,10 @@ static void py_assign_target(struct PyNode* target, PyValue value, struct PyEnv*
         if (py_error) return;
         if (object.type == PY_T_DICT) {
             py_dict_set(object, index, value);
+            return;
+        }
+        if (object.type == PY_T_WIDGET) {
+            py_tk_set_option(object, index, value, target->line);
             return;
         }
         if (object.type == PY_T_LIST) {
@@ -1667,8 +1678,14 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                 if (py_error) return;
                 for (int i = 1; i + 1 < node->name_count; i += 2) {
                     if (node->names[i].length == 1 && node->names[i].text[0] == '*') {
+                        if (py_slice_eq(node->names[0].text,
+                                        node->names[0].length, "tkinter") &&
+                            py_tk_star_import(env, node->line)) {
+                            continue;
+                        }
                         py_set_error("ImportError",
-                                     "star imports are not supported", node->line);
+                                     "star imports are only supported for tkinter",
+                                     node->line);
                         return;
                     }
                     PyValue value;

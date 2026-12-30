@@ -362,9 +362,20 @@ static int py_is_method_name(int type, const char* name, int length) {
 static PyValue py_module_constant(const char* module, const char* name, int length,
                                   int* found);
 static int py_module_has_function(const char* module, const char* name, int length);
+// tkinter module (py_tkinter.h / py_tk_api.h, included later).
+static int py_tk_module_has(const char* name, int length);
+static PyValue py_tk_module_constant(const char* name, int length, int* found);
+static PyValue py_tk_call(const char* name, PyValue* args, int argc,
+                          struct PyName* kw_names, PyValue* kw_values,
+                          int kw_count, int line);
+static int py_tk_get_attr(PyValue value, const char* name, int length,
+                          int line, PyValue* out);
 
 static int py_get_attr(PyValue value, const char* name, int length, int line,
                        PyValue* out) {
+    if (value.type == PY_T_WIDGET) {
+        return py_tk_get_attr(value, name, length, line, out);
+    }
     if (value.type == PY_T_MODULE) {
         int found = 0;
         PyValue constant = py_module_constant(value.o->text, name, length, &found);
@@ -423,7 +434,8 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
 
 // ---- modules ----
 static const char* const py_known_modules[] = {
-    "math", "sys", "os", "os.path", "sys.stdout", "time", "random", "string"
+    "math", "sys", "os", "os.path", "sys.stdout", "time", "random", "string",
+    "tkinter", "tkinter.ttk", "tkinter.messagebox"
 };
 
 static PyValue py_make_module(const char* name, int length, int line) {
@@ -461,6 +473,10 @@ static PyValue py_module_constant(const char* module, const char* name, int leng
         if (py_slice_eq(name, length, "name")) return py_str("posix");
         if (py_slice_eq(name, length, "sep")) return py_str("/");
         if (py_slice_eq(name, length, "linesep")) return py_str("\n");
+    } else if (py_streq(module, "tkinter") ||
+               py_streq(module, "tkinter.ttk") ||
+               py_streq(module, "tkinter.messagebox")) {
+        return py_tk_module_constant(name, length, found);
     } else if (py_streq(module, "string")) {
         if (py_slice_eq(name, length, "ascii_lowercase")) {
             return py_str("abcdefghijklmnopqrstuvwxyz");
@@ -510,6 +526,10 @@ static int py_module_has_function(const char* module, const char* name, int leng
     else if (py_streq(module, "sys.stdout")) { table = stdout_funcs; count = 2; }
     else if (py_streq(module, "time")) { table = time_funcs; count = 3; }
     else if (py_streq(module, "random")) { table = random_funcs; count = 7; }
+    else if (py_streq(module, "tkinter") || py_streq(module, "tkinter.ttk") ||
+             py_streq(module, "tkinter.messagebox")) {
+        return py_tk_module_has(name, length);
+    }
     for (int i = 0; i < count; ++i) {
         if (py_slice_eq(name, length, table[i])) return 1;
     }
@@ -517,8 +537,15 @@ static int py_module_has_function(const char* module, const char* name, int leng
 }
 
 static PyValue py_call_module_function(PyValue module, const char* name, PyValue* args,
-                                       int argc, int line) {
+                                       int argc, struct PyName* kw_names,
+                                       PyValue* kw_values, int kw_count,
+                                       int line) {
     const char* mod = module.o->text;
+    if (py_streq(mod, "tkinter") || py_streq(mod, "tkinter.ttk") ||
+        py_streq(mod, "tkinter.messagebox")) {
+        return py_tk_call(name, args, argc, kw_names, kw_values, kw_count,
+                          line);
+    }
     if (py_streq(mod, "sys") && py_streq(name, "exit")) {
         if (argc > 0 && args[0].type != PY_T_NONE) {
             PyValue text = py_to_str(args[0]);

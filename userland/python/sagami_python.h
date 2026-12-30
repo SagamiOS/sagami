@@ -13,6 +13,10 @@
 #include "py_eval.h"
 #include "py_builtins.h"
 #include "py_methods.h"
+#include "py_tkinter.h"
+#include "py_tk_render.h"
+#include "py_tk_api.h"
+#include "py_tk_events.h"
 #include "py_call.h"
 
 #define SAGAMI_PYTHON_VERSION "3.11.0 (SagamiOS Python subset)"
@@ -22,6 +26,7 @@
 __attribute__((unused)) static void py_session_begin(struct PyPlatform* platform, const char* argv0,
                              const char* const* extra_argv, int extra_argc) {
     py_arena_used = 0;
+    py_tk_reset();
     py_platform = platform;
     py_clear_error();
     py_depth = 0;
