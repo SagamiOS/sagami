@@ -44,3 +44,8 @@ DragQueryFileA
 DragFinish
 DragQueryPoint
 CommandLineToArgvW
+ILCloneFull
+SHAlloc
+SHFree
+SHGetMalloc
+SHGetNameFromIDList

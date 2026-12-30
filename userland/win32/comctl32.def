@@ -2,3 +2,9 @@ LIBRARY comctl32
 EXPORTS
 InitCommonControlsEx
 InitCommonControls
+ImageList_Add
+ImageList_Create
+ImageList_Destroy
+ImageList_Draw
+ImageList_GetImageCount
+ImageList_Remove

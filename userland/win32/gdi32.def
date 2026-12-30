@@ -166,3 +166,7 @@ PathToRegion
 GetTextFaceA
 GetTextCharset
 GetFontLanguageInfo
+ExcludeClipRect
+GetClipRgn
+GetObjectW
+IntersectClipRect

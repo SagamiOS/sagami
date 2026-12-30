@@ -28,3 +28,4 @@ DoDragDrop
 OleSetClipboard
 OleGetClipboard
 OleIsCurrentClipboard
+CoLockObjectExternal
