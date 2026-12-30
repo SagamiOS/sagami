@@ -145,6 +145,8 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Input/Ps2Mouse.cpp \
 	kernel/drivers/Network/Network.cpp \
 	kernel/drivers/Network/Socket.cpp \
+	kernel/drivers/Network/NetUtil.cpp \
+	kernel/drivers/Network/NetStack.cpp \
 	kernel/drivers/Storage/Ata.cpp \
 	kernel/drivers/Storage/Fat32.cpp \
 	kernel/drivers/Video/Bga.cpp \

@@ -1,0 +1,85 @@
+#pragma once
+
+#include <stdint.h>
+
+// Poll-driven IPv4 network stack on top of the raw Ethernet driver in
+// Network.hpp. There is no receive interrupt and no background thread:
+// received frames are processed when netStackPoll() runs, which every
+// blocking call below (and formatNetConfig) does on behalf of its caller.
+
+namespace sagami::kernel {
+
+struct Ipv4Address {
+    uint8_t octet[4] {};
+};
+
+constexpr Ipv4Address ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return Ipv4Address{{a, b, c, d}};
+}
+
+bool ipv4Equal(Ipv4Address a, Ipv4Address b);
+bool ipv4IsZero(Ipv4Address address);
+bool ipv4IsBroadcast(Ipv4Address address);
+bool parseIpv4(const char* text, Ipv4Address& out);
+// Writes "a.b.c.d" plus a NUL terminator; returns the length without NUL.
+uint32_t formatIpv4(Ipv4Address address, char* out, uint32_t capacity);
+uint32_t formatMacAddress(const uint8_t mac[6], char* out, uint32_t capacity);
+
+// Internet checksum (RFC 1071). Pass a running sum as `initial` to cover
+// a pseudo-header plus payload; a valid header checksums to zero.
+uint16_t netChecksum(const void* data, uint32_t length, uint32_t initial = 0);
+uint32_t netChecksumPartial(const void* data, uint32_t length, uint32_t initial = 0);
+
+struct NetConfig {
+    bool configured = false;
+    bool dhcp = false;
+    Ipv4Address address {};
+    Ipv4Address netmask {};
+    Ipv4Address gateway {};
+    Ipv4Address dns {};
+    uint32_t lease_seconds = 0;
+};
+
+struct NetStats {
+    uint32_t eth_rx = 0;
+    uint32_t eth_tx = 0;
+    uint32_t eth_unknown_type = 0;
+    uint32_t arp_rx = 0;
+    uint32_t arp_tx = 0;
+    uint32_t ipv4_rx = 0;
+    uint32_t ipv4_tx = 0;
+    uint32_t ipv4_drops = 0;
+    uint32_t icmp_rx = 0;
+    uint32_t icmp_tx = 0;
+    uint32_t udp_rx = 0;
+    uint32_t udp_tx = 0;
+    uint32_t udp_no_listener = 0;
+    uint32_t tcp_rx = 0;
+    uint32_t tcp_tx = 0;
+    uint32_t tcp_retransmits = 0;
+    uint32_t dhcp_tx = 0;
+    uint32_t dhcp_rx = 0;
+    uint32_t dns_queries = 0;
+    uint32_t dns_failures = 0;
+};
+
+// Resets stack state. Call after the Ethernet driver is initialized.
+void netStackInitialize();
+// Drains the receive ring and dispatches frames; also drives DHCP
+// retransmission/renewal timers.
+void netStackPoll();
+
+NetConfig netConfig();
+NetStats netStats();
+// Installs a static configuration (clears any DHCP lease state).
+bool netSetStaticConfig(Ipv4Address address, Ipv4Address netmask,
+                        Ipv4Address gateway, Ipv4Address dns);
+// Routing decision: the next-hop IPv4 address for a destination
+// (the destination itself on-link, the gateway off-link, or the
+// broadcast address). Returns false when no route exists.
+bool netRouteNextHop(Ipv4Address destination, Ipv4Address& next_hop);
+// Human-readable configuration, routes, ARP cache and counters for
+// /proc/net style display. Polls the stack first so the values are fresh.
+uint32_t formatNetConfig(char* out, uint32_t capacity);
+
+} // namespace sagami::kernel

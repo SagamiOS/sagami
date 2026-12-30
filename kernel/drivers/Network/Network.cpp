@@ -1,5 +1,7 @@
 #include "sagami/kernel/Network.hpp"
 
+#include "sagami/kernel/NetStack.hpp"
+
 #include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/Pci.hpp"
 #include "sagami/kernel/Serial.hpp"
@@ -358,6 +360,7 @@ File g_net_file {
 void initializeNetwork() {
     g_net = {};
     pciScan(pciNetworkScanCallback, nullptr);
+    netStackInitialize();
     if (!g_net.initialized) {
         serialWrite("net: no supported e1000 device found\n");
     }
@@ -410,7 +413,10 @@ uint32_t formatNetworkStatus(char* out, uint32_t capacity) {
     appendUint(out, index, capacity, status.tx_packets);
     appendText(out, index, capacity, "\nRXDrops: ");
     appendUint(out, index, capacity, status.rx_drops);
-    appendText(out, index, capacity, "\nIPv4: pending DHCP/ARP/TCP stack\n");
+    appendText(out, index, capacity, "\n");
+    if (index + 1 < capacity) {
+        index += formatNetConfig(out + index, capacity - index);
+    }
     return stringLength(out);
 }
 

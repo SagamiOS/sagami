@@ -1,0 +1,95 @@
+#pragma once
+
+#include "sagami/kernel/NetStack.hpp"
+
+#include <stdint.h>
+
+// Shared internals for the network stack translation units. Not part of
+// the public kernel API.
+
+namespace sagami::kernel::netdetail {
+
+constexpr uint16_t kEtherTypeIpv4 = 0x0800;
+constexpr uint16_t kEtherTypeArp = 0x0806;
+constexpr uint8_t kProtoIcmp = 1;
+constexpr uint8_t kProtoTcp = 6;
+constexpr uint8_t kProtoUdp = 17;
+constexpr uint32_t kMtu = 1500;
+
+inline uint16_t read16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t read32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+inline void write16(uint8_t* p, uint16_t value) {
+    p[0] = static_cast<uint8_t>(value >> 8);
+    p[1] = static_cast<uint8_t>(value);
+}
+
+inline void write32(uint8_t* p, uint32_t value) {
+    p[0] = static_cast<uint8_t>(value >> 24);
+    p[1] = static_cast<uint8_t>(value >> 16);
+    p[2] = static_cast<uint8_t>(value >> 8);
+    p[3] = static_cast<uint8_t>(value);
+}
+
+inline void copyBytes(uint8_t* dst, const uint8_t* src, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        dst[i] = src[i];
+    }
+}
+
+inline void zeroBytes(uint8_t* dst, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        dst[i] = 0;
+    }
+}
+
+inline bool equalBytes(const uint8_t* a, const uint8_t* b, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline Ipv4Address readIp(const uint8_t* p) {
+    return ipv4(p[0], p[1], p[2], p[3]);
+}
+
+inline void writeIp(uint8_t* p, Ipv4Address address) {
+    copyBytes(p, address.octet, 4);
+}
+
+// State owned by NetStack.cpp.
+NetConfig& configRef();
+NetStats& statsRef();
+const uint8_t* macAddress();
+bool linkReady();
+bool inPollContext();
+bool ethSend(const uint8_t destination_mac[6], uint16_t ether_type,
+             const uint8_t* payload, uint32_t length);
+// Milliseconds from the 120 Hz timer tick; stays 0 until the timer runs,
+// so blocking waits also carry an iteration budget (see waitFor).
+uint64_t nowMs();
+bool waitFor(bool (*condition)(void*), void* context, uint32_t timeout_ms);
+
+// Bounded text builder for the format* functions.
+struct TextWriter {
+    char* out = nullptr;
+    uint32_t capacity = 0;
+    uint32_t length = 0;
+
+    void text(const char* value);
+    void character(char value);
+    void uint(uint32_t value);
+    void ip(Ipv4Address address);
+    void mac(const uint8_t address[6]);
+};
+
+} // namespace sagami::kernel::netdetail
