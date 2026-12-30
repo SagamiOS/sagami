@@ -21,19 +21,7 @@ constexpr uint32_t kSvgaRegBpp = 7;
 constexpr uint32_t kSvgaRegBytesPerLine = 12;
 constexpr uint32_t kSvgaRegFbStart = 13;
 
-constexpr uint32_t kSvgaCommandDefineGMRFB = 0;
-constexpr uint32_t kSvgaCommandBlitGMRFBToScreen = 1;
-constexpr uint32_t kSvgaCommandUpdate = 2;
-
-// Backdoor magic value
-constexpr uint32_t kVmwareBackdoorMagic = 0x5658;
-
-// Structure for SVGACmdHeader (simplified)
-struct SvgacoCmdHeader {
-    uint32_t id;
-    uint32_t size;
-    uint32_t command;
-} __attribute__((packed));
+constexpr uint32_t kSvgaIdVersion2 = 0x90000002u;
 
 struct VmwareScanResult {
     PciDevice device {};
@@ -89,9 +77,20 @@ void initializeVmwareGuest() {
     }
     g_io_port = bar0 & 0xFFFFFFFCu;
 
-    // Enable the VMWare backdoor
     const uint32_t command_status = pciReadConfig32(g_scan_result.device.bus, g_scan_result.device.slot, g_scan_result.device.function, 0x04);
     pciWriteConfig32(g_scan_result.device.bus, g_scan_result.device.slot, g_scan_result.device.function, 0x04, command_status | 0x00000005u);
+
+    // Negotiate the SVGA ID; only claim the device when it answers
+    // with a version this driver understands.
+    writeVmwareReg(kSvgaRegId, kSvgaIdVersion2);
+    const uint32_t id = readVmwareReg(kSvgaRegId);
+    if (id < 0x90000000u || id > kSvgaIdVersion2) {
+        serialWrite("vmware: unsupported SVGA id ");
+        serialWriteHex(id);
+        serialWrite("\n");
+        g_io_port = 0;
+        return;
+    }
 
     g_available = true;
     serialWrite("vmware: VMWare SVGA II driver ready\n");
@@ -110,7 +109,6 @@ bool vmwareGuestPollDisplayChange(uint32_t current_width, uint32_t current_heigh
     // Read the current mode from the SVGA registers
     uint32_t width = readVmwareReg(kSvgaRegWidth);
     uint32_t height = readVmwareReg(kSvgaRegHeight);
-    uint32_t bpp = readVmwareReg(kSvgaRegBpp);
 
     // SagamiOS Framebuffer assumes 32-bpp (4 bytes per pixel).
     // If we accept 24-bpp, Framebuffer will write out of bounds and shear.

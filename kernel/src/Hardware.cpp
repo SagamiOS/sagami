@@ -66,7 +66,6 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         } else if (pci.subclass == 0x06 && pci.prog_if == 0x01) {
             device.driver = "ahci";
             device.description = "AHCI SATA storage controller";
-            device.supported = true;
         } else if (pci.subclass == 0x06) {
             device.driver = "sata";
             device.description = "SATA storage controller";
@@ -87,7 +86,7 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         } else {
             device.driver = pci.subclass == 0x00 ? "ethernet" : "network";
             device.description = pci.subclass == 0x00 ? "Ethernet network controller" : "Network controller";
-            device.supported = pci.subclass == 0x00;
+            device.supported = false;
         }
         break;
     case 0x03:
@@ -101,11 +100,9 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         if (pci.subclass == 0x03) {
             device.driver = "hda";
             device.description = "High Definition Audio controller";
-            device.supported = true;
         } else if (pci.subclass == 0x01) {
             device.driver = "audio";
             device.description = "Multimedia audio controller";
-            device.supported = true;
         } else {
             device.driver = "multimedia";
             device.description = "Multimedia controller";
@@ -115,7 +112,6 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         device.category = HardwareCategory::Bridge;
         device.driver = "bridge";
         device.description = "PCI bridge device";
-        device.supported = true;
         break;
     case 0x0C:
         if (pci.subclass == 0x03) {
@@ -125,7 +121,6 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
                             pci.prog_if == 0x10 ? "ohci" :
                             pci.prog_if == 0x00 ? "uhci" : "usb";
             device.description = usbControllerName(pci.prog_if);
-            device.supported = true;
         }
         break;
     default:
@@ -218,7 +213,7 @@ uint32_t formatHardwareDeviceList(char* out, uint32_t capacity) {
         appendText(out, index, capacity, " ");
         appendText(out, index, capacity, device.driver);
         appendText(out, index, capacity, " ");
-        appendText(out, index, capacity, device.supported ? "detected" : "stub");
+        appendText(out, index, capacity, device.supported ? "driver" : "detected");
         appendText(out, index, capacity, " ");
         appendText(out, index, capacity, device.description);
         appendText(out, index, capacity, "\n");
