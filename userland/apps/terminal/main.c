@@ -492,6 +492,7 @@ static void command_help(void) {
     print("  reboot      reboot the system\n");
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
+    print("  hostname    show host name\n");
 }
 
 static void command_ls(const char* args) {
@@ -837,6 +838,8 @@ static void command_cd(const char* args) {
     print("cd: no such directory\n");
 }
 
+#include "commands.h"
+
 static void run_command(const char* line);
 
 static void command_sh(const char* args) {
@@ -948,6 +951,8 @@ static void run_command(const char* line) {
         command_ls(line + 2);
     } else if (starts_with(line, "cat ")) {
         command_cat(line + 3);
+    } else if (streq(line, "hostname")) {
+        command_hostname();
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

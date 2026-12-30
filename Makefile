@@ -49,7 +49,7 @@ else
 USER_LINKER_SCRIPT := userland/init/linker.ld
 endif
 
-USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h
+USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h userland/apps/terminal/commands.h
 ifneq ($(filter $(USER_PROGRAM),terminal swm),)
 USER_MAIN_DEPS += userland/apps/terminal/main.c
 endif
