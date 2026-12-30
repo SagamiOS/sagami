@@ -282,7 +282,30 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     }
 
     int32_t y = content.y + 18;
-    font.drawText(framebuffer, main_x, y, "General", text);
+    font.drawText(framebuffer, main_x, y, settings_page_ == 1 ? "Display" : settings_page_ == 2 ? "Input" : "General", text);
+    if (settings_page_ != 0) {
+        const Rect info {main_x, y + 26, main_w, 150};
+        framebuffer.fillRect(info, card);
+        framebuffer.drawRect(info, border);
+        char resolution_text[24];
+        formatResolution(resolution_text, screen_width_, screen_height_);
+        if (settings_page_ == 1) {
+            font.drawText(framebuffer, info.x + 14, info.y + 14, "Resolution", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 38, resolution_text, muted);
+            font.drawText(framebuffer, info.x + 14, info.y + 62, "Video backend", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 86, compactVideoBackendName(), muted);
+            font.drawText(framebuffer, info.x + 14, info.y + 110, "Mode set", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 134, compactModeStatus(), muted);
+        } else {
+            font.drawText(framebuffer, info.x + 14, info.y + 14, "Keyboard", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 38, "PS/2 keyboard, US layout", muted);
+            font.drawText(framebuffer, info.x + 14, info.y + 62, "Mouse", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 86, "PS/2 mouse, wheel supported", muted);
+            font.drawText(framebuffer, info.x + 14, info.y + 110, "USB HID", text);
+            font.drawText(framebuffer, info.x + 14, info.y + 134, "UHCI keyboard/mouse when present", muted);
+        }
+        return;
+    }
     if (main_w > 340) {
         font.drawText(framebuffer, main_x + main_w - 128, y, "Saved instantly", muted);
     }
