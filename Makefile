@@ -3,8 +3,13 @@ USER_PROGRAM ?= terminal
 SAGAMI_RUN_INIT_ELF ?= 1
 BOOT_WIDTH ?= 1024
 BOOT_HEIGHT ?= 768
-BUILD_STAMP ?= $(shell date +%Y%m%d.%H%M%S)
-$(info USER_PROGRAM at top: $(USER_PROGRAM))
+ifdef SOURCE_DATE_EPOCH
+BUILD_STAMP ?= $(shell date -u -d @$(SOURCE_DATE_EPOCH) +%Y%m%d.%H%M%S 2>/dev/null || echo dev)
+else
+BUILD_STAMP ?= dev
+endif
+GRUB_MKRESCUE ?= grub-mkrescue
+OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE.fd
 USERLAND_BUILD_DIR := build/userland/$(USER_PROGRAM)
 ISO_DIR := $(BUILD_DIR)/iso
 KERNEL := $(BUILD_DIR)/sagami-os.elf
@@ -54,24 +59,19 @@ CC ?= gcc
 AS := gcc
 OBJCOPY ?= objcopy
 
-CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Ikernel/include -Ibuild/generated
-CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Iuserland/lib -Ibuild/generated
+CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Werror -MMD -MP -Ikernel/include -Ibuild/generated
+CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Werror -Iuserland/lib -Ibuild/generated
 ASFLAGS := -m64 -mcmodel=large -mno-red-zone -ffreestanding -fno-pic -fno-pie
 ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
 CXXFLAGS += -DSAGAMI_BUILD_ID='"prerelease.$(BUILD_STAMP)"'
-$(info USER_PROGRAM is $(USER_PROGRAM))
 ifeq ($(USER_PROGRAM),terminal)
 CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"terminal\""
-$(info Setting init program to terminal)
 else ifeq ($(USER_PROGRAM),swm)
 CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"swm\""
-$(info Setting init program to swm)
 else
 CXXFLAGS += -DSAGAMI_INIT_PROGRAM_NAME="\"$(USER_PROGRAM)\""
-$(info Setting init program to $(USER_PROGRAM))
 endif
-LDFLAGS := -m elf_x86_64 -z max-page-size=0x1000 -T kernel/linker.ld -nostdlib
-USER_LDFLAGS := -m elf_x86_64 -z max-page-size=0x1000 -T userland/$(USER_PROGRAM)/linker.ld -nostdlib
+LDFLAGS := -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack -T kernel/linker.ld -nostdlib
 
 ifeq ($(SAGAMI_RUN_USERMODE_TEST),1)
 CXXFLAGS += -DSAGAMI_RUN_USERMODE_TEST=1
@@ -80,68 +80,77 @@ ifeq ($(SAGAMI_RUN_INIT_ELF),1)
 CXXFLAGS += -DSAGAMI_RUN_INIT_ELF=1
 endif
 
+KERNEL_ASM_SOURCES := \
+	kernel/arch/x86/boot.S \
+	kernel/arch/x86/gdt_load.S \
+	kernel/arch/x86/interrupts.S \
+	kernel/arch/x86/syscall.S \
+	kernel/arch/x86/user_mode.S \
+	kernel/arch/x86/user_test.S
+
+KERNEL_CXX_SOURCES := \
+	kernel/src/Acpi.cpp \
+	kernel/src/Apic.cpp \
+	kernel/src/BootInfo.cpp \
+	kernel/src/Desktop.cpp \
+	kernel/src/DesktopLoop.cpp \
+	kernel/src/DirtyRegion.cpp \
+	kernel/src/DisplayDevice.cpp \
+	kernel/src/ElfLoader.cpp \
+	kernel/src/File.cpp \
+	kernel/src/Font.cpp \
+	kernel/src/Framebuffer.cpp \
+	kernel/src/Gdt.cpp \
+	kernel/src/Hardware.cpp \
+	kernel/src/Idt.cpp \
+	kernel/src/InitProcess.cpp \
+	kernel/src/InputDevice.cpp \
+	kernel/src/InputQueue.cpp \
+	kernel/src/Memory.cpp \
+	kernel/src/MemoryObject.cpp \
+	kernel/src/Paging.cpp \
+	kernel/src/Pci.cpp \
+	kernel/src/PhysicalMemory.cpp \
+	kernel/src/Pic.cpp \
+	kernel/src/Pit.cpp \
+	kernel/src/Rtc.cpp \
+	kernel/src/Scheduler.cpp \
+	kernel/src/Serial.cpp \
+	kernel/src/Syscall.cpp \
+	kernel/src/UsbHci.cpp \
+	kernel/src/UserAccess.cpp \
+	kernel/src/UserMode.cpp \
+	kernel/src/UserModeTest.cpp \
+	kernel/src/UserProcess.cpp \
+	kernel/src/Vfs.cpp \
+	kernel/src/VgaText.cpp \
+	kernel/src/VideoDriver.cpp \
+	kernel/src/main.cpp \
+	kernel/modules/Audio.cpp \
+	kernel/modules/VboxGuest.cpp \
+	kernel/modules/VmwareGuest.cpp \
+	kernel/drivers/Input/Ps2Controller.cpp \
+	kernel/drivers/Input/Ps2Input.cpp \
+	kernel/drivers/Input/Ps2Keyboard.cpp \
+	kernel/drivers/Input/Ps2Mouse.cpp \
+	kernel/drivers/Network/Network.cpp \
+	kernel/drivers/Network/Socket.cpp \
+	kernel/drivers/Storage/Ata.cpp \
+	kernel/drivers/Storage/Fat32.cpp \
+	kernel/drivers/Video/Bga.cpp
+
 OBJS := \
-	$(BUILD_DIR)/boot.o \
-	$(BUILD_DIR)/gdt_load.o \
-	$(BUILD_DIR)/interrupts.o \
-	$(BUILD_DIR)/syscall.o \
-	$(BUILD_DIR)/user_mode.o \
-	$(BUILD_DIR)/user_test.o \
-	$(BUILD_DIR)/Acpi.o \
-	$(BUILD_DIR)/Apic.o \
-	$(BUILD_DIR)/Audio.o \
-	$(BUILD_DIR)/Bga.o \
-	$(BUILD_DIR)/main.o \
-	$(BUILD_DIR)/BootInfo.o \
+	$(patsubst %.S,$(BUILD_DIR)/%.o,$(notdir $(KERNEL_ASM_SOURCES))) \
+	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(notdir $(KERNEL_CXX_SOURCES))) \
 	$(GENERATED_CURSOR_OBJ) \
 	$(GENERATED_WALLPAPER_OBJ) \
-	$(BUILD_DIR)/Desktop.o \
-	$(BUILD_DIR)/DesktopLoop.o \
-	$(BUILD_DIR)/DirtyRegion.o \
-	$(BUILD_DIR)/DisplayDevice.o \
-	$(BUILD_DIR)/File.o \
-	$(BUILD_DIR)/Framebuffer.o \
-	$(BUILD_DIR)/Font.o \
 	$(GENERATED_FONT_OBJ) \
-	$(BUILD_DIR)/Gdt.o \
-	$(BUILD_DIR)/Hardware.o \
-	$(BUILD_DIR)/Idt.o \
-	$(BUILD_DIR)/InitProcess.o \
-	$(BUILD_DIR)/InputQueue.o \
-	$(BUILD_DIR)/InputDevice.o \
-	$(BUILD_DIR)/MemoryObject.o \
-	$(BUILD_DIR)/Network.o \
-	$(BUILD_DIR)/Pic.o \
-	$(BUILD_DIR)/Pci.o \
-	$(BUILD_DIR)/Paging.o \
-	$(BUILD_DIR)/PhysicalMemory.o \
-	$(BUILD_DIR)/Pit.o \
-	$(BUILD_DIR)/Rtc.o \
-	$(BUILD_DIR)/Ps2Controller.o \
-	$(BUILD_DIR)/Ps2Input.o \
-	$(BUILD_DIR)/Ps2Keyboard.o \
-	$(BUILD_DIR)/Ps2Mouse.o \
-	$(BUILD_DIR)/Serial.o \
-	$(BUILD_DIR)/Socket.o \
-	$(BUILD_DIR)/Syscall.o \
-	$(BUILD_DIR)/UserAccess.o \
-	$(BUILD_DIR)/ElfLoader.o \
-	$(BUILD_DIR)/UserProcess.o \
-	$(BUILD_DIR)/UserMode.o \
-	$(BUILD_DIR)/UserModeTest.o \
-	$(BUILD_DIR)/Scheduler.o \
-	$(BUILD_DIR)/Memory.o \
-	$(BUILD_DIR)/VideoDriver.o \
-	$(BUILD_DIR)/VboxGuest.o \
-	$(BUILD_DIR)/VmwareGuest.o \
-	$(BUILD_DIR)/UsbHci.o \
-	$(BUILD_DIR)/Vfs.o \
-	$(BUILD_DIR)/Ata.o \
-	$(BUILD_DIR)/Fat32.o \
-	$(INIT_ELF_OBJ) \
-	$(BUILD_DIR)/VgaText.o
+	$(INIT_ELF_OBJ)
 
-.PHONY: all iso run-qemu run-qemu-uefi clean FORCE
+vpath %.S kernel/arch/x86
+vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video
+
+.PHONY: all iso run-qemu run-qemu-uefi test-qemu clean
 
 all: $(KERNEL)
 
@@ -151,7 +160,11 @@ run-qemu: $(ISO)
 	qemu-system-x86_64 -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
 
 run-qemu-uefi: $(ISO)
-	qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
+	@test -f "$(OVMF_CODE)" || { echo "OVMF firmware not found: $(OVMF_CODE)"; echo "Install ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd"; exit 1; }
+	qemu-system-x86_64 -bios "$(OVMF_CODE)" -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
+
+test-qemu:
+	./scripts/test-qemu.sh
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -184,65 +197,14 @@ $(GENERATED_WALLPAPER_HPP) $(GENERATED_WALLPAPER_CPP): $(WALLPAPERGEN) $(WALLPAP
 $(USERLAND_BUILD_DIR):
 	mkdir -p $(USERLAND_BUILD_DIR)
 
-$(BUILD_DIR)/boot.o: kernel/arch/x86/boot.S | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.S | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/gdt_load.o: kernel/arch/x86/gdt_load.S | $(BUILD_DIR)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/interrupts.o: kernel/arch/x86/interrupts.S | $(BUILD_DIR)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/syscall.o: kernel/arch/x86/syscall.S | $(BUILD_DIR)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/user_mode.o: kernel/arch/x86/user_mode.S | $(BUILD_DIR)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/user_test.o: kernel/arch/x86/user_test.S | $(BUILD_DIR)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Acpi.o: kernel/src/Acpi.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/Apic.o: kernel/src/Apic.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Audio.o: kernel/modules/Audio.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Bga.o: kernel/drivers/Video/Bga.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/main.o: kernel/src/main.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/BootInfo.o: kernel/src/BootInfo.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/DesktopLoop.o: kernel/src/DesktopLoop.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/DirtyRegion.o: kernel/src/DirtyRegion.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Desktop.o: kernel/src/Desktop.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/DisplayDevice.o: kernel/src/DisplayDevice.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/File.o: kernel/src/File.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/VgaText.o: kernel/src/VgaText.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Framebuffer.o: kernel/src/Framebuffer.cpp $(GENERATED_WALLPAPER_HPP) FORCE | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Font.o: kernel/src/Font.cpp $(GENERATED_FONT_HPP) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/Font.o: $(GENERATED_FONT_HPP)
+$(BUILD_DIR)/Framebuffer.o: $(GENERATED_WALLPAPER_HPP)
 
 $(GENERATED_FONT_OBJ): $(GENERATED_FONT_CPP) $(GENERATED_FONT_HPP) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $(GENERATED_FONT_CPP) -o $@
@@ -252,111 +214,6 @@ $(GENERATED_CURSOR_OBJ): $(GENERATED_CURSOR_CPP) kernel/include/sagami/kernel/Cu
 
 $(GENERATED_WALLPAPER_OBJ): $(GENERATED_WALLPAPER_CPP) $(GENERATED_WALLPAPER_HPP) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $(GENERATED_WALLPAPER_CPP) -o $@
-
-$(BUILD_DIR)/Gdt.o: kernel/src/Gdt.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Hardware.o: kernel/src/Hardware.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Idt.o: kernel/src/Idt.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/InitProcess.o: kernel/src/InitProcess.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/InputQueue.o: kernel/src/InputQueue.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/InputDevice.o: kernel/src/InputDevice.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/MemoryObject.o: kernel/src/MemoryObject.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Network.o: kernel/drivers/Network/Network.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Pic.o: kernel/src/Pic.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Pci.o: kernel/src/Pci.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Paging.o: kernel/src/Paging.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/PhysicalMemory.o: kernel/src/PhysicalMemory.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Pit.o: kernel/src/Pit.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Rtc.o: kernel/src/Rtc.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Ps2Controller.o: kernel/drivers/Input/Ps2Controller.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Ps2Input.o: kernel/drivers/Input/Ps2Input.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Ps2Keyboard.o: kernel/drivers/Input/Ps2Keyboard.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Ps2Mouse.o: kernel/drivers/Input/Ps2Mouse.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Serial.o: kernel/src/Serial.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Socket.o: kernel/drivers/Network/Socket.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Syscall.o: kernel/src/Syscall.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/UserAccess.o: kernel/src/UserAccess.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/ElfLoader.o: kernel/src/ElfLoader.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/UserProcess.o: kernel/src/UserProcess.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/UserMode.o: kernel/src/UserMode.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/UserModeTest.o: kernel/src/UserModeTest.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Vfs.o: kernel/src/Vfs.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Memory.o: kernel/src/Memory.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Ata.o: kernel/drivers/Storage/Ata.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Fat32.o: kernel/drivers/Storage/Fat32.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/VideoDriver.o: kernel/src/VideoDriver.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/UsbHci.o: kernel/src/UsbHci.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/VboxGuest.o: kernel/modules/VboxGuest.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/VmwareGuest.o: kernel/modules/VmwareGuest.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/Scheduler.o: kernel/src/Scheduler.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(USERLAND_BUILD_DIR)/start.o: userland/lib/start.S | $(USERLAND_BUILD_DIR)
 	$(AS) $(ASFLAGS) -c $< -o $@
@@ -369,7 +226,7 @@ $(INIT_ELF): $(USERLAND_BUILD_DIR)/start.o $(USERLAND_BUILD_DIR)/main.o $(USER_L
 
 $(INIT_ELF_OBJ): $(INIT_ELF) | $(BUILD_DIR)
 	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 $(INIT_ELF) $@
-	$(OBJCOPY) \
+	$(OBJCOPY) --add-section .note.GNU-stack=/dev/null \
 		--rename-section .data=.init_elf,alloc,load,readonly,data,contents \
 		--redefine-sym _binary_build_userland_$(USER_PROGRAM)_$(USER_PROGRAM)_elf_start=sagami_init_elf_start \
 		--redefine-sym _binary_build_userland_$(USER_PROGRAM)_$(USER_PROGRAM)_elf_end=sagami_init_elf_end \
@@ -382,6 +239,8 @@ $(KERNEL): $(OBJS)
 	@if command -v grub-file >/dev/null 2>&1; then grub-file --is-x86-multiboot2 $(KERNEL); fi
 
 $(ISO): $(KERNEL) grub/grub.cfg
+	@command -v $(firstword $(GRUB_MKRESCUE)) >/dev/null 2>&1 || { echo "grub-mkrescue not found. Install: sudo apt install -y grub-pc-bin grub-efi-amd64-bin xorriso"; echo "Or set GRUB_MKRESCUE=/path/to/grub-mkrescue"; exit 1; }
+	@command -v xorriso >/dev/null 2>&1 || { echo "xorriso not found. Install: sudo apt install -y xorriso"; exit 1; }
 	@if [ ! -d "/usr/lib/grub/x86_64-efi" ]; then \
 		echo "Warning: /usr/lib/grub/x86_64-efi not found. UEFI boot will not be supported in the generated ISO."; \
 		echo "To support UEFI, please install grub-efi-amd64-bin: sudo apt install -y grub-efi-amd64-bin"; \
@@ -389,7 +248,8 @@ $(ISO): $(KERNEL) grub/grub.cfg
 	mkdir -p $(ISO_DIR)/boot/grub
 	cp $(KERNEL) $(ISO_DIR)/boot/sagami-os.elf
 	cp grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
-	grub-mkrescue -o $(ISO) $(ISO_DIR)
+	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_DIR)
 
 clean:
 	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/generated
+-include $(OBJS:.o=.d)

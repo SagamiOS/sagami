@@ -1,5 +1,5 @@
-static inline int syscall3(int number, long arg0, long arg1, long arg2) {
-    int result;
+static inline long syscall3(int number, long arg0, long arg1, long arg2) {
+    long result;
     register long r10 __asm__("r10") = arg1;
     __asm__ volatile(
         "syscall"
@@ -10,43 +10,43 @@ static inline int syscall3(int number, long arg0, long arg1, long arg2) {
 }
 
 static int write(int fd, const char* text, int length) {
-    return syscall3(2, fd, (long)text, length);
+    return (int)syscall3(2, fd, (long)text, length);
 }
 
 static int open(const char* path, int flags) {
-    return syscall3(6, (long)path, flags, 0);
+    return (int)syscall3(6, (long)path, flags, 0);
 }
 
 static int close(int fd) {
-    return syscall3(7, fd, 0, 0);
+    return (int)syscall3(7, fd, 0, 0);
 }
 
 static int read(int fd, char* buffer, int length) {
-    return syscall3(9, fd, (long)buffer, length);
+    return (int)syscall3(9, fd, (long)buffer, length);
 }
 
 static int poll_fd(int fd) {
-    return syscall3(4, fd, 0, 0);
+    return (int)syscall3(4, fd, 0, 0);
 }
 
 static int socketpair(int out_fds[2]) {
-    return syscall3(10, (long)out_fds, 0, 0);
+    return (int)syscall3(10, (long)out_fds, 0, 0);
 }
 
 static int sendfd(int socket_fd, int fd_to_send) {
-    return syscall3(11, socket_fd, fd_to_send, 0);
+    return (int)syscall3(11, socket_fd, fd_to_send, 0);
 }
 
 static int recvfd(int socket_fd) {
-    return syscall3(12, socket_fd, 0, 0);
+    return (int)syscall3(12, socket_fd, 0, 0);
 }
 
 static int ftruncate(int fd, int size) {
-    return syscall3(13, fd, size, 0);
+    return (int)syscall3(13, fd, size, 0);
 }
 
 static int memfd_create(int size) {
-    return syscall3(8, size, 0, 0);
+    return (int)syscall3(8, size, 0, 0);
 }
 
 static void* mmap(void* address, int length, int fd) {
@@ -83,8 +83,8 @@ static void draw_display_test(int console) {
     if (read_count == (int)sizeof(mode)) {
         write(console, "display mode read\n", 18);
         unsigned int map_size = mode.framebuffer_size;
-        unsigned int* pixels = (unsigned int*)mmap((void*)0x04020000, map_size, display);
-        if ((int)pixels >= 0) {
+        unsigned int* pixels = (unsigned int*)mmap((void*)0x04020000L, map_size, display);
+        if ((long)pixels >= 0) {
             for (unsigned int y = 0; y < 24 && y < mode.height; ++y) {
                 for (unsigned int x = 0; x < 160 && x < mode.width; ++x) {
                     unsigned int index = (y * mode.pitch + x * 4) / 4;
@@ -139,8 +139,8 @@ int main(void) {
         int memfd = memfd_create(0);
         if (memfd >= 0) {
             ftruncate(memfd, 4096);
-            char* shared = (char*)mmap((void*)0x04010000, 4096, memfd);
-            if ((int)shared >= 0) {
+            char* shared = (char*)mmap((void*)0x04010000L, 4096, memfd);
+            if ((long)shared >= 0) {
                 for (int i = 0; i < (int)sizeof(mmap_message) - 1; ++i) {
                     shared[i] = mmap_message[i];
                 }

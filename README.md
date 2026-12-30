@@ -97,6 +97,18 @@ make run-qemu-uefi
 
 This needs `grub-efi-amd64-bin` at ISO build time and an OVMF firmware
 image at `/usr/share/OVMF/OVMF_CODE.fd` (override with `OVMF_CODE=...`).
+`GRUB_MKRESCUE=...` overrides the `grub-mkrescue` binary used for the ISO.
+
+## Boot Smoke Test
+
+```sh
+make test-qemu
+```
+
+This builds the ISO, boots it headless in QEMU, and checks the serial log
+for the terminal prompt without CPU exceptions. The same check runs in CI.
+Builds are reproducible by default; set `SOURCE_DATE_EPOCH` to stamp the
+build ID from a fixed time.
 
 ## Display Resolution
 

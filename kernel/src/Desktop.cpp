@@ -1959,7 +1959,6 @@ void Desktop::drawTaskbar(Framebuffer& framebuffer) {
 
     // Enhanced taskbar background with gradient-like appearance
     const Rgba bar_start = light ? Rgba {240, 242, 248, 250} : Rgba {30, 32, 38, 250};
-    const Rgba bar_end = light ? Rgba {220, 225, 235, 250} : Rgba {20, 22, 28, 250};
     const Rgba border = light ? Rgba {200, 205, 215, 255} : Rgba {60, 65, 75, 255};
 
     // Draw taskbar background

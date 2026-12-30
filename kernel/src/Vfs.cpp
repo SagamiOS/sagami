@@ -16,7 +16,7 @@ namespace sagami::kernel {
 
 namespace {
 
-int32_t consoleRead(File&, char* buffer, uint32_t length) {
+int32_t consoleRead(File&, char*, uint32_t) {
     // Console reading is not implemented - return 0 to indicate no data available
     // A proper implementation would need to queue keyboard input
     return 0;
