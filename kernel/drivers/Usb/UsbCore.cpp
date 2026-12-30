@@ -498,7 +498,11 @@ int32_t usbEnumerate(int32_t controller_index, int32_t parent, uint8_t port,
     if (!addressed) {
         return fail("SET_ADDRESS");
     }
-    device.address = address;
+    // xHCI assigns the address itself and reports it through the
+    // device slot; other controllers use the requested address.
+    if (device.address == 0) {
+        device.address = address;
+    }
     usbDelayMs(2); // address recovery time
 
     if (!usbControl(device, 0x80, 6, 0x0100, 0, descriptor, 18, &actual) ||
@@ -652,6 +656,7 @@ bool initializeUsb() {
     }
     g_initialized = true;
     uint32_t running = 0;
+    running += usbInitXhci();
     running += usbInitEhci();
     running += usbInitOhci();
     running += usbInitUhci();
