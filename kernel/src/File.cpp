@@ -92,19 +92,25 @@ int32_t FileDescriptorTable::close(uint32_t fd) {
         return -9; // EBADF
     }
 
+    files_[fd] = nullptr;
+    if (file->ref_count > 1) {
+        --file->ref_count;
+        return 0;
+    }
     if (file->ops != nullptr && file->ops->close != nullptr) {
         const int32_t result = file->ops->close(*file);
         if (result < 0) {
             return result;
         }
     }
-
-    files_[fd] = nullptr;
+    file->ref_count = 1; // ready for the slot's next open
     return 0;
 }
 
 File* FileDescriptorTable::duplicate(uint32_t fd) {
-    return get(fd);
+    File* file = get(fd);
+    if (file != nullptr) ++file->ref_count;
+    return file;
 }
 
 namespace {
