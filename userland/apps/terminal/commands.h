@@ -173,3 +173,12 @@ static void command_grep(const char* args) {
         }
     }
 }
+
+static void command_seq(const char* args) {
+    int last = parse_uint(args);
+    if (last <= 0 || last > 1000) { print("usage: seq N (1-1000)\n"); return; }
+    for (int i = 1; i <= last; ++i) {
+        print_uint((unsigned int)i);
+        print("\n");
+    }
+}
