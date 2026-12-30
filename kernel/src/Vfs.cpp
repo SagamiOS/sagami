@@ -9,6 +9,8 @@
 #include "sagami/kernel/InputDevice.hpp"
 #include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/Pit.hpp"
+#include "sagami/kernel/Rtc.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/UserProcess.hpp"
 #include "sagami/kernel/Fat32.hpp"
@@ -65,6 +67,41 @@ File g_dev_zero {.ops = &g_zero_ops};
 int32_t fullWrite(File&, const char*, uint32_t) { return -28; } // ENOSPC
 const FileOps g_full_ops {.read = zeroRead, .write = fullWrite, .close = consoleClose};
 File g_dev_full {.ops = &g_full_ops};
+
+uint64_t g_random_state = 0;
+uint64_t nextRandom() {
+    if (g_random_state == 0) {
+        const DateTime now = readRtcDateTime();
+        g_random_state = (static_cast<uint64_t>(now.year) << 40) ^
+            (static_cast<uint64_t>(now.month) << 32) ^ (static_cast<uint64_t>(now.day) << 24) ^
+            (static_cast<uint64_t>(now.hour) << 16) ^ (static_cast<uint64_t>(now.minute) << 8) ^
+            now.second ^ (timerTicks() + 0x9E3779B97F4A7C15ull);
+        if (g_random_state == 0) g_random_state = 0x2545F4914F6CDD1Dull;
+    }
+    uint64_t x = g_random_state;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    g_random_state = x;
+    return x;
+}
+int32_t randomRead(File&, char* buffer, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        if ((i & 7) == 0) { uint64_t v = nextRandom(); (void)v; }
+        buffer[i] = static_cast<char>(nextRandom() >> 32);
+    }
+    return static_cast<int32_t>(length);
+}
+int32_t randomWrite(File&, const char* buffer, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) {
+        g_random_state ^= static_cast<uint64_t>(static_cast<uint8_t>(buffer[i])) << ((i & 7) * 8);
+        (void)nextRandom();
+    }
+    return static_cast<int32_t>(length);
+}
+uint32_t randomPoll(File&) { return 1; } // POLLIN: always readable
+const FileOps g_random_ops {.read = randomRead, .write = randomWrite, .poll = randomPoll, .close = consoleClose};
+File g_dev_random {.ops = &g_random_ops};
+File g_dev_urandom {.ops = &g_random_ops};
+
 
 
 struct RegisteredDevice {
@@ -365,6 +402,7 @@ void initializeVfs() {
     registerDevice("/dev/null", &g_dev_null);
     registerDevice("/dev/zero", &g_dev_zero);
     registerDevice("/dev/full", &g_dev_full);
+    registerDevice("/dev/random", &g_dev_random);
     registerDevice("/dev/display0", displayDeviceFile());
     registerDevice("/dev/input/event0", inputDeviceFile());
     registerDevice("/dev/mixer", audioMixerFile());
@@ -555,7 +593,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     }
 
     const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
-    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full"};
+    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero", "full", "random"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};
     const char* home_names[] = {"local", "guest"};
