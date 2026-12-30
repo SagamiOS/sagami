@@ -13,6 +13,8 @@ Makefile text eol=lf
 # Scripts and docs
 *.sh text eol=lf
 *.md text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 # Windows cursor assets
 *.cur binary

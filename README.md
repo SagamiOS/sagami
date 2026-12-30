@@ -171,6 +171,15 @@ This needs `grub-efi-amd64-bin` at ISO build time and an OVMF firmware
 image at `/usr/share/OVMF/OVMF_CODE.fd` (override with `OVMF_CODE=...`).
 `GRUB_MKRESCUE=...` overrides the `grub-mkrescue` binary used for the ISO.
 
+## Windows
+
+On Windows, `run.bat` boots the ISO in QEMU for Windows (legacy BIOS
+by default, `run.bat uefi` for UEFI; it finds QEMU in `PATH` or in
+`C:\Program Files\qemu` automatically), and `build.bat` builds the ISO
+inside WSL2. Writing the ISO to a USB stick for a real PC (Rufus, DD
+Image mode) is covered there too. See
+[docs/windows.md](docs/windows.md) for the full guide.
+
 ## Boot Smoke Test
 
 ```sh
