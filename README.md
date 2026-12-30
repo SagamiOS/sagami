@@ -75,6 +75,13 @@ the kernel.
   PyFiles, PyQt demo) launchable from the desktop
   icons, the right-click menu, or `python --app NAME`;
   see `userland/python/README.md`
+- Win32 compatibility: real 64-bit PE programs run through a
+  PE loader plus user32/gdi32/kernel32 compatibility layer in the
+  terminal (`win32` runs a bundled sample .exe, `win32 path.exe`
+  runs one from the filesystem); the program's own window is drawn
+  with a Windows 7 Aero frame. 32-bit/.NET programs, SEH, deep CRT
+  startup and resource dialogs are not supported yet; see
+  `docs/win32-compatibility.md`
 - Linux compatibility: statically linked Linux x86-64 ELF programs
   (ET_EXEC and PIE) run under a Linux syscall personality with
   argc/argv/envp/auxv; a glibc static-PIE hello (printf/malloc/
@@ -223,6 +230,7 @@ sysinfo    show system summary
 reboot     reboot the system
 whoami     show current user
 python     Python REPL, or python file.py / python -c "code"
+win32      run a 64-bit Win32 program (bundled sample if no path)
 ```
 
 ## Python
