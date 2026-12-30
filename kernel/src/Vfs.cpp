@@ -376,6 +376,32 @@ File* createCpuinfoFile() {
     return &slot->file;
 }
 
+File* createLoadavgFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) return nullptr;
+    uint32_t running = 0;
+    for (uint32_t i = 0; i < processCount(); ++i) {
+        ProcessSnapshot p;
+        if (processSnapshotAt(i, p) && stringEquals(p.state, "running")) ++running;
+    }
+    uint32_t index = 0;
+    // No exponential averages are tracked yet; report the current
+    // runnable count in the 1/5/15-minute fields rather than inventing
+    // history, plus running/total and the last pid field as processCount.
+    for (int field = 0; field < 3; ++field) {
+        appendUint(slot->content, index, sizeof(slot->content), running);
+        appendText(slot->content, index, sizeof(slot->content), ".00 ");
+    }
+    appendUint(slot->content, index, sizeof(slot->content), running);
+    appendText(slot->content, index, sizeof(slot->content), "/");
+    appendUint(slot->content, index, sizeof(slot->content), processCount());
+    appendText(slot->content, index, sizeof(slot->content), " ");
+    appendUint(slot->content, index, sizeof(slot->content), processCount());
+    appendText(slot->content, index, sizeof(slot->content), "\n");
+    slot->length = index;
+    return &slot->file;
+}
+
 File* createMeminfoFile() {
     VirtualFileSlot* slot = allocateVirtualFileSlot();
     if (slot == nullptr) {
@@ -539,7 +565,7 @@ File* vfsOpen(const char* path, uint32_t) {
         return createStaticVirtualFile("/bin/sh\n/bin/sagami-shell\n");
     }
     if (stringEquals(path, "/proc/loadavg")) {
-        return createStaticVirtualFile("0.00 0.00 0.00 1/8 1\n");
+        return createLoadavgFile();
     }
     if (stringEquals(path, "/etc/motd")) {
         return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
