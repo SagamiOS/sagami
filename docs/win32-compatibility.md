@@ -91,9 +91,29 @@ gap is visible instead of hidden.
 - **Multiple top-level windows** are composited in Z-order with
   focus switching, minimise (with a taskbar strip to restore),
   maximise/restore and frame-edge resize.
-- **Menus** are drawn (menu bar, popups, submenus, check marks,
-  disabled items) and deliver `WM_COMMAND`; keyboard menu
-  navigation (Alt+mnemonic, arrows) is not implemented yet.
+- **Menus** are drawn (menu bar, popups, nested submenus, check
+  marks, radio items, default items, item bitmaps/icons,
+  separators, shortcuts, disabled items, ellipsized long labels)
+  and deliver `WM_COMMAND`, `WM_INITMENU`, `WM_INITMENUPOPUP`,
+  `WM_MENUSELECT`, `WM_MENUCHAR` and
+  `WM_ENTERMENULOOP`/`WM_EXITMENULOOP`. Keyboard navigation works:
+  Alt or F10 enters menu-bar mode, then access keys, arrows,
+  Home/End, Enter and Escape behave as in Windows (the desktop
+  delivers key presses only, so Alt is a tap, not a held modifier,
+  and Ctrl+letter shortcut text is display-only).
+  `MENUITEMINFO`/`MENUINFO` (`InsertMenuItem`, `Set/GetMenuItemInfo`,
+  `CheckMenuRadioItem`, `Get/SetMenuDefaultItem`, `Get/SetMenuInfo`,
+  `EndMenu`) are implemented with the standard 64-bit layouts;
+  `LoadMenu` fails cleanly because `.rsrc` is not parsed.
+  `TrackPopupMenu` honours the `TPM_*ALIGN`, `TPM_RETURNCMD`,
+  `TPM_NONOTIFY` and `TPM_RIGHTBUTTON` flags and clamps to the
+  frame edge; right-clicking a client area delivers
+  `WM_CONTEXTMENU` with screen coordinates. There is no standard
+  Windows "hidden menu item" state; an internal extension flag
+  (`0x00010000`) hides an item from layout and navigation.
+  Check-mark bitmaps (`hbmpChecked`/`hbmpUnchecked`) and
+  owner-draw items are recorded but not painted, and the menu
+  font/DPI are fixed (M PLUS 1 at 96 DPI).
 - **Resource dialogs** (`.rsrc` templates, `DialogBoxParam`) and
   bitmap/icon resources are not parsed; `LoadBitmap` fails cleanly.
 - **Threads** are not started (`CreateThread` fails honestly);
@@ -107,7 +127,7 @@ gap is visible instead of hidden.
 
 ## Test programs
 
-`userland/win32/tests/` holds eight small test programs, one per
+`userland/win32/tests/` holds small test programs, one per
 feature area, built the same way as the sample
 (`userland/win32/tests/build-tests.sh`, clang + lld-link, no
 Windows SDK; the `.exe` files go to a temporary directory, not
@@ -123,6 +143,16 @@ the repository):
 | `timer.c` | `SetTimer` / `WM_TIMER` / `KillTimer` |
 | `child_window.c` | Custom-class `WS_CHILD` windows, per-child painting and clicks |
 | `keyboard.c` | `WM_CHAR` typing and `WM_KEYDOWN` arrow keys |
+| `menu_basic.c` | Menu bar, `InsertMenuItem`, `WM_COMMAND` |
+| `menu_nested.c` | Multi-level submenus |
+| `menu_checked.c` | Checked items, `Set/GetMenuItemInfo` round-trip |
+| `menu_disabled.c` | Disabled/grayed items, `EnableMenuItem` |
+| `menu_keyboard.c` | Alt/F10 + arrows + Enter menu operation |
+| `menu_context.c` | `WM_CONTEXTMENU` + `TrackPopupMenu` |
+| `menu_dynamic.c` | Runtime insert/modify/delete of items |
+| `menu_icon.c` | `hbmpItem` bitmap in the menu gutter |
+| `menu_radio.c` | `CheckMenuRadioItem` radio group |
+| `menu_unicode.c` | Wide (`W`) menu APIs |
 
 Each test shows `PASS` / `Pending` / `FAIL` on screen and reports
 the same result as its exit code when the window closes
@@ -130,17 +160,18 @@ the same result as its exit code when the window closes
 Run one from the Terminal with `win32 /tmp/<name>.exe` after
 copying it into the filesystem.
 
-Two honest notes: the menu test's bar is recorded but not drawn
-yet (see Limits), so it also provides buttons that post the same
-`WM_COMMAND` messages a menu click would send; and in the
-keyboard test Escape closes the window, as it does for any
-program here, so Escape is not part of that test.
+One honest note: in the keyboard test Escape closes the window,
+as it does for any program here, so Escape is not part of that
+test. The menu tests are real PE32+ programs; building them
+verifies the API surface, and running them on Windows verifies
+the same code against the real Win32 API, which is not the same
+as having run them on SagamiOS.
 
 ## Layout
 
 ```text
 userland/win32/                 sample program source + .def files
-userland/win32/tests/           eight Win32 test programs + build script
+userland/win32/tests/           Win32 test programs + build script
 userland/apps/terminal/
   win32_command.h               `win32` shell command
   win32_pe.h                    PE loader + import stubs
