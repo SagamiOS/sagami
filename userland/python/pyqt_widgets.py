@@ -20,17 +20,643 @@ def _align_anchor(alignment):
     return anchor if anchor else "center"
 
 
-def _stylesheet_colors(sheet):
-    colors = {}
-    for part in str(sheet).split(";"):
+# ------------------------------------------------------------------
+# Style sheets: a Qt CSS subset.
+#
+# Selectors: bare declarations ("color: red"), ClassName (matches
+# the class and its subclasses, as in Qt), .ClassName (exact class
+# only), *, #objectName, combinations such as QPushButton#ok:hover,
+# descendant ("QMainWindow QLabel") and child ("QWidget > QLabel")
+# combinators, and comma-separated selector lists. Pseudo-states:
+# :hover :pressed :disabled :enabled :checked :unchecked :focus
+# :default :flat :read-only, plus Qt's :!name negation. Sub-controls
+# (::indicator), attribute selectors ([flat="true"]) and sibling
+# combinators are parsed and ignored, never misapplied to the widget
+# itself. Unknown pseudo-states never match.
+#
+# Cascade: application rules, then ancestor widgets' rules from the
+# outermost in, then the widget's own rules; within that, higher
+# specificity wins (#id > class/pseudo-state > *). A bare declaration
+# block applies only to the widget it was set on (to every widget
+# when set on the application). Class rules set on a parent do
+# cascade to matching children, as in Qt.
+#
+# Properties are all kept in widget._style_props after shorthand
+# expansion. What reaches the screen is decided in
+# QWidget._apply_stylesheet; see README.md for the honest split
+# between drawn and merely stored properties.
+# ------------------------------------------------------------------
+_qt_app_style_rules = []
+
+_CSS_PSEUDOS = ("hover", "pressed", "disabled", "enabled", "checked",
+                "unchecked", "focus", "default", "flat", "read-only",
+                "indeterminate", "selected", "active", "window",
+                "horizontal", "vertical", "first", "last", "only-one")
+
+
+def _css_strip_comments(text):
+    out = ""
+    rest = text
+    while True:
+        start = rest.find("/*")
+        if start < 0:
+            return out + rest
+        end = rest.find("*/", start + 2)
+        out += rest[:start]
+        if end < 0:
+            return out
+        rest = rest[end + 2:]
+
+
+def _css_split_top(text, separator):
+    # Split on separator characters that are not inside (), [] or
+    # quotes, so rgb(1, 2, 3) and [a="b,c"] stay in one piece.
+    parts = []
+    depth = 0
+    quote = ""
+    current = ""
+    for char in text:
+        if quote:
+            current += char
+            if char == quote:
+                quote = ""
+            continue
+        if char in ("\"", "'"):
+            quote = char
+            current += char
+        elif char in ("(", "["):
+            depth += 1
+            current += char
+        elif char in (")", "]"):
+            if depth > 0:
+                depth -= 1
+            current += char
+        elif char == separator and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    parts.append(current)
+    return parts
+
+
+def _css_declarations(body):
+    declarations = []
+    for part in _css_split_top(body, ";"):
         if ":" not in part:
             continue
-        key, value = part.split(":", 1)
-        key = key.strip().lower()
-        value = value.strip().split("}")[0].strip()
-        if key in ("color", "background-color", "background"):
-            colors[key] = value
+        name, value = part.split(":", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        if value.lower().endswith("!important"):
+            value = value[:-10].strip()
+        if name and value:
+            declarations.append((name, value))
+    return declarations
+
+
+def _css_name_char(char):
+    return char.isalnum() or char in ("-", "_")
+
+
+def _css_parse_simple(token):
+    # One compound selector such as QPushButton#ok:hover. Returns a
+    # dict, or None for a form this layer does not apply (sub-control,
+    # attribute selector, :not(...) and friends).
+    simple = {"tag": None, "exact": False, "id": None, "pseudos": [],
+              "bare": False}
+    index = 0
+    length = len(token)
+    if index < length and token[index] == "*":
+        simple["tag"] = "*"
+        index += 1
+    elif index < length and (token[index].isalpha()
+                             or token[index] == "_"):
+        start = index
+        while index < length and _css_name_char(token[index]):
+            index += 1
+        simple["tag"] = token[start:index]
+    while index < length:
+        char = token[index]
+        if char == "#" or char == ".":
+            index += 1
+            start = index
+            while index < length and _css_name_char(token[index]):
+                index += 1
+            if start == index:
+                return None
+            if char == "#":
+                simple["id"] = token[start:index]
+            else:
+                if simple["tag"] is not None:
+                    return None
+                simple["tag"] = token[start:index]
+                simple["exact"] = True
+        elif char == ":":
+            index += 1
+            if index < length and token[index] == ":":
+                return None  # sub-control: not the widget itself
+            negated = False
+            if index < length and token[index] == "!":
+                negated = True
+                index += 1
+            start = index
+            while index < length and _css_name_char(token[index]):
+                index += 1
+            if start == index:
+                return None
+            name = token[start:index].lower()
+            if index < length and token[index] == "(":
+                return None
+            simple["pseudos"].append(("!" if negated else "") + name)
+        else:
+            return None
+    if simple["tag"] is None and simple["id"] is None \
+            and not simple["pseudos"]:
+        return None
+    return simple
+
+
+def _css_parse_selector(text):
+    # A full selector: compound parts joined by descendant (space)
+    # or child (>) combinators. Returns None when unsupported.
+    tokens = text.replace(">", " > ").split()
+    if not tokens:
+        return None
+    parts = []
+    combinator = None
+    specificity = 0
+    pseudos = []
+    for token in tokens:
+        if token == ">":
+            if not parts or combinator is not None:
+                return None
+            combinator = ">"
+            continue
+        if token in ("+", "~"):
+            return None
+        simple = _css_parse_simple(token)
+        if simple is None:
+            return None
+        if parts and combinator is None:
+            combinator = " "
+        parts.append((combinator, simple))
+        combinator = None
+        if simple["id"] is not None:
+            specificity += 100
+        if simple["tag"] not in (None, "*"):
+            specificity += 10
+        specificity += 10 * len(simple["pseudos"])
+        pseudos.extend(simple["pseudos"])
+    if combinator is not None:
+        return None
+    return {"parts": parts, "specificity": specificity,
+            "pseudos": pseudos, "bare": False}
+
+
+def _parse_stylesheet(sheet):
+    # Returns a list of rules: {"selectors": [...], "props": [...]}.
+    # Bare declarations become one rule with a bare selector.
+    text = _css_strip_comments(str(sheet))
+    rules = []
+    rest = text
+    while rest.strip():
+        brace = rest.find("{")
+        if brace < 0:
+            declarations = _css_declarations(rest)
+            if declarations:
+                rules.append({
+                    "selectors": [{"parts": [(None, {
+                        "tag": "*", "exact": False, "id": None,
+                        "pseudos": [], "bare": True})],
+                        "specificity": 0, "pseudos": [],
+                        "bare": True}],
+                    "props": declarations})
+            break
+        head = rest[:brace]
+        close = rest.find("}", brace + 1)
+        if close < 0:
+            body = rest[brace + 1:]
+            rest = ""
+        else:
+            body = rest[brace + 1:close]
+            rest = rest[close + 1:]
+        # Tolerate "color: red; QPushButton { ... }": leading bare
+        # declarations before the selector proper.
+        if ";" in head:
+            segments = head.split(";")
+            declarations = _css_declarations(";".join(segments[:-1]))
+            if declarations:
+                rules.append({
+                    "selectors": [{"parts": [(None, {
+                        "tag": "*", "exact": False, "id": None,
+                        "pseudos": [], "bare": True})],
+                        "specificity": 0, "pseudos": [],
+                        "bare": True}],
+                    "props": declarations})
+            head = segments[-1]
+        selectors = []
+        for chunk in _css_split_top(head, ","):
+            selector = _css_parse_selector(chunk.strip())
+            if selector is not None:
+                selectors.append(selector)
+        declarations = _css_declarations(body)
+        if selectors and declarations:
+            rules.append({"selectors": selectors,
+                          "props": declarations})
+    return rules
+
+
+def _stylesheet_colors(sheet):
+    # Kept for compatibility: the first color/background-color/
+    # background values found anywhere in the sheet.
+    colors = {}
+    for rule in _parse_stylesheet(sheet):
+        for name, value in rule["props"]:
+            if name in ("color", "background-color", "background") \
+                    and name not in colors:
+                colors[name] = value
     return colors
+
+
+def _css_color(value):
+    # Normalise a Qt colour to a tk colour string. Returns "" for
+    # transparent (clear), None when no colour can be drawn.
+    text = str(value).strip().lower()
+    if not text or text in ("none", "transparent"):
+        return ""
+    if text.startswith("qlineargradient") \
+            or text.startswith("qradialgradient") \
+            or text.startswith("qconicalgradient"):
+        # No gradient fill in this layer: use the first stop colour
+        # as a flat approximation.
+        marker = text.find("stop:")
+        search = text[marker:] if marker >= 0 else text
+        for token in search.replace(",", " ").replace(")", " ").split():
+            color = _css_color(token)
+            if color:
+                return color
+        return None
+    if text.startswith("rgb(") or text.startswith("rgba("):
+        inner = text[text.find("(") + 1:text.rfind(")")]
+        channels = []
+        for part in inner.split(",")[:3]:
+            part = part.strip()
+            try:
+                if part.endswith("%"):
+                    channels.append(int(float(part[:-1]) * 255 / 100))
+                else:
+                    channels.append(int(float(part)))
+            except Exception:
+                return None
+        if len(channels) != 3:
+            return None
+        return "#%02x%02x%02x" % (max(0, min(255, channels[0])),
+                                  max(0, min(255, channels[1])),
+                                  max(0, min(255, channels[2])))
+    if text.startswith("#"):
+        digits = text[1:]
+        for char in digits:
+            if char not in "0123456789abcdef":
+                return None
+        if len(digits) in (3, 6):
+            return text
+        if len(digits) == 4:
+            return "#" + digits[1:]  # Qt #ARGB: alpha dropped
+        if len(digits) == 8:
+            return "#" + digits[2:]  # Qt #AARRGGBB: alpha dropped
+        return None
+    if text.startswith("palette(") or text.startswith("url("):
+        return None
+    # A named colour; tk knows the common names, unknown ones are
+    # rejected by config() and ignored there.
+    for char in text:
+        if not (char.isalpha() or char == " "):
+            return None
+    return text
+
+
+def _css_background_color(value):
+    # The background shorthand may carry repeat/position/url parts;
+    # the colour token (or gradient) is what can be drawn.
+    text = str(value).strip()
+    lowered = text.lower()
+    if lowered in ("none", "transparent"):
+        return ""
+    if "gradient(" in lowered:
+        return _css_color(text)
+    for token in _css_split_top(text.replace("/", " "), " "):
+        color = _css_color(token)
+        if color:
+            return color
+    return None
+
+
+def _css_length(value):
+    # A Qt length in pixels, or None. pt is converted at 96dpi and
+    # em against a nominal 13px font; the fixed bitmap font does not
+    # scale, so these only feed sizes and padding.
+    text = str(value).strip().lower()
+    factor = 1.0
+    if text.endswith("px"):
+        text = text[:-2]
+    elif text.endswith("pt"):
+        text = text[:-2]
+        factor = 96.0 / 72.0
+    elif text.endswith("em"):
+        text = text[:-2]
+        factor = 13.0
+    try:
+        return int(round(float(text) * factor))
+    except Exception:
+        return None
+
+
+def _css_box(value):
+    # padding/margin shorthand: 1 to 4 lengths, CSS order.
+    lengths = []
+    for token in str(value).split():
+        length = _css_length(token)
+        if length is None:
+            return None
+        lengths.append(length)
+    if len(lengths) == 1:
+        return (lengths[0], lengths[0], lengths[0], lengths[0])
+    if len(lengths) == 2:
+        return (lengths[0], lengths[1], lengths[0], lengths[1])
+    if len(lengths) == 3:
+        return (lengths[0], lengths[1], lengths[2], lengths[1])
+    if len(lengths) == 4:
+        return (lengths[0], lengths[1], lengths[2], lengths[3])
+    return None
+
+
+_CSS_BORDER_STYLES = ("none", "hidden", "solid", "dashed", "dotted",
+                      "double", "groove", "ridge", "inset", "outset")
+
+
+def _css_expand(computed, name, value):
+    # Fold one declaration into the computed property dict, expanding
+    # shorthands so later declarations override earlier parts.
+    if name == "background":
+        color = _css_background_color(value)
+        if color is not None:
+            computed["background-color"] = color
+        computed["background"] = value
+    elif name in ("background-color", "color", "selection-color",
+                  "selection-background-color", "border-color",
+                  "border-top-color", "border-right-color",
+                  "border-bottom-color", "border-left-color",
+                  "outline-color"):
+        color = _css_color(value)
+        computed[name] = color if color is not None else value
+    elif name == "border":
+        computed["border"] = value
+        for token in _css_split_top(value, " "):
+            lowered = token.strip().lower()
+            if not lowered:
+                continue
+            if lowered in _CSS_BORDER_STYLES:
+                computed["border-style"] = lowered
+                if lowered in ("none", "hidden"):
+                    computed["border-width"] = "0"
+            elif _css_length(lowered) is not None:
+                computed["border-width"] = lowered
+            else:
+                color = _css_color(token)
+                if color:
+                    computed["border-color"] = color
+    elif name in ("padding", "margin"):
+        box = _css_box(value)
+        computed[name] = value
+        if box is not None:
+            computed[name + "-top"] = str(box[0])
+            computed[name + "-right"] = str(box[1])
+            computed[name + "-bottom"] = str(box[2])
+            computed[name + "-left"] = str(box[3])
+    elif name == "font":
+        computed["font"] = value
+        family = []
+        for token in value.replace(",", " ").split():
+            lowered = token.lower()
+            if lowered in ("bold", "bolder", "normal", "lighter",
+                           "100", "200", "300", "400", "500", "600",
+                           "700", "800", "900"):
+                computed["font-weight"] = lowered
+            elif lowered in ("italic", "oblique"):
+                computed["font-style"] = lowered
+            elif _css_length(lowered) is not None and (
+                    lowered.endswith("px") or lowered.endswith("pt")):
+                computed["font-size"] = lowered
+            else:
+                family.append(token.strip("\"'"))
+        if family:
+            computed["font-family"] = " ".join(family)
+    else:
+        computed[name] = value
+
+
+def _widget_class_names(widget):
+    names = getattr(widget, "_style_class_names", None)
+    if names is None:
+        names = []
+        try:
+            for cls in type(widget).__mro__:
+                names.append(cls.__name__)
+        except Exception:
+            names = [type(widget).__name__]
+        widget._style_class_names = names
+    return names
+
+
+def _css_pseudo_matches(widget, name):
+    negated = name.startswith("!")
+    if negated:
+        name = name[1:]
+    enabled = getattr(widget, "_enabled", True)
+    if name == "hover":
+        result = bool(getattr(widget, "_style_hover", False)) \
+            and enabled
+    elif name == "pressed":
+        result = (bool(getattr(widget, "_style_pressed", False))
+                  or bool(getattr(widget, "_down", False))) and enabled
+    elif name == "disabled":
+        result = not enabled
+    elif name == "enabled":
+        result = bool(enabled)
+    elif name == "checked":
+        result = bool(getattr(widget, "_checked", False))
+    elif name == "unchecked":
+        result = not getattr(widget, "_checked", False)
+    elif name == "focus":
+        result = bool(getattr(widget, "_style_focus", False)) \
+            and enabled
+    elif name == "default":
+        result = bool(getattr(widget, "_default", False))
+    elif name == "flat":
+        result = bool(getattr(widget, "_flat", False))
+    elif name == "read-only":
+        result = bool(getattr(widget, "_read_only", False))
+    elif name == "window":
+        result = bool(getattr(widget, "_is_window", False))
+    else:
+        result = False
+    return (not result) if negated else result
+
+
+def _css_simple_matches(widget, simple):
+    tag = simple["tag"]
+    if tag not in (None, "*"):
+        names = _widget_class_names(widget)
+        if simple["exact"]:
+            if not names or names[0] != tag:
+                return False
+        elif tag not in names:
+            return False
+    if simple["id"] is not None \
+            and getattr(widget, "_object_name", "") != simple["id"]:
+        return False
+    for pseudo in simple["pseudos"]:
+        if not _css_pseudo_matches(widget, pseudo):
+            return False
+    return True
+
+
+def _css_selector_matches(widget, selector):
+    parts = selector["parts"]
+    index = len(parts) - 1
+    if not _css_simple_matches(widget, parts[index][1]):
+        return False
+    current = widget
+    while index > 0:
+        combinator = parts[index][0]
+        index -= 1
+        simple = parts[index][1]
+        if combinator == ">":
+            current = getattr(current, "_parent_qt", None)
+            if current is None \
+                    or not _css_simple_matches(current, simple):
+                return False
+        else:
+            ancestor = getattr(current, "_parent_qt", None)
+            current = None
+            while ancestor is not None:
+                if _css_simple_matches(ancestor, simple):
+                    current = ancestor
+                    break
+                ancestor = getattr(ancestor, "_parent_qt", None)
+            if current is None:
+                return False
+    return True
+
+
+def _stylesheet_sources(widget):
+    # (rules, owner) pairs in cascade order. Owner is None for the
+    # application sheet; bare rules only apply for owner None or the
+    # widget itself.
+    sources = [(_qt_app_style_rules, None)]
+    ancestors = []
+    parent = getattr(widget, "_parent_qt", None)
+    while parent is not None:
+        ancestors.append(parent)
+        parent = getattr(parent, "_parent_qt", None)
+    ancestors.reverse()
+    for ancestor in ancestors:
+        rules = getattr(ancestor, "_style_rules", None)
+        if rules:
+            sources.append((rules, ancestor))
+    own = getattr(widget, "_style_rules", None)
+    if own:
+        sources.append((own, widget))
+    return sources
+
+
+def _stylesheet_computed(widget):
+    # Matching declarations folded by specificity, then source order.
+    matched = []  # (specificity, sequence, props)
+    sequence = 0
+    for rules, owner in _stylesheet_sources(widget):
+        for rule in rules:
+            best = None
+            for selector in rule["selectors"]:
+                if selector["bare"] and owner is not None \
+                        and owner is not widget:
+                    continue
+                if _css_selector_matches(widget, selector):
+                    if best is None \
+                            or selector["specificity"] > best:
+                        best = selector["specificity"]
+            if best is not None:
+                # Bare declarations on the widget itself act like a
+                # type selector for specificity purposes.
+                if best == 0 and owner is widget:
+                    best = 10
+                matched.append((best, sequence, rule["props"]))
+            sequence += 1
+    computed = {}
+    specificities = []
+    for item in matched:
+        if item[0] not in specificities:
+            specificities.append(item[0])
+    for specificity in sorted(specificities):
+        for item in matched:
+            if item[0] == specificity:
+                for name, value in item[2]:
+                    _css_expand(computed, name, value)
+    return computed
+
+
+def _stylesheet_needs_events(widget):
+    for rules, owner in _stylesheet_sources(widget):
+        for rule in rules:
+            for selector in rule["selectors"]:
+                for pseudo in selector["pseudos"]:
+                    if pseudo.lstrip("!") in ("hover", "pressed",
+                                              "focus"):
+                        return True
+    return False
+
+
+def _stylesheet_refresh_all():
+    alive = []
+    for widget in list(_qt_widgets):
+        try:
+            if widget._w.winfo_exists():
+                alive.append(widget)
+                widget._apply_stylesheet()
+        except Exception:
+            pass
+    while _qt_widgets:
+        _qt_widgets.pop()
+    _qt_widgets.extend(alive)
+
+
+def _stylesheet_apply_app(sheet):
+    global _qt_app_style_rules
+    _qt_app_style_rules = _parse_stylesheet(sheet)
+    # The root window takes its background from a bare, universal or
+    # QWidget/QMainWindow rule, as a top-level widget would.
+    if _qt_root is not None:
+        background = None
+        for rule in _qt_app_style_rules:
+            for selector in rule["selectors"]:
+                parts = selector["parts"]
+                if len(parts) != 1 or parts[0][1]["pseudos"]:
+                    continue
+                tag = parts[0][1]["tag"]
+                if selector["bare"] or tag in ("*", "QWidget",
+                                               "QMainWindow"):
+                    for name, value in rule["props"]:
+                        if name == "background-color":
+                            background = _css_color(value)
+                        elif name == "background":
+                            background = _css_background_color(value)
+        if background:
+            try:
+                _qt_root.config(bg=background)
+            except Exception:
+                pass
+    _stylesheet_refresh_all()
 
 
 class QSizePolicy(object):
@@ -192,20 +818,35 @@ class QBoxLayout(QLayout):
         stretch = int(args[0]) if args else int(kwargs.get("stretch", 0))
         if kind == "layout":
             frame = self._subframe()
+            # A nested box only grows along the parent's direction:
+            # an HBox row of buttons in a VBox keeps its hint height
+            # (25px in real Qt) instead of soaking up spare height.
             frame.pack(side="top" if vertical else "left",
-                       fill="both", expand=True,
-                       padx=(left, right), pady=(top, bottom))
+                       fill="x" if vertical else "y",
+                       expand=not vertical and stretch > 0,
+                       padx=(left, right) if vertical else (0, 0),
+                       pady=(self._spacing // 2, self._spacing // 2)
+                       if vertical else (top, bottom))
             value._set_container(frame)
             return
         widget = value
-        expand = self._pack_options(widget, stretch)
+        expanding = getattr(widget, "_expanding", False)
         if vertical:
-            widget._w.pack(in_=self._container, side="top", fill="both" if expand else "x",
+            # Stretch/expanding grows height only for expanding
+            # widgets (lists, text); fixed-height widgets such as
+            # buttons keep their hint height and just fill the width.
+            expand = expanding or (stretch > 0 and
+                                   not getattr(widget, "_v_fixed", False))
+            widget._w.pack(in_=self._container, side="top",
+                           fill="both" if expand else "x",
                            expand=expand, padx=(left, right),
                            pady=(self._spacing // 2, self._spacing // 2))
         else:
-            widget._w.pack(in_=self._container, side="left", fill="both" if expand else "y",
-                           expand=expand, pady=(top, bottom),
+            # Stretch grows width only; height stays at the hint.
+            grow = stretch > 0 or expanding
+            widget._w.pack(in_=self._container, side="left",
+                           fill="x" if grow else "",
+                           expand=grow, pady=(0, 0),
                            padx=(self._spacing // 2, self._spacing // 2))
         widget._managed = True
         widget._visible = True
@@ -346,6 +987,14 @@ class QWidget(QObject):
         self._title = getattr(self, "_title", "")
         self._tooltip = ""
         self._stylesheet = ""
+        self._style_rules = []
+        self._style_props = {}
+        self._style_hover = False
+        self._style_pressed = False
+        self._style_focus = False
+        self._style_bound = False
+        self._style_defaults = None
+        self._style_applied = {}
         self._font = QFont()
         self._palette = QPalette()
         self._expanding = False
@@ -357,6 +1006,11 @@ class QWidget(QObject):
         self._is_window = parent is None
         self._w = self._make_tk_widget(parent)
         self._bind_events()
+        _qt_register_widget(self)
+        # An application or ancestor style sheet set before this
+        # widget existed applies from creation, as in Qt.
+        if _qt_app_style_rules or len(_stylesheet_sources(self)) > 1:
+            self._apply_stylesheet()
 
     def _make_tk_widget(self, parent):
         return tk.Frame(_parent_tk(parent))
@@ -697,9 +1351,26 @@ class QWidget(QObject):
     def minimumSize(self):
         return QSize(self._min_size[0], self._min_size[1])
 
+    def maximumSize(self):
+        return QSize(self._max_size[0], self._max_size[1])
+
     def sizeHint(self):
-        return QSize(max(self._geometry[2], 80),
-                     max(self._geometry[3], 24))
+        # Measured from real PyQt6/Fusion: QPushButton 80x25,
+        # QLabel 17 high, QLineEdit/QComboBox/QProgressBar 25,
+        # QCheckBox 22. The tk widget's requested size carries
+        # those numbers (see py_tk_req_size). Style-sheet
+        # min/max-width/height clamp the hint.
+        try:
+            width = self._w.winfo_reqwidth()
+            height = self._w.winfo_reqheight()
+        except Exception:
+            width = max(self._geometry[2], 80)
+            height = max(self._geometry[3], 25)
+        width = max(self._min_size[0],
+                    min(self._max_size[0], width))
+        height = max(self._min_size[1],
+                     min(self._max_size[1], height))
+        return QSize(width, height)
 
     def adjustSize(self):
         pass
@@ -722,6 +1393,8 @@ class QWidget(QObject):
             self._w.config(state="normal" if enabled else "disabled")
         except Exception:
             pass
+        # :disabled / :enabled rules follow the state.
+        self._style_state_changed()
 
     def isEnabled(self):
         return self._enabled
@@ -731,22 +1404,321 @@ class QWidget(QObject):
 
     def setStyleSheet(self, sheet):
         self._stylesheet = str(sheet)
-        colors = _stylesheet_colors(sheet)
-        options = {}
-        if "color" in colors:
-            options["fg"] = colors["color"]
-        background = colors.get("background-color") or \
-            colors.get("background")
-        if background:
-            options["bg"] = background
-        if options:
-            try:
-                self._w.config(**options)
-            except Exception:
-                pass
+        self._style_rules = _parse_stylesheet(sheet)
+        # Class rules cascade to matching descendants, as in Qt.
+        self._stylesheet_refresh()
 
     def styleSheet(self):
         return self._stylesheet
+
+    def _style_state_changed(self):
+        # checked/down/default/flat changed: :checked and friends
+        # may start or stop matching.
+        if hasattr(self, "_w") and (_qt_app_style_rules
+                                    or len(_stylesheet_sources(self)) > 1):
+            self._apply_stylesheet()
+
+    def _stylesheet_refresh(self):
+        # Re-apply to this widget and every registered descendant
+        # (their cascade includes this widget's rules).
+        if not hasattr(self, "_w"):
+            return
+        for widget in list(_qt_widgets):
+            current = widget
+            while current is not None:
+                if current is self:
+                    try:
+                        if widget._w.winfo_exists():
+                            widget._apply_stylesheet()
+                    except Exception:
+                        pass
+                    break
+                current = getattr(current, "_parent_qt", None)
+
+    # tk options a style sheet may drive, captured before the first
+    # application so a property that stops matching (hover ends,
+    # sheet cleared) can be put back.
+    _STYLE_OPTIONS = ("bg", "fg", "bd", "relief", "padx", "pady",
+                      "font", "justify", "anchor",
+                      "highlightthickness", "highlightbackground",
+                      "highlightcolor", "selectbackground",
+                      "selectforeground", "inactiveselectbackground",
+                      "disabledforeground", "activebackground",
+                      "activeforeground")
+
+    def _style_capture_defaults(self):
+        if self._style_defaults is not None:
+            return
+        defaults = {}
+        for option in QWidget._STYLE_OPTIONS:
+            try:
+                defaults[option] = self._w.cget(option)
+            except Exception:
+                defaults[option] = None  # option not on this widget
+        self._style_defaults = defaults
+
+    def _style_default(self, option):
+        # The value to restore when a property stops applying. On
+        # CPython's tkinter cget reports the real default. In the
+        # SagamiOS tk layer an unset option reads back as "" and
+        # cannot be unset again, so approximate the theme defaults
+        # (py_tkinter.h) by widget class instead.
+        value = self._style_defaults.get(option)
+        if value not in (None, ""):
+            return value
+        names = _widget_class_names(self)
+        if option == "bg":
+            if "QPushButton" in names or "QToolButton" in names:
+                return "#fefefe"  # Fusion button face top
+            if "QLineEdit" in names or "QTextEdit" in names \
+                    or "QListWidget" in names \
+                    or "QTreeWidget" in names:
+                return "#191c21"
+            return "#23262d"
+        if option == "fg":
+            if "QPushButton" in names or "QToolButton" in names:
+                return "#000000"
+            return "#ecf0f4"
+        if option in ("bd", "padx", "pady", "highlightthickness"):
+            return 0
+        if option == "relief":
+            return "flat"
+        return value
+
+    def _apply_stylesheet(self):
+        if not hasattr(self, "_w"):
+            return
+        self._style_capture_defaults()
+        props = _stylesheet_computed(self)
+        self._style_props = props
+        options = {}
+
+        color = props.get("color")
+        if color:
+            options["fg"] = color
+            if not self._enabled:
+                options["disabledforeground"] = color
+        background = props.get("background-color")
+        if background:
+            options["bg"] = background
+            options["activebackground"] = background
+        if color:
+            options["activeforeground"] = color
+
+        # Border: width and colour. The colour rides the tk
+        # highlight ring where that option exists (CPython); the
+        # SagamiOS renderer draws a fixed-colour 1px frame border
+        # for a non-flat relief and ignores bd/highlight colours,
+        # so width and colour are stored there rather than drawn.
+        # The button face relief ("qt" and friends) is never
+        # replaced, so a border rule cannot break the Fusion face.
+        border_width = _css_length(props.get("border-width", ""))
+        border_style = props.get("border-style", "")
+        border_color = props.get("border-color")
+        if border_width is not None or border_style:
+            if border_style in ("none", "hidden") \
+                    or border_width == 0:
+                options["bd"] = 0
+                options["highlightthickness"] = 0
+            elif border_width:
+                options["highlightthickness"] = border_width
+                if border_color:
+                    options["highlightbackground"] = border_color
+                    options["highlightcolor"] = border_color
+                names = _widget_class_names(self)
+                if "QLabel" in names:
+                    options["bd"] = border_width
+                    options["relief"] = "solid"
+                elif "QFrame" in names:
+                    options["relief"] = "solid"
+
+        # Padding maps to the tk widget's internal padx/pady where
+        # it has them. Margin is kept in _style_props only: the
+        # layout managers own the geometry padding, and overriding
+        # it here would fight the layout spacing.
+        for side, option in (("left", "padx"), ("right", "padx"),
+                             ("top", "pady"), ("bottom", "pady")):
+            length = _css_length(props.get("padding-" + side, ""))
+            if length is not None:
+                options[option] = max(options.get(option, 0), length)
+
+        # Font: kept on the QFont and passed to tk. CPython draws
+        # it; the SagamiOS fixed bitmap font does not scale, so
+        # family/size/weight are stored there, not drawn.
+        family = props.get("font-family", "").strip("\"'")
+        size = _css_length(props.get("font-size", ""))
+        if props.get("font-size", "").strip().lower() in (
+                "xx-small", "x-small", "small", "medium", "large",
+                "x-large", "xx-large"):
+            size = {"xx-small": 9, "x-small": 10, "small": 12,
+                    "medium": 14, "large": 16, "x-large": 20,
+                    "xx-large": 26}[props["font-size"].strip().lower()]
+        weight = props.get("font-weight", "").strip().lower()
+        bold = weight in ("bold", "bolder", "600", "700", "800",
+                          "900")
+        italic = props.get("font-style", "").strip().lower() in (
+            "italic", "oblique")
+        if family or size or weight or italic:
+            if family:
+                self._font.setFamily(family.split(",")[0].strip())
+            if size:
+                self._font.setPixelSize(size)
+            if weight:
+                self._font.setBold(bold)
+            if italic:
+                self._font.setItalic(True)
+            style = "bold" if bold else "normal"
+            if italic:
+                style += " italic"
+            options["font"] = (self._font.family()
+                               or "TkDefaultFont",
+                               -(size or 13), style)
+
+        align = props.get("text-align", "").strip().lower()
+        if align in ("left", "center", "right"):
+            options["justify"] = align
+            options["anchor"] = {"left": "w", "center": "center",
+                                 "right": "e"}[align]
+
+        selection_bg = props.get("selection-background-color")
+        if selection_bg:
+            options["selectbackground"] = selection_bg
+            options["inactiveselectbackground"] = selection_bg
+        selection_fg = props.get("selection-color")
+        if selection_fg:
+            options["selectforeground"] = selection_fg
+
+        # min/max sizes feed minimumSize()/maximumSize()/sizeHint
+        # and, for a top-level window, the root min/max size. The
+        # pack/grid geometry itself does not clamp to them.
+        for prop, setter in (("min-width", self.setMinimumWidth),
+                             ("min-height", self.setMinimumHeight),
+                             ("max-width", self.setMaximumWidth),
+                             ("max-height", self.setMaximumHeight)):
+            length = _css_length(props.get(prop, ""))
+            if length is not None:
+                setter(length)
+        if self._is_window and _qt_root is not None:
+            try:
+                _qt_root.minsize(self._min_size[0],
+                                 self._min_size[1])
+            except Exception:
+                pass
+            if self._max_size[0] < 16777215 \
+                    or self._max_size[1] < 16777215:
+                try:
+                    _qt_root.maxsize(self._max_size[0],
+                                     self._max_size[1])
+                except Exception:
+                    pass
+
+        # Restore options that applied last time but no longer do,
+        # then set the current ones. Each option is set on its own
+        # so one the widget does not have cannot block the rest.
+        for option in list(self._style_applied.keys()):
+            if option not in options:
+                default = self._style_default(option)
+                if default is not None:
+                    try:
+                        self._w.config(**{option: default})
+                    except Exception:
+                        pass
+        for option in options:
+            if option not in self._style_applied:
+                # First time this option is driven: the current
+                # value is the one to restore later (it may have
+                # been set after construction, e.g. a tool button's
+                # flat relief).
+                try:
+                    self._style_defaults[option] = \
+                        self._w.cget(option)
+                except Exception:
+                    self._style_defaults[option] = None
+            if self._style_defaults.get(option) is None:
+                continue  # widget has no such tk option
+            if option in ("highlightbackground", "highlightcolor") \
+                    and self._style_defaults.get(option) == "":
+                # Unknown option in the SagamiOS tk layer; asking
+                # for it would only raise. Stored, not drawn.
+                continue
+            try:
+                self._w.config(**{option: options[option]})
+            except Exception:
+                pass
+        self._style_applied = options
+
+        if not self._style_bound and _stylesheet_needs_events(self):
+            self._bind_style_events()
+
+    def _bind_style_events(self):
+        # Pseudo-state tracking. The tk layer's bind() replaces the
+        # handler for a sequence (there is no add="+"), so where a
+        # mouse handler already exists for a subclass override, the
+        # style handler chains to it instead of replacing it.
+        # clicked/toggled ride the command callback, not a binding,
+        # and are untouched.
+        self._style_bound = True
+        cls = type(self)
+        try:
+            self._w.bind("<Enter>", self._on_style_enter)
+            self._w.bind("<Leave>", self._on_style_leave)
+            if cls.mousePressEvent is not QWidget.mousePressEvent:
+                self._w.bind("<Button-1>",
+                             self._on_style_press_chained)
+            else:
+                self._w.bind("<Button-1>", self._on_style_press)
+            if cls.mouseReleaseEvent is not QWidget.mouseReleaseEvent:
+                self._w.bind("<ButtonRelease-1>",
+                             self._on_style_release_chained)
+            else:
+                self._w.bind("<ButtonRelease-1>",
+                             self._on_style_release)
+            self._w.bind("<FocusIn>", self._on_style_focus_in)
+            if not hasattr(cls, "_on_focus_out"):
+                self._w.bind("<FocusOut>", self._on_style_focus_out)
+            # QLineEdit owns <FocusOut> on the same tk widget; its
+            # handler clears the style focus state itself.
+        except Exception:
+            pass
+
+    def _on_style_enter(self, event=None):
+        if not self._style_hover:
+            self._style_hover = True
+            self._apply_stylesheet()
+
+    def _on_style_leave(self, event=None):
+        if self._style_hover or self._style_pressed:
+            self._style_hover = False
+            self._style_pressed = False
+            self._apply_stylesheet()
+
+    def _on_style_press(self, event=None):
+        if not self._style_pressed:
+            self._style_pressed = True
+            self._apply_stylesheet()
+
+    def _on_style_release(self, event=None):
+        if self._style_pressed:
+            self._style_pressed = False
+            self._apply_stylesheet()
+
+    def _on_style_press_chained(self, event=None):
+        self._on_style_press(event)
+        self._on_mouse_press(event)
+
+    def _on_style_release_chained(self, event=None):
+        self._on_style_release(event)
+        self._on_mouse_release(event)
+
+    def _on_style_focus_in(self, event=None):
+        if not self._style_focus:
+            self._style_focus = True
+            self._apply_stylesheet()
+
+    def _on_style_focus_out(self, event=None):
+        if self._style_focus:
+            self._style_focus = False
+            self._apply_stylesheet()
 
     def setFont(self, font):
         self._font = font
@@ -937,6 +1909,7 @@ class QLabel(QFrame):
 
 
 class QAbstractButton(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     clicked = pyqtSignal(bool)
     pressed = pyqtSignal()
     released = pyqtSignal()
@@ -955,8 +1928,14 @@ class QAbstractButton(QWidget):
         QWidget.__init__(self, parent)
 
     def _make_tk_widget(self, parent):
-        return tk.Button(_parent_tk(parent), text=self._text, relief="qt",
-                         command=self._on_click)
+        try:
+            return tk.Button(_parent_tk(parent), text=self._text,
+                             relief="qt", command=self._on_click)
+        except Exception:
+            # CPython's tkinter has no Fusion "qt" relief; the
+            # SagamiOS tk layer does and never takes this branch.
+            return tk.Button(_parent_tk(parent), text=self._text,
+                             relief="raised", command=self._on_click)
 
     def _sync_face(self):
         # Checked/down buttons sink like real Qt; tool buttons stay
@@ -978,6 +1957,7 @@ class QAbstractButton(QWidget):
         if self._checkable:
             self._checked = not self._checked
             self._sync_checked()
+            self._style_state_changed()
             self.toggled.emit(self._checked)
         self.pressed.emit()
         self.clicked.emit(self._checked)
@@ -1004,6 +1984,7 @@ class QAbstractButton(QWidget):
         if checked != self._checked:
             self._checked = checked
             self._sync_checked()
+            self._style_state_changed()
             self.toggled.emit(checked)
 
     def isChecked(self):
@@ -1015,6 +1996,7 @@ class QAbstractButton(QWidget):
     def setDown(self, down):
         self._down = bool(down)
         self._sync_face()
+        self._style_state_changed()
 
     def isDown(self):
         return self._down
@@ -1034,6 +2016,7 @@ class QAbstractButton(QWidget):
     def setDefault(self, default):
         self._default = bool(default)
         self._sync_face()
+        self._style_state_changed()
 
     def isDefault(self):
         return self._default
@@ -1041,6 +2024,7 @@ class QAbstractButton(QWidget):
     def setFlat(self, flat):
         self._flat = bool(flat)
         self._sync_face()
+        self._style_state_changed()
 
     def isFlat(self):
         return self._flat
@@ -1078,6 +2062,7 @@ class QCheckBox(QAbstractButton):
 
     def _on_toggle(self):
         self._checked = bool(self._var.get())
+        self._style_state_changed()
         self.toggled.emit(self._checked)
         self.stateChanged.emit(2 if self._checked else 0)
         self.clicked.emit(self._checked)
@@ -1121,7 +2106,9 @@ class QRadioButton(QAbstractButton):
                         sibling._checked:
                     sibling._checked = False
                     sibling._sync_checked()
+                    sibling._style_state_changed()
                     sibling.toggled.emit(False)
+        self._style_state_changed()
         self.toggled.emit(True)
         self.clicked.emit(True)
 
@@ -1173,6 +2160,7 @@ class QButtonGroup(QObject):
 
 
 class QLineEdit(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     textChanged = pyqtSignal(str)
     textEdited = pyqtSignal(str)
     returnPressed = pyqtSignal()
@@ -1220,6 +2208,10 @@ class QLineEdit(QWidget):
         self.textEdited.emit(self.text())
 
     def _on_focus_out(self, event=None):
+        # This handler owns <FocusOut> on the entry, so it also
+        # clears the style-sheet :focus state (see
+        # QWidget._bind_style_events).
+        self._on_style_focus_out(event)
         self.editingFinished.emit()
 
     def setText(self, text):
@@ -1526,6 +2518,7 @@ class QListWidget(QWidget):
 
 
 class QComboBox(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     currentIndexChanged = pyqtSignal(int)
     currentTextChanged = pyqtSignal(str)
     activated = pyqtSignal(int)
@@ -1634,6 +2627,7 @@ class QComboBox(QWidget):
 
 
 class QSpinBox(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     valueChanged = pyqtSignal(int)
     editingFinished = pyqtSignal()
 
@@ -1794,6 +2788,7 @@ class QSlider(QWidget):
 
 
 class QProgressBar(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     valueChanged = pyqtSignal(int)
 
     def __init__(self, parent=None):
@@ -1876,6 +2871,7 @@ class QGroupBox(QWidget):
 
     def setChecked(self, checked):
         self._checked = bool(checked)
+        self._style_state_changed()
         self.toggled.emit(bool(checked))
 
     def isChecked(self):
@@ -2432,6 +3428,7 @@ class QScrollBar(QSlider):
 
 
 class QDateEdit(QWidget):
+    _v_fixed = True  # real Qt vertical size policy: Fixed
     dateChanged = pyqtSignal(object)
 
     def __init__(self, date=None, parent=None):

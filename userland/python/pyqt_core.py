@@ -27,6 +27,27 @@ _qt_root = None
 _qt_root_claimed = False
 _qt_version = 6
 
+# Every live QWidget registers itself here (see pyqt_widgets.py) so
+# an application style sheet can be applied to widgets that already
+# exist, not only to ones created afterwards. Entries are removed
+# on deleteLater() and pruned when their tk widget is gone.
+_qt_widgets = []
+
+# Installed by pyqt_widgets.py (concatenated after this file): takes
+# the application style sheet text and applies it to every
+# registered widget. None while only this file has been loaded.
+_stylesheet_apply_app = None
+
+
+def _qt_register_widget(widget):
+    if widget not in _qt_widgets:
+        _qt_widgets.append(widget)
+
+
+def _qt_unregister_widget(widget):
+    if widget in _qt_widgets:
+        _qt_widgets.remove(widget)
+
 
 def _root():
     if _qt_root is None:
@@ -876,6 +897,14 @@ class QObject(object):
 
     def setObjectName(self, name):
         self._object_name = str(name)
+        # #objectName style-sheet rules may start or stop matching
+        # this widget (and descendant rules below it).
+        refresh = getattr(self, "_stylesheet_refresh", None)
+        if refresh is not None:
+            try:
+                refresh()
+            except Exception:
+                pass
 
     def blockSignals(self, block):
         old = self._signals_blocked
@@ -907,6 +936,7 @@ class QObject(object):
         return out
 
     def deleteLater(self):
+        _qt_unregister_widget(self)
         widget = getattr(self, "_w", None)
         if widget is not None:
             try:
@@ -1277,24 +1307,28 @@ class QCoreApplication(QObject):
 
 
 class QGuiApplication(QCoreApplication):
-    pass
+    def setStyleSheet(self, sheet):
+        QCoreApplication.setStyleSheet(self, sheet)
+        # The rules apply to every widget that already exists and
+        # to widgets created later (pyqt_widgets.py installs the
+        # applier; it also recolours the root window from a bare /
+        # universal / QWidget background rule).
+        if _stylesheet_apply_app is not None:
+            _stylesheet_apply_app(str(sheet))
+        elif _qt_root is not None:
+            text = str(sheet)
+            marker = "background-color:"
+            index = text.find(marker)
+            if index >= 0:
+                rest = text[index + len(marker):].strip()
+                color = rest.split(";")[0].split("}")[0].strip()
+                try:
+                    _qt_root.config(bg=color)
+                except Exception:
+                    pass
 
 
 class QApplication(QGuiApplication):
-    def setStyleSheet(self, sheet):
-        QCoreApplication.setStyleSheet(self, sheet)
-        # A bare "background-color: #..." app stylesheet recolours
-        # the root window; per-widget rules are handled per widget.
-        text = str(sheet)
-        marker = "background-color:"
-        index = text.find(marker)
-        if index >= 0 and _qt_root is not None:
-            rest = text[index + len(marker):].strip()
-            color = rest.split(";")[0].split("}")[0].strip()
-            try:
-                _qt_root.config(bg=color)
-            except Exception:
-                pass
 
     @staticmethod
     def primaryScreen():
