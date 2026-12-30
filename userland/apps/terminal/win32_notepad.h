@@ -184,7 +184,15 @@ static const char* w32_mui_fallback_string(w32_u32 id) {
         "Go To...",   "Font...",   "About",     "Ready",
     };
     if (id < sizeof(table) / sizeof(table[0])) return table[id];
-    return (const char*)0;
+    // Save-changes task dialog strings (ids measured from the real
+    // program's calls): title, prompt, Save / Don't Save buttons.
+    switch (id) {
+    case 3000: return "Notepad";
+    case 3001: return "Do you want to save changes to %1?";
+    case 3002: return "Save";
+    case 3003: return "Don't Save";
+    default: return (const char*)0;
+    }
 }
 
 // LoadString over RT_STRING blocks: block id = (id >> 4) + 1, each
@@ -1196,12 +1204,12 @@ static W32_API void* w32_LoadAcceleratorsW(void* instance,
             static const struct {
                 w32_u16 flags, key, command;
             } fallback[] = {
-                {0x09, 'N', 1},  {0x09, 'O', 2},  {0x09, 'S', 3},
-                {0x09, 'P', 4},  {0x09, 'Z', 5},  {0x09, 'X', 6},
-                {0x09, 'C', 7},  {0x09, 'V', 8},  {0x09, 'A', 9},
-                {0x09, 'F', 10}, {0x09, 'H', 11}, {0x09, 'G', 12},
-                {0x01, 0x72, 13}, // F3
-                {0x01, 0x74, 14}, // F5
+                {0x09, 'N', 1},   {0x09, 'O', 2},   {0x09, 'S', 3},
+                {0x09, 'P', 6},   {0x09, 'Z', 16},  {0x09, 'X', 768},
+                {0x09, 'C', 769}, {0x09, 'V', 770},  {0x09, 'A', 25},
+                {0x09, 'F', 21},  {0x09, 'H', 23},  {0x09, 'G', 24},
+                {0x01, 0x72, 22}, // F3
+                {0x01, 0x74, 26}, // F5
             };
             table->used = 1;
             table->count = 0;
@@ -1937,9 +1945,7 @@ static W32_API int w32_EnumFontsW(void* dc, const unsigned short* face,
 }
 
 // ------------------------------------------------------------------
-// comctl32: status window (Notepad's status bar) and the ordinal
-// #345 entry (InitCommonControlsEx-era helper: the subclass proc
-// DefSubclassProc forwards to the original window procedure).
+// comctl32: status window (Notepad's status bar).
 // ------------------------------------------------------------------
 static W32_API void* w32_CreateStatusWindowW(long style,
                                              const unsigned short* text,
@@ -1959,13 +1965,12 @@ static W32_API void* w32_CreateStatusWindowA(long style, const char* text,
                                parent, (void*)(unsigned long)id,
                                (void*)0, (void*)0);
 }
-// comctl32 ordinal 345 is DefSubclassProc in current Windows:
-// call the window's original procedure (or DefWindowProc).
-static W32_API long w32_comctl32_ordinal_345(void* hwnd, w32_u32 message,
-                                             unsigned long wparam,
-                                             long lparam) {
-    return w32_DefWindowProcW(hwnd, message, wparam, lparam);
-}
+// comctl32 ordinal 345 is TaskDialogIndirect (the save-changes
+// prompt); it is defined with the common dialogs below.
+static W32_API long w32_TaskDialogIndirect(const void* config,
+                                           int* button,
+                                           int* radio_button,
+                                           int* verification);
 static W32_API long w32_DefSubclassProc(void* hwnd, w32_u32 message,
                                         unsigned long wparam,
                                         long lparam) {
@@ -2038,9 +2043,16 @@ static long __attribute__((ms_abi)) w32_file_dialog_proc(
                 char name[128] = {0};
                 w32_GetWindowTextA(w32_file_dialog.name_edit, name,
                                    sizeof(name));
+                // Keep only the file name: the dialog lists one
+                // mapped directory, so a typed or initial
+                // "C:\\name.txt" must not become "C:\\C:\\...".
+                int start = 0;
+                for (int j = 0; name[j]; ++j)
+                    if (name[j] == '\\' || name[j] == '/')
+                        start = j + 1;
                 int i = 0;
-                while (name[i] && i < 255) {
-                    w32_file_dialog.chosen[i] = name[i];
+                while (name[start + i] && i < 255) {
+                    w32_file_dialog.chosen[i] = name[start + i];
                     ++i;
                 }
                 w32_file_dialog.chosen[i] = '\0';
@@ -2088,6 +2100,10 @@ static int w32_common_file_dialog(void* ofn_raw, int save) {
     char title_narrow[128];
     title_narrow[0] = '\0';
     if (title) w32_copy_wstr(title_narrow, sizeof(title_narrow), title);
+    // The caller's title string comes from a MUI string table this
+    // layer approximates, so it can be the wrong label entirely;
+    // the dialog's own title is the reliable one.
+    title_narrow[0] = '\0';
     if (!title_narrow[0]) {
         const char* fallback = save ? "Save As" : "Open";
         int i = 0;
@@ -2109,8 +2125,8 @@ static int w32_common_file_dialog(void* ofn_raw, int save) {
     }
     w32_file_dialog.directory[dir_len] = '\0';
     void* dialog = w32_CreateWindowExA(
-        0, "Dialog", title_narrow, 0x00C00000 | 0x10000000, 120, 90, 420,
-        320, owner, (void*)0, (void*)0, (void*)0);
+        0, "Dialog", title_narrow, 0x00C00000 | 0x10000000, 120, 80, 420,
+        360, owner, (void*)0, (void*)0, (void*)0);
     if (!dialog) {
         w32_commdlg_error = 6; // CDERR_DIALOGFAILURE
         return 0;
@@ -2137,6 +2153,9 @@ static int w32_common_file_dialog(void* ofn_raw, int save) {
     initial[0] = '\0';
     if (file_buffer && file_buffer[0])
         w32_copy_wstr(initial, sizeof(initial), file_buffer);
+    // A filter pattern ("*.txt") is not a file name to edit.
+    for (int i = 0; initial[i]; ++i)
+        if (initial[i] == '*' || initial[i] == '?') initial[0] = '\0';
     void* edit = w32_CreateWindowExA(
         0, "Edit", initial, 0x40000000 | 0x10000000 | 0x00800000, 96, 230,
         312, 24, dialog, (void*)101, (void*)0, (void*)0);
@@ -2148,10 +2167,18 @@ static int w32_common_file_dialog(void* ofn_raw, int save) {
                         328, 266, 84, 28, dialog, (void*)2, (void*)0,
                         (void*)0);
     w32_ShowWindow(dialog, 5);
+    w32_SetFocus(edit);
     while (!w32_file_dialog.done) {
         struct W32MsgOut message;
         int got = w32_GetMessageA(&message, (void*)0, 0, 0);
         if (got <= 0) break;
+        // IsDialogMessage behaviour: Enter is IDOK, Escape IDCANCEL.
+        if (message.message == 0x0100 /* WM_KEYDOWN */ &&
+            (message.wparam == 0x0D || message.wparam == 0x1B)) {
+            w32_SendMessageA(dialog, 0x0111 /* WM_COMMAND */,
+                             message.wparam == 0x0D ? 1 : 2, 0);
+            continue;
+        }
         w32_TranslateMessage(&message);
         w32_DispatchMessageA(&message);
     }
@@ -2192,6 +2219,116 @@ static W32_API int w32_GetOpenFileNameW(void* ofn) {
 }
 static W32_API int w32_GetSaveFileNameW(void* ofn) {
     return w32_common_file_dialog(ofn, 1);
+}
+
+// TaskDialogIndirect (comctl32). TASKDIALOGCONFIG is packed to
+// 4-byte alignment: cbSize, hwndParent, hInstance, dwFlags,
+// dwCommonButtons, pszWindowTitle, pszMainIcon,
+// pszMainInstruction, pszContent, cButtons, pButtons,
+// nDefaultButton. Title/button text may be MAKEINTRESOURCE ids,
+// resolved through the same string table as LoadString.
+static const unsigned short* w32_task_dialog_text(
+    const unsigned char* config, int offset, unsigned short* buffer,
+    int capacity) {
+    unsigned long value = 0;
+    for (int i = 0; i < 8; ++i)
+        value |= (unsigned long)config[offset + i] << (i * 8);
+    if (!value) return (const unsigned short*)0;
+    if (value < 0x10000) {
+        if (w32_load_string_w((w32_u32)value, buffer, capacity) > 0)
+            return buffer;
+        buffer[0] = 0;
+        return buffer;
+    }
+    return (const unsigned short*)value;
+}
+static W32_API long w32_TaskDialogIndirect(const void* config_raw,
+                                           int* button,
+                                           int* radio_button,
+                                           int* verification) {
+    (void)radio_button;
+    (void)verification;
+    if (!config_raw) return (long)0x80070057; // E_INVALIDARG
+    const unsigned char* config = (const unsigned char*)config_raw;
+    w32_u32 common = w32_rsrc_u32(config + 24);
+    w32_u32 button_count = w32_rsrc_u32(config + 60);
+    unsigned long buttons_at = 0;
+    for (int i = 0; i < 8; ++i)
+        buttons_at |= (unsigned long)config[64 + i] << (i * 8);
+    unsigned short title_w[128], instruction_w[512], content_w[512];
+    const unsigned short* title =
+        w32_task_dialog_text(config, 28, title_w, 128);
+    const unsigned short* instruction =
+        w32_task_dialog_text(config, 44, instruction_w, 512);
+    const unsigned short* content =
+        w32_task_dialog_text(config, 52, content_w, 512);
+    char caption[128], text[1024];
+    w32_copy_wstr(caption, sizeof(caption), title);
+    w32_copy_wstr(text, sizeof(text),
+                  instruction ? instruction : content);
+    if (instruction && content && content[0]) {
+        int at = 0;
+        while (text[at]) ++at;
+        if (at + 2 < (int)sizeof(text)) {
+            text[at++] = '\n';
+            char extra[512];
+            w32_copy_wstr(extra, sizeof(extra), content);
+            int i = 0;
+            while (extra[i] && at + 1 < (int)sizeof(text))
+                text[at++] = extra[i++];
+            text[at] = '\0';
+        }
+    }
+    const char* labels[3];
+    int ids[3];
+    char label_text[3][64];
+    int count = 0;
+    for (w32_u32 i = 0; i < button_count && count < 3; ++i) {
+        const unsigned char* entry =
+            (const unsigned char*)buttons_at + i * 12;
+        int id = (int)w32_rsrc_u32(entry);
+        unsigned short label_w[64];
+        const unsigned short* label =
+            w32_task_dialog_text(entry, 4, label_w, 64);
+        w32_copy_wstr(label_text[count], 64, label);
+        if (!label_text[count][0]) {
+            const char* fallback = id == 6   ? "Yes"
+                                   : id == 7 ? "No"
+                                   : id == 2 ? "Cancel"
+                                             : "OK";
+            int j = 0;
+            while (fallback[j] && j < 63) {
+                label_text[count][j] = fallback[j];
+                ++j;
+            }
+            label_text[count][j] = '\0';
+        }
+        labels[count] = label_text[count];
+        ids[count] = id;
+        ++count;
+    }
+    static const struct { w32_u32 bit; const char* label; int id; }
+        common_buttons[] = {{1, "OK", 1},     {2, "Yes", 6},
+                            {4, "No", 7},     {8, "Cancel", 2},
+                            {16, "Retry", 4}, {32, "Close", 8}};
+    for (unsigned int i = 0;
+         i < sizeof(common_buttons) / sizeof(common_buttons[0]) &&
+         count < 3;
+         ++i) {
+        if (!(common & common_buttons[i].bit)) continue;
+        labels[count] = common_buttons[i].label;
+        ids[count] = common_buttons[i].id;
+        ++count;
+    }
+    if (count == 0) {
+        labels[0] = "OK";
+        ids[0] = 1;
+        count = 1;
+    }
+    int result = w32_message_box_buttons(text, caption, labels, ids,
+                                         count, 2);
+    if (button) *button = result;
+    return 0; // S_OK
 }
 static W32_API int w32_GetFileTitleW(const unsigned short* path,
                                      unsigned short* buffer,
@@ -2964,35 +3101,35 @@ static void* w32_fallback_menu(void) {
     w32_AppendMenuA(file, 0, 1, "&New\tCtrl+N");
     w32_AppendMenuA(file, 0, 2, "&Open...\tCtrl+O");
     w32_AppendMenuA(file, 0, 3, "&Save\tCtrl+S");
-    w32_AppendMenuA(file, 0, 15, "Save &As...");
+    w32_AppendMenuA(file, 0, 4, "Save &As...");
     w32_AppendMenuA(file, 0x800, 0, (const char*)0);
-    w32_AppendMenuA(file, 0, 16, "Page Set&up...");
-    w32_AppendMenuA(file, 0, 4, "&Print...\tCtrl+P");
+    w32_AppendMenuA(file, 0, 5, "Page Set&up...");
+    w32_AppendMenuA(file, 0, 6, "&Print...\tCtrl+P");
     w32_AppendMenuA(file, 0x800, 0, (const char*)0);
-    w32_AppendMenuA(file, 0, 17, "E&xit");
+    w32_AppendMenuA(file, 0, 7, "E&xit");
     w32_AppendMenuA(bar, 0x10, (unsigned long)file, "&File");
     void* edit = w32_CreatePopupMenu();
-    w32_AppendMenuA(edit, 0, 5, "&Undo\tCtrl+Z");
+    w32_AppendMenuA(edit, 0, 16, "&Undo\tCtrl+Z");
     w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
-    w32_AppendMenuA(edit, 0, 6, "Cu&t\tCtrl+X");
-    w32_AppendMenuA(edit, 0, 7, "&Copy\tCtrl+C");
-    w32_AppendMenuA(edit, 0, 8, "&Paste\tCtrl+V");
-    w32_AppendMenuA(edit, 0, 18, "De&lete\tDel");
+    w32_AppendMenuA(edit, 0, 768, "Cu&t\tCtrl+X");
+    w32_AppendMenuA(edit, 0, 769, "&Copy\tCtrl+C");
+    w32_AppendMenuA(edit, 0, 770, "&Paste\tCtrl+V");
+    w32_AppendMenuA(edit, 0, 771, "De&lete\tDel");
     w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
-    w32_AppendMenuA(edit, 0, 10, "&Find...\tCtrl+F");
-    w32_AppendMenuA(edit, 0, 13, "Find &Next\tF3");
-    w32_AppendMenuA(edit, 0, 11, "&Replace...\tCtrl+H");
-    w32_AppendMenuA(edit, 0, 12, "&Go To...\tCtrl+G");
+    w32_AppendMenuA(edit, 0, 21, "&Find...\tCtrl+F");
+    w32_AppendMenuA(edit, 0, 22, "Find &Next\tF3");
+    w32_AppendMenuA(edit, 0, 23, "&Replace...\tCtrl+H");
+    w32_AppendMenuA(edit, 0, 24, "&Go To...\tCtrl+G");
     w32_AppendMenuA(edit, 0x800, 0, (const char*)0);
-    w32_AppendMenuA(edit, 0, 9, "Select &All\tCtrl+A");
-    w32_AppendMenuA(edit, 0, 14, "Time/&Date\tF5");
+    w32_AppendMenuA(edit, 0, 25, "Select &All\tCtrl+A");
+    w32_AppendMenuA(edit, 0, 26, "Time/&Date\tF5");
     w32_AppendMenuA(bar, 0x10, (unsigned long)edit, "&Edit");
     void* format = w32_CreatePopupMenu();
-    w32_AppendMenuA(format, 0, 19, "&Word Wrap");
-    w32_AppendMenuA(format, 0, 20, "&Font...");
+    w32_AppendMenuA(format, 0, 32, "&Word Wrap");
+    w32_AppendMenuA(format, 0, 33, "&Font...");
     w32_AppendMenuA(bar, 0x10, (unsigned long)format, "F&ormat");
     void* view = w32_CreatePopupMenu();
-    w32_AppendMenuA(view, 0, 21, "&Status Bar");
+    w32_AppendMenuA(view, 0, 34, "&Status Bar");
     w32_AppendMenuA(bar, 0x10, (unsigned long)view, "&View");
     void* help = w32_CreatePopupMenu();
     w32_AppendMenuA(help, 0, 22, "View &Help");

@@ -502,6 +502,7 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shlwapi", "PathStripPathW", w32_PathStripPathW),
     W32_SYM("shlwapi", "PathMatchSpecW", w32_PathMatchSpecW),
     W32_SYM("comctl32", "InitCommonControlsEx", w32_InitCommonControlsEx),
+    W32_SYM("comctl32", "TaskDialogIndirect", w32_TaskDialogIndirect),
     W32_SYM("comctl32", "InitCommonControls", w32_InitCommonControls),
     W32_SYM("user32", "GetShellWindow", w32_GetShellWindow),
     W32_SYM("user32", "RegisterShellHookWindow", w32_RegisterShellHookWindow),
@@ -867,7 +868,7 @@ static const struct W32Symbol w32_symbols[] = {
     // comctl32
     W32_SYM("comctl32", "CreateStatusWindowW", w32_CreateStatusWindowW),
     W32_SYM("comctl32", "CreateStatusWindowA", w32_CreateStatusWindowA),
-    W32_SYM("comctl32", "#345", w32_comctl32_ordinal_345),
+    W32_SYM("comctl32", "#345", w32_TaskDialogIndirect),
     W32_SYM("comctl32", "DefSubclassProc", w32_DefSubclassProc),
     W32_SYM("comctl32", "SetWindowSubclass", w32_SetWindowSubclass),
     W32_SYM("comctl32", "RemoveWindowSubclass",
