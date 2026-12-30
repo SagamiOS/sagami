@@ -19,7 +19,16 @@ the kernel.
   titlebars, the topbar, taskbar, desktop and context menu, drawn by
   a hand-written SVG path parser/rasteriser (`kernel/src/SvgPath.cpp`,
   ported from the SagamiOS-Rust parser via SagamiLinux)
-- Terminal, Files, Settings, and About windows
+- Bundled desktop apps with a shared flat theme (Light / Blue /
+  Graphite), status bars and keyboard control: Terminal (session tab,
+  clear / scroll / history actions), Files (real VFS browsing with
+  selection, preview, and create/delete in `/tmp`), Settings (theme,
+  display modes, input and live system values), About (overview /
+  system / storage tabs with live values), System Monitor (process
+  table with End Task, memory meter and history graph), Paint
+  (96x64 canvas, pen / eraser / fill / line, undo, save/load to
+  `/tmp/paint.sgp`), Minesweeper (three difficulties, flags, chord,
+  timer and best times) and the DOOM client window
 - PS/2 keyboard and mouse input, including wheel scrolling
 - Custom cursor assets generated from `.cur` files
 - DejaVu Sans Mono bitmap font data generated from FreeType
