@@ -303,7 +303,7 @@ int32_t netDhcpAcquire(uint32_t timeout_ms) {
     netDhcpStart();
     uint32_t remaining = timeout_ms;
     while (remaining > 0) {
-        const uint32_t slice = remaining > 1000 ? 1000 : remaining;
+        const uint32_t slice = remaining > 250 ? 250 : remaining;
         if (netdetail::waitFor(bound, nullptr, slice)) {
             return 0;
         }
