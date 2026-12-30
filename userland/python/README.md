@@ -9,11 +9,15 @@ deliberately limited language surface, documented honestly below.
 
 MicroPython was considered first, but porting it needs a libc shim
 (malloc/printf/setjmp), its qstr code generation step, and roughly a
-hundred translation units wired into the single-ELF userland build.
-That is a much larger change than the shell-integrated interpreter
-here; the subset below covers everyday scripting (printing, variables,
-arithmetic, control flow, functions, lists/strings/dicts, file I/O in
-`/tmp`) with zero build-time dependencies.
+hundred translation units wired into the single-ELF userland build;
+CPython plus Tcl/Tk would additionally need a full libc, dynamic
+loading and a POSIX filesystem layer. That is a much larger change
+than the shell-integrated interpreter here, so instead the subset
+below keeps growing toward CPython/tkinter compatibility (classes,
+inheritance, `super()`, Toplevel/Menu/Scrollbar/PhotoImage) with
+zero build-time dependencies and no third-party code (CPython is
+PSF-licensed and Tcl/Tk is BSD-style, so licensing is not the
+blocker; size and platform assumptions are).
 
 ## Usage
 
@@ -62,7 +66,10 @@ REPL. See `examples/hello.py` for a fuller sample script.
   `continue`, `def` (defaults, `*args`, `**kwargs`, decorators,
   recursion, closures, `global`/`nonlocal`, annotations parsed and
   ignored), `lambda`, `return`, `try/except/else/finally`, `with`
-  (closes files), `import` / `from ... import ...`, `del`, `assert`,
+  (closes files), `class` (single/multiple inheritance with C3 MRO,
+  `super()`, `__init__`/`__new__`, `@staticmethod`/`@classmethod`/
+  `@property`, special methods such as `__str__`/`__len__`/`__eq__`/
+  `__getitem__`/`__iter__`/`__call__`), `import` / `from ... import ...`, `del`, `assert`,
   `raise`, `pass`, semicolons, comments.
 - Comprehensions: list, set, dict, and generator expressions passed
   to a call (evaluated eagerly as lists), with `if` filters.
@@ -106,11 +113,21 @@ prompt.
 Supported, close enough that ordinary small tkinter programs run
 as written:
 
-- Widgets: `Tk`, `Frame`, `LabelFrame`, `Label`, `Button`,
+- Widgets: `Tk`, `Toplevel` (multiple, drawn as child windows in
+  the client frame, with title/geometry/destroy/withdraw/deiconify/
+  transient/grab), `Frame`, `LabelFrame`, `Label`, `Button`,
   `Entry`, `Text`, `Checkbutton`, `Radiobutton`, `Scale`,
-  `Listbox`, `Canvas` (`create_line/rectangle/oval/text`,
-  `coords`, `delete`). `tkinter.ttk` opens too, but its widgets
-  are the plain ones above, not themed ttk widgets.
+  `Listbox`, `Scrollbar` (with `xview`/`yview` and
+  `xscrollcommand`/`yscrollcommand` wiring), `Menu`
+  (`config(menu=...)`, `add_command`/`add_separator`/`add_cascade`,
+  context menus via `post`), `PhotoImage`/`BitmapImage`
+  (PPM/PGM/PBM and XBM, `data=`/`file=`, `subsample`/`zoom`),
+  `Canvas` (`create_line/rectangle/oval/polygon/text/image`,
+  `coords`, `move`, `itemconfig`, `delete`, `bbox`).
+  Subclassing works as in CPython: `class App(tk.Tk)` with
+  `super().__init__()`, bound methods as `command=`, and passing
+  `self` as a parent widget. `tkinter.ttk` opens too, but its
+  widgets are the plain ones above, not themed ttk widgets.
 - Geometry: `pack`, `grid`, `place` with the usual options
   (`side/fill/expand/padx/pady/anchor`, `row/column/rowspan/
   columnspan/sticky`, `grid_columnconfigure`/`grid_rowconfigure`
@@ -123,7 +140,7 @@ as written:
   `<Button-1>`, `<Button-3>`, `<ButtonRelease-1>`, `<B1-Motion>`,
   `<Motion>`, `<Enter>`, `<Leave>`, key sequences such as
   `<Return>`, `<KeyPress>`, and `<<ListboxSelect>>`.
-- `after` timers, `update`/`update_idletasks`, `mainloop`,
+- `after` timers with real `after_cancel`/`after_idle`, `update`/`update_idletasks`, `mainloop`,
   `title`, `geometry`, `destroy`, `quit`, `focus_set`,
   `winfo_width/height/reqwidth/reqheight/exists/children`.
 - `tkinter.messagebox`: `showinfo`, `showerror`, `showwarning`,
@@ -133,22 +150,26 @@ as written:
 
 Not supported, honestly:
 
-- One root window at a time: `Toplevel` raises `TclError`, as do
-  `PhotoImage`, `BitmapImage`, `Menu`, and `Scrollbar`.
-- `class` definitions do not exist in this interpreter, so the
-  common `class App(tk.Tk)` pattern does not run; write plain
-  functions and widget variables instead.
+- This is a tkinter-compatible API, not Tcl/Tk itself: there is
+  no Tcl interpreter, and `Toplevel` windows are drawn inside the
+  single desktop client frame (clamped to it), not as separate
+  OS windows. DOOM and a Python GUI share that frame and cannot
+  run at the same time.
+- `PhotoImage` reads PPM/PGM/PBM only (no PNG/GIF/JPEG), up to
+  131072 pixels. `Canvas.create_arc` draws a full ellipse.
+  Menu tearoff rows are not drawn and accelerators are display-only.
 - Text is printable ASCII in a fixed bitmap font. The `font`
   option is accepted and stored but does not change rendering,
   and many fine widget options are likewise accepted without
   visual effect.
-- `Canvas.create_polygon` is accepted but not drawn.
-  `after_cancel` does not cancel.
 
 ## Not supported (yet)
 
-- Classes and objects (`class` is a clear SyntaxError), generators
-  (`yield`), `async`/`await`, `match`, metaclasses, descriptors.
+- Generators (`yield`), `async`/`await`, `match`, metaclasses
+  (the `metaclass=` keyword is parsed and ignored), descriptors
+  beyond `@property`, `__slots__` (ignored), dataclasses/Enum.
+  `str`/`int`/`list` subclasses pass `isinstance` but do not carry
+  the built-in storage, so they do not behave as strings/lists.
 - The wider standard library: only the modules listed above exist;
   anything else raises `ModuleNotFoundError`. No `json`, `re`, `os`
   process control, sockets, or threads from Python.
@@ -184,7 +205,9 @@ py_eval.h         evaluator, operators, statements
 py_builtins.h     built-in table, attribute access, modules
 py_methods.h      str/list/dict/set/file methods
 py_call.h         built-in function dispatch
+py_class.h        classes, inheritance, super(), special methods
 py_tkinter.h      tkinter widgets, options, layout
+py_tk_image.h     PhotoImage/BitmapImage (PPM/PGM/PBM/XBM)
 py_tk_render.h    tkinter drawing into the client frame
 py_tk_api.h       tkinter constructors and widget methods
 py_tk_events.h    tkinter pointer/key events, timers, dialogs

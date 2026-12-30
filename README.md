@@ -52,9 +52,16 @@ the kernel.
   basename/dirname/df/id/arch/nproc/hexdump/cal/env/hostname and
   `echo text > /tmp/file` redirection
 - Python: a built-in `python` shell command (REPL, `-c`, script
-  files) running an original Python 3 subset interpreter, with a
-  tkinter-compatible GUI API (`python --gui-demo`); see
-  `userland/python/README.md` for the supported range
+  files) running an original Python 3 subset interpreter with
+  classes/inheritance/`super()` and a tkinter-compatible GUI API
+  (`class App(tk.Tk)`, Toplevel, Menu, Scrollbar, PhotoImage;
+  `python --gui-demo`); see `userland/python/README.md`
+- Linux compatibility: statically linked Linux x86-64 ELF programs
+  (ET_EXEC and PIE) run under a Linux syscall personality with
+  argc/argv/envp/auxv; a glibc static-PIE hello (printf/malloc/
+  fopen) is verified in QEMU. Dynamic linking, fork/exec, threads
+  and signal delivery are not supported yet; see
+  `docs/linux-compatibility.md`
 - RTC-backed date/time display
 - SMP application-processor startup (APs park; scheduler is BSP-only)
 - SMEP/SMAP with stac/clac user-copy windows where the CPU supports them
@@ -216,14 +223,25 @@ python -c "print(sum(range(101)))"
 ```
 
 Variables, arithmetic, `if`/`for`/`while`, functions with recursion
-and closures, lists/strings/dicts/sets, comprehensions, f-strings,
+and closures, classes with inheritance and `super()`,
+lists/strings/dicts/sets, comprehensions, f-strings,
 `try`/`except`, file I/O under `/tmp`, and the `math`, `sys`, `os`,
 `time`, `random`, and `string` modules work. `import tkinter`
-also works: small GUI programs (Label/Button/Entry/Canvas,
-pack/grid, messagebox, mainloop) open in the desktop client
-window with real pointer and keyboard input. Classes, generators,
-and the wider standard library do not; `userland/python/README.md`
-documents the exact supported range and limits.
+also works, including the usual `class App(tk.Tk)` pattern:
+GUI programs (Label/Button/Entry/Canvas/Toplevel/Menu/Scrollbar/
+PhotoImage, pack/grid/place, messagebox, mainloop) open in the
+desktop client window with real pointer and keyboard input.
+Generators, `async`, and the wider standard library do not;
+`userland/python/README.md` documents the exact supported range.
+
+## Linux compatibility
+
+Statically linked Linux x86-64 ELF programs run under a Linux
+syscall personality (read/write/openat/mmap/brk/arch_prctl/uname
+and more, with `-ENOSYS` for the rest), including PIE binaries
+and a glibc static-PIE program using printf/malloc/fopen.
+`docs/linux-compatibility.md` lists what works and what does not
+(dynamic linking, fork/exec, threads, signal delivery, sockets).
 
 ## DOOM
 
