@@ -747,6 +747,20 @@ uint32_t usbPoll() {
                 usbHidDecode(device, report, length);
                 ++reports;
             } else if (result < 0) {
+                // A hub child that was unplugged errors here before
+                // the throttled hub scan notices; scan the hub first
+                // so the disconnect is handled cleanly.
+                if (device.parent >= 0) {
+                    UsbDevice* hub = usbDeviceSlot(device.parent);
+                    if (hub != nullptr && hub->claim == UsbClaim::Hub) {
+                        hub->hub_last_poll_tick = 0;
+                        hub->hub_poll_calls = 50000;
+                        usbHubPoll(*hub);
+                    }
+                    if (!device.present) {
+                        continue;
+                    }
+                }
                 usbLogDevice(device, "interrupt transfer error, clearing halt\n");
                 usbClearHalt(device, device.interrupt_ep);
             }

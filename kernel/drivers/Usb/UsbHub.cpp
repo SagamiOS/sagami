@@ -3,10 +3,10 @@
 #include "sagami/kernel/Pit.hpp"
 
 // USB hub class driver: hub descriptor, port power, downstream reset
-// and recursive enumeration, plus polled connect/disconnect handling.
-// Port status is polled with GET_PORT_STATUS instead of using the
-// hub's status-change interrupt endpoint, which keeps one async
-// endpoint per device for HID; the poll is throttled to about 10 Hz.
+// and recursive enumeration, plus connect/disconnect handling. The
+// hub's status-change interrupt endpoint is armed when present and
+// triggers an immediate port scan; GET_PORT_STATUS polling throttled
+// to about 10 Hz runs regardless as a fallback.
 //
 // Speed translation: a full/low-speed device behind a high-speed hub
 // on EHCI needs split transactions through the hub's transaction
@@ -210,20 +210,23 @@ bool usbHubClaim(UsbDevice& device) {
             clearPortChanges(device, port, change);
         }
     }
+    if (device.interrupt_ep.present) {
+        UsbController* controller = usbControllerAt(device.controller);
+        if (controller != nullptr &&
+            controller->ops->asyncInStart(*controller, device)) {
+            device.async_armed = true;
+        } else {
+            usbLogDevice(device,
+                         "hub status endpoint could not be queued; "
+                         "polling only\n");
+        }
+    }
     return true;
 }
 
-void usbHubPoll(UsbDevice& device) {
-    // About 10 Hz at the 120 Hz timer tick, with a call-count fallback
-    // for contexts where the timer is not running yet.
-    const uint32_t now = static_cast<uint32_t>(timerTicks());
-    ++device.hub_poll_calls;
-    if (now - device.hub_last_poll_tick < 12 &&
-        device.hub_poll_calls < 50000) {
-        return;
-    }
-    device.hub_last_poll_tick = now;
-    device.hub_poll_calls = 0;
+namespace {
+
+void pollHubPorts(UsbDevice& device) {
 
     for (uint32_t port = 0; port < device.hub_ports; ++port) {
         uint16_t status = 0;
@@ -256,6 +259,43 @@ void usbHubPoll(UsbDevice& device) {
             clearPortChanges(device, port, change);
         }
     }
+}
+
+} // namespace
+
+void usbHubPoll(UsbDevice& device) {
+    bool force = false;
+    if (device.async_armed) {
+        UsbController* controller = usbControllerAt(device.controller);
+        if (controller != nullptr) {
+            uint8_t report[64] = {};
+            uint32_t length = 0;
+            const int result = controller->ops->asyncInPoll(
+                *controller, device, report, sizeof(report), &length);
+            if (result != 0) {
+                device.async_armed = false;
+                force = true; // status change (or error): scan now
+                if (result < 0) {
+                    usbClearHalt(device, device.interrupt_ep);
+                }
+                if (device.present &&
+                    controller->ops->asyncInStart(*controller, device)) {
+                    device.async_armed = true;
+                }
+            }
+        }
+    }
+    // About 10 Hz at the 120 Hz timer tick, with a call-count fallback
+    // for contexts where the timer is not running yet.
+    const uint32_t now = static_cast<uint32_t>(timerTicks());
+    ++device.hub_poll_calls;
+    if (!force && now - device.hub_last_poll_tick < 12 &&
+        device.hub_poll_calls < 50000) {
+        return;
+    }
+    device.hub_last_poll_tick = now;
+    device.hub_poll_calls = 0;
+    pollHubPorts(device);
 }
 
 } // namespace sagami::kernel
