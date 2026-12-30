@@ -21,6 +21,17 @@ typedef unsigned long long py_u64;
 struct PyNode;
 struct PyEnv;
 
+// GUI event from the platform (tkinter module). type 1 = key
+// (code is a kernel Key ordinal), type 3 = pointer (x/y absolute in
+// window-frame coordinates, buttons bitfield 1/2/4).
+struct PyGuiEvent {
+    int type;
+    int code;
+    int x;
+    int y;
+    int buttons;
+};
+
 // Platform hooks supplied by the host (terminal shell or host test).
 // All callbacks may be PY_NONE except write_text.
 struct PyPlatform {
@@ -42,6 +53,16 @@ struct PyPlatform {
     const char* cwd;
     // Fill names (NUL separated, double NUL at end) for os.listdir.
     int (*list_dir)(void* ctx, const char* path, char* buffer, int capacity);
+    // GUI window for the tkinter module. gui_open allocates the frame
+    // and returns its pixel buffer (tightly packed 0xAARRGGBB);
+    // gui_poll returns 1 when an event was read. All may be PY_NONE
+    // on hosts without a display; tkinter then raises TclError.
+    int (*gui_open)(void* ctx, int width, int height, const char* title,
+                    unsigned int** pixels);
+    int (*gui_present)(void* ctx);
+    void (*gui_set_title)(void* ctx, const char* title);
+    void (*gui_close)(void* ctx);
+    int (*gui_poll)(void* ctx, struct PyGuiEvent* event);
 };
 
 enum PyType {
@@ -58,7 +79,8 @@ enum PyType {
     PY_T_FUNC,
     PY_T_BUILTIN,
     PY_T_MODULE,
-    PY_T_FILE
+    PY_T_FILE,
+    PY_T_WIDGET
 };
 
 struct PyValue;
@@ -86,6 +108,23 @@ struct PyObj {
     int file_handle;
     int file_writable;
     int file_closed;
+    // tkinter widget (options live in the dict storage above; entry
+    // text and variable values live in text/length)
+    int gui_kind;
+    int gui_x;
+    int gui_y;
+    int gui_w;
+    int gui_h;
+    int gui_state; // flags: mapped, destroyed, checked, ...
+    int gui_cursor;
+    struct PyObj* gui_parent;
+    struct PyObj* gui_first_child;
+    struct PyObj* gui_next;
+    struct PyValue* gui_command;
+    struct PyValue* gui_variable;
+    struct PyValue* gui_items;    // canvas items / listbox rows (list)
+    struct PyValue* gui_bindings; // event name -> handler (dict)
+    char gui_title[64];
 };
 
 struct PyValue {
@@ -260,7 +299,7 @@ static void py_seq_reserve(struct PyObj* o, int needed) {
     PyValue* items = (PyValue*)py_alloc((int)sizeof(PyValue) * cap);
     for (int i = 0; i < o->count; ++i) items[i] = o->items[i];
     o->items = items;
-    if (o->type == PY_T_DICT) {
+    if (o->type == PY_T_DICT || o->dict_vals != PY_NONE) {
         PyValue* vals = (PyValue*)py_alloc((int)sizeof(PyValue) * cap);
         for (int i = 0; i < o->count; ++i) vals[i] = o->dict_vals[i];
         o->dict_vals = vals;
@@ -288,6 +327,7 @@ static const char* py_type_name(int type) {
         case PY_T_BUILTIN: return "builtin_function_or_method";
         case PY_T_MODULE: return "module";
         case PY_T_FILE: return "file";
+        case PY_T_WIDGET: return "widget";
         default: return "object";
     }
 }
