@@ -11,6 +11,8 @@
 #include "sagami/kernel/InitProcess.hpp"
 #include "sagami/kernel/Multiboot.hpp"
 #include "sagami/kernel/Network.hpp"
+#include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Pic.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/Ps2Input.hpp"
@@ -35,8 +37,42 @@ namespace {
 constexpr uint32_t kBackBufferWidth = 3840;
 constexpr uint32_t kBackBufferHeight = 2160;
 constexpr uint32_t kTimerHz = 120;
-alignas(16) uint8_t g_back_buffer[kBackBufferWidth * kBackBufferHeight * 4];
-alignas(16) uint8_t g_drag_buffer[kBackBufferWidth * kBackBufferHeight * 4];
+// Draw buffers sized to the actual framebuffer instead of a static
+// 3840x2160 pair (about 66 MiB of BSS). They grow on mode changes and
+// are never shrunk, so a later smaller mode reuses the same memory.
+struct DrawBuffer {
+    uint8_t* ptr = nullptr;
+    uint32_t frames = 0;
+
+    bool ensure(size_t bytes) {
+        const size_t needed_frames = (bytes + sagami::kernel::kPageSize - 1) /
+                                     sagami::kernel::kPageSize;
+        if (needed_frames <= frames) {
+            return true;
+        }
+        if (needed_frames > 0xFFFFFFFFu) {
+            return false;
+        }
+        const uintptr_t memory =
+            sagami::kernel::allocateFrames(static_cast<uint32_t>(needed_frames));
+        if (memory == 0) {
+            return false;
+        }
+        if (ptr != nullptr) {
+            sagami::kernel::freeFrames(reinterpret_cast<uintptr_t>(ptr), frames);
+        }
+        ptr = reinterpret_cast<uint8_t*>(memory);
+        frames = static_cast<uint32_t>(needed_frames);
+        return true;
+    }
+};
+
+DrawBuffer g_back_buffer;
+DrawBuffer g_drag_buffer;
+
+bool ensureDrawBuffers(size_t bytes) {
+    return g_back_buffer.ensure(bytes) && g_drag_buffer.ensure(bytes);
+}
 
 int32_t minInt(int32_t a, int32_t b) {
     return a < b ? a : b;
@@ -137,56 +173,7 @@ struct DirtyRegion {
     }
 };
 
-uint32_t installedMemoryKibFromMultiboot(const sagami::kernel::Multiboot2Info* info) {
-    using namespace sagami::kernel;
-
-    if (info == nullptr) {
-        return 0;
-    }
-
-    const uintptr_t start = reinterpret_cast<uintptr_t>(info) + sizeof(Multiboot2Info);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(info) + info->total_size;
-    uint32_t basic_memory_kib = 0;
-    uint64_t highest_memory_end = 0;
-
-    for (uintptr_t scan_addr = start; scan_addr < end;) {
-        const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan_addr);
-        if (tag->type == kMultiboot2TagTypeEnd) {
-            break;
-        }
-
-        if (tag->type == kMultiboot2TagTypeBasicMemoryInfo) {
-            const auto* memory_tag = reinterpret_cast<const Multiboot2BasicMemoryInfoTag*>(tag);
-            basic_memory_kib = memory_tag->mem_upper_kib + 1024u;
-        } else if (tag->type == kMultiboot2TagTypeMemoryMap && tag->size >= sizeof(Multiboot2MemoryMapTag)) {
-            const auto* memory_map = reinterpret_cast<const Multiboot2MemoryMapTag*>(tag);
-            const uintptr_t entries_start = scan_addr + sizeof(Multiboot2MemoryMapTag);
-            const uintptr_t entries_end = scan_addr + tag->size;
-            for (uintptr_t entry_addr = entries_start;
-                 memory_map->entry_size >= sizeof(Multiboot2MemoryMapEntry) && entry_addr + sizeof(Multiboot2MemoryMapEntry) <= entries_end;
-                 entry_addr += memory_map->entry_size) {
-                const auto* entry = reinterpret_cast<const Multiboot2MemoryMapEntry*>(entry_addr);
-                if (entry->type != kMultiboot2MemoryAvailable) {
-                    continue;
-                }
-                const uint64_t entry_end = entry->base_addr + entry->length;
-                if (entry_end > highest_memory_end) {
-                    highest_memory_end = entry_end;
-                }
-            }
-        }
-
-        scan_addr += (tag->size + 7u) & ~static_cast<uintptr_t>(7);
-    }
-
-    if (highest_memory_end > 0) {
-        const uint64_t total_kib = highest_memory_end / 1024u;
-        return total_kib > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(total_kib);
-    }
-
-    return basic_memory_kib;
-}
-}
+} // namespace
 
 extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info) {
     using namespace sagami::kernel;
@@ -196,11 +183,18 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
     serialWrite("SagamiOS kernel_main\n");
     initializeGdt();
 
+    // Run static constructors explicitly; the boot stub does not.
+    extern void (*__init_array_start[])();
+    extern void (*__init_array_end[])();
+    for (auto* ctor = __init_array_start; ctor < __init_array_end; ++ctor) {
+        (*ctor)();
+    }
+
     if (multiboot_magic == kMultiboot2BootloaderMagic) {
         const auto* info = reinterpret_cast<const Multiboot2Info*>(multiboot_info);
         const auto end_addr = multiboot_info + info->total_size;
 
-        setTotalMemoryKib(installedMemoryKibFromMultiboot(info));
+        initializePhysicalMemory(info);
         initializeAcpiPower(info);
         initializeVideoDriver(info);
         initializeHardwareDevices();
@@ -239,10 +233,14 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                         break;
                     }
 
+                    if (!ensureDrawBuffers(framebuffer.byteSize())) {
+                        serialWrite("main: draw buffer allocation failed\n");
+                        break;
+                    }
                     Framebuffer back_buffer {fb_info};
-                    back_buffer.setDrawBuffer(g_back_buffer);
+                    back_buffer.setDrawBuffer(g_back_buffer.ptr);
                     Framebuffer drag_buffer {fb_info};
-                    drag_buffer.setDrawBuffer(g_drag_buffer);
+                    drag_buffer.setDrawBuffer(g_drag_buffer.ptr);
 
                     Desktop desktop {framebuffer.width(), framebuffer.height()};
                     g_desktop = &desktop;
@@ -319,15 +317,16 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                         uint32_t requested_bpp = 32;
                         if (desktop.consumeVideoModeRequest(requested_width, requested_height, requested_bpp) &&
                             requested_width <= kBackBufferWidth && requested_height <= kBackBufferHeight &&
+                            ensureDrawBuffers(static_cast<size_t>(requested_width) * 4 * requested_height) &&
                             setVideoMode(requested_width, requested_height, requested_bpp)) {
                             const FramebufferInfo next_info = currentFramebufferInfo();
                             if (next_info.address != 0) {
                                 initializeDisplayDevice(next_info);
                                 framebuffer = Framebuffer {next_info};
                                 back_buffer = Framebuffer {next_info};
-                                back_buffer.setDrawBuffer(g_back_buffer);
+                                back_buffer.setDrawBuffer(g_back_buffer.ptr);
                                 drag_buffer = Framebuffer {next_info};
-                                drag_buffer.setDrawBuffer(g_drag_buffer);
+                                drag_buffer.setDrawBuffer(g_drag_buffer.ptr);
                                 desktop.resize(next_info.width, next_info.height);
                                 displayed_cursor_rect = desktop.cursorDamageRect();
                                 dirty = true;
@@ -381,13 +380,14 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
                             video_changed = vmwareGuestPollDisplayChange(framebuffer.width(), framebuffer.height()) || video_changed;
                             if (video_changed) {
                                 const FramebufferInfo next_info = currentFramebufferInfo();
-                                if (next_info.width <= kBackBufferWidth && next_info.height <= kBackBufferHeight && next_info.address != 0) {
+                                if (next_info.width <= kBackBufferWidth && next_info.height <= kBackBufferHeight && next_info.address != 0 &&
+                                    ensureDrawBuffers(static_cast<size_t>(next_info.pitch) * next_info.height)) {
                                     initializeDisplayDevice(next_info);
                                     framebuffer = Framebuffer {next_info};
                                     back_buffer = Framebuffer {next_info};
-                                    back_buffer.setDrawBuffer(g_back_buffer);
+                                    back_buffer.setDrawBuffer(g_back_buffer.ptr);
                                     drag_buffer = Framebuffer {next_info};
-                                    drag_buffer.setDrawBuffer(g_drag_buffer);
+                                    drag_buffer.setDrawBuffer(g_drag_buffer.ptr);
                                     desktop.resize(next_info.width, next_info.height);
                                     displayed_cursor_rect = desktop.cursorDamageRect();
                                     dirty_region.reset(next_info.width, next_info.height);

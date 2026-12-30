@@ -78,7 +78,6 @@ struct SyscallRegisters {
 
 void initializeSyscalls();
 uintptr_t dispatchSyscall(SyscallRegisters& registers);
-void setTotalMemoryKib(uint32_t total_memory_kib);
 uint32_t debugSysWriteCount();
 bool debugProcessExited();
 

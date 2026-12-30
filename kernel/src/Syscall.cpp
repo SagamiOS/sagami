@@ -4,6 +4,7 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/MemoryObject.hpp"
 #include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/Rtc.hpp"
 #include "sagami/kernel/Serial.hpp"
@@ -17,7 +18,6 @@ namespace sagami::kernel {
 namespace {
 
 volatile bool g_process_exited = false;
-uint32_t g_total_memory_kib = 0;
 
 uintptr_t sysExit(SyscallRegisters&) {
     g_process_exited = true;
@@ -186,8 +186,8 @@ uintptr_t sysSystemInfo(SyscallRegisters& registers) {
     }
 
     info->uptime_seconds = static_cast<uint32_t>(timerTicks()) / 120u;
-    info->total_memory_kib = g_total_memory_kib;
-    info->used_memory_kib = allocatedMemoryKib();
+    info->total_memory_kib = installedMemoryKib();
+    info->used_memory_kib = physicalMemoryUsedFrames() * 4;
     const DateTime date_time = readRtcDateTime();
     info->year = date_time.year;
     info->month = date_time.month;
@@ -195,9 +195,9 @@ uintptr_t sysSystemInfo(SyscallRegisters& registers) {
     info->hour = date_time.hour;
     info->minute = date_time.minute;
     info->second = date_time.second;
-    info->page_total = pagePoolTotalPages();
-    info->page_used = pagePoolUsedPages();
-    info->page_free = pagePoolFreePages();
+    info->page_total = physicalMemoryTotalFrames();
+    info->page_used = physicalMemoryUsedFrames();
+    info->page_free = physicalMemoryFreeFrames();
     info->process_count = processCount();
     return 0;
 }
@@ -370,9 +370,6 @@ uint32_t debugSysWriteCount() {
     return 0;
 }
 
-void setTotalMemoryKib(uint32_t total_memory_kib) {
-    g_total_memory_kib = total_memory_kib;
-}
 
 bool debugProcessExited() {
     return g_process_exited;

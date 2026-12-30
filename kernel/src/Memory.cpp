@@ -1,5 +1,6 @@
 #include "sagami/kernel/Memory.hpp"
 #include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 
 extern "C" {
 
@@ -66,18 +67,20 @@ size_t align8(size_t val) {
 }
 
 MemoryBlock* growHeap(size_t required_size) {
+    if (required_size > static_cast<size_t>(-1) - sizeof(MemoryBlock) - kPageSize) {
+        return nullptr;
+    }
     const size_t total_required = required_size + sizeof(MemoryBlock);
     const size_t pages_needed = (total_required + kPageSize - 1) / kPageSize;
+    if (pages_needed > 0xFFFFFFFFu) {
+        return nullptr;
+    }
 
-    uintptr_t first_page = 0;
-    for (size_t p = 0; p < pages_needed; ++p) {
-        uintptr_t page = allocatePage();
-        if (page == 0) {
-            return nullptr;
-        }
-        if (p == 0) {
-            first_page = page;
-        }
+    // One contiguous run: the block header describes the whole span, so
+    // separately allocated pages must never be treated as one block.
+    const uintptr_t first_page = allocateFrames(static_cast<uint32_t>(pages_needed));
+    if (first_page == 0) {
+        return nullptr;
     }
 
     auto* block = reinterpret_cast<MemoryBlock*>(first_page);
@@ -85,8 +88,12 @@ MemoryBlock* growHeap(size_t required_size) {
     block->free = true;
     block->next = nullptr;
     block->prev = nullptr;
-
     return block;
+}
+
+bool physicallyAdjacent(const MemoryBlock* block, const MemoryBlock* next) {
+    return reinterpret_cast<const uint8_t*>(block) + sizeof(MemoryBlock) + block->size ==
+           reinterpret_cast<const uint8_t*>(next);
 }
 
 } // namespace
@@ -170,7 +177,7 @@ void kfree(void* ptr) {
     );
     block->free = true;
 
-    if (block->next != nullptr && block->next->free) {
+    if (block->next != nullptr && block->next->free && physicallyAdjacent(block, block->next)) {
         block->size += sizeof(MemoryBlock) + block->next->size;
         block->next = block->next->next;
         if (block->next != nullptr) {
@@ -178,7 +185,7 @@ void kfree(void* ptr) {
         }
     }
 
-    if (block->prev != nullptr && block->prev->free) {
+    if (block->prev != nullptr && block->prev->free && physicallyAdjacent(block->prev, block)) {
         block->prev->size += sizeof(MemoryBlock) + block->size;
         block->prev->next = block->next;
         if (block->next != nullptr) {

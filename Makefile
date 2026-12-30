@@ -109,6 +109,7 @@ OBJS := \
 	$(BUILD_DIR)/Pic.o \
 	$(BUILD_DIR)/Pci.o \
 	$(BUILD_DIR)/Paging.o \
+	$(BUILD_DIR)/PhysicalMemory.o \
 	$(BUILD_DIR)/Pit.o \
 	$(BUILD_DIR)/Rtc.o \
 	$(BUILD_DIR)/Ps2Controller.o \
@@ -262,6 +263,9 @@ $(BUILD_DIR)/Pci.o: kernel/src/Pci.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Paging.o: kernel/src/Paging.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/PhysicalMemory.o: kernel/src/PhysicalMemory.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Pit.o: kernel/src/Pit.cpp | $(BUILD_DIR)

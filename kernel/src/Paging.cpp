@@ -1,5 +1,7 @@
 #include "sagami/kernel/Paging.hpp"
 
+#include "sagami/kernel/PhysicalMemory.hpp"
+
 namespace sagami::kernel {
 
 namespace {
@@ -11,31 +13,6 @@ alignas(4096) uint64_t g_pdpt[512];
 alignas(4096) uint64_t g_identity_pds[kIdentityGigabytes][512];
 alignas(4096) uint64_t g_user_page_tables[kUserExtraTables][512];
 alignas(4096) uint64_t g_user_stack_page_table[512];
-
-constexpr uint32_t kPagePoolPages = 2048;
-alignas(4096) uint8_t g_page_pool[kPagePoolPages * kPageSize];
-uint32_t g_page_bitmap[kPagePoolPages / 32] {};
-
-void setBitmap(uint32_t index) {
-    g_page_bitmap[index / 32] |= (1u << (index % 32));
-}
-
-void clearBitmap(uint32_t index) {
-    g_page_bitmap[index / 32] &= ~(1u << (index % 32));
-}
-
-bool testBitmap(uint32_t index) {
-    return (g_page_bitmap[index / 32] & (1u << (index % 32))) != 0;
-}
-
-uint32_t bitCount(uint32_t value) {
-    uint32_t count = 0;
-    while (value != 0) {
-        count += value & 1u;
-        value >>= 1;
-    }
-    return count;
-}
 
 uintptr_t g_framebuffer_physical_address = 0;
 uintptr_t g_framebuffer_size = 0;
@@ -159,42 +136,11 @@ void initializePaging() {
 }
 
 uintptr_t allocatePage() {
-    for (uint32_t i = 0; i < kPagePoolPages; ++i) {
-        if (!testBitmap(i)) {
-            setBitmap(i);
-            return reinterpret_cast<uintptr_t>(&g_page_pool[i * kPageSize]);
-        }
-    }
-    return 0;
+    return allocateFrames(1);
 }
 
 void freePage(uintptr_t physical_address) {
-    const uintptr_t pool_start = reinterpret_cast<uintptr_t>(g_page_pool);
-    if (physical_address < pool_start || physical_address >= pool_start + sizeof(g_page_pool)) {
-        return;
-    }
-    const uintptr_t index = (physical_address - pool_start) / kPageSize;
-    clearBitmap(static_cast<uint32_t>(index));
-}
-
-uint32_t allocatedMemoryKib() {
-    return pagePoolUsedPages() * (kPageSize / 1024);
-}
-
-uint32_t pagePoolTotalPages() {
-    return kPagePoolPages;
-}
-
-uint32_t pagePoolUsedPages() {
-    uint32_t pages = 0;
-    for (uint32_t i = 0; i < kPagePoolPages / 32; ++i) {
-        pages += bitCount(g_page_bitmap[i]);
-    }
-    return pages;
-}
-
-uint32_t pagePoolFreePages() {
-    return kPagePoolPages - pagePoolUsedPages();
+    freeFrames(physical_address, 1);
 }
 
 bool mapPage(uintptr_t virtual_address, uintptr_t physical_address, uint32_t flags) {

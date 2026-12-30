@@ -3,7 +3,7 @@
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
-#include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 
 
 namespace sagami::kernel {
@@ -1672,8 +1672,8 @@ void Desktop::drawTaskManager(Framebuffer& framebuffer, const WindowModel& windo
         dest[idx++] = '\0';
     };
 
-    uint32_t total = pagePoolTotalPages() * 4;
-    uint32_t used = pagePoolUsedPages() * 4;
+    uint32_t total = physicalMemoryTotalFrames() * 4;
+    uint32_t used = physicalMemoryUsedFrames() * 4;
     uint32_t now = timerTicks();
     if (!g_suite.initialized || now - g_suite.monitor.last_tick >= 120) {
         g_suite.monitor.last_tick = now;

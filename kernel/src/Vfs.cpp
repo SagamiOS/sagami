@@ -7,7 +7,7 @@
 #include "sagami/kernel/Hardware.hpp"
 #include "sagami/kernel/InputDevice.hpp"
 #include "sagami/kernel/Network.hpp"
-#include "sagami/kernel/Paging.hpp"
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/UserProcess.hpp"
 #include "sagami/kernel/Fat32.hpp"
@@ -200,14 +200,14 @@ File* createMeminfoFile() {
     }
 
     uint32_t index = 0;
-    appendText(slot->content, index, sizeof(slot->content), "PagePoolTotal: ");
-    appendUint(slot->content, index, sizeof(slot->content), pagePoolTotalPages());
-    appendText(slot->content, index, sizeof(slot->content), "\nPagePoolUsed:  ");
-    appendUint(slot->content, index, sizeof(slot->content), pagePoolUsedPages());
-    appendText(slot->content, index, sizeof(slot->content), "\nPagePoolFree:  ");
-    appendUint(slot->content, index, sizeof(slot->content), pagePoolFreePages());
+    appendText(slot->content, index, sizeof(slot->content), "MemTotalFrames: ");
+    appendUint(slot->content, index, sizeof(slot->content), physicalMemoryTotalFrames());
+    appendText(slot->content, index, sizeof(slot->content), "\nMemUsedFrames:  ");
+    appendUint(slot->content, index, sizeof(slot->content), physicalMemoryUsedFrames());
+    appendText(slot->content, index, sizeof(slot->content), "\nMemFreeFrames:  ");
+    appendUint(slot->content, index, sizeof(slot->content), physicalMemoryFreeFrames());
     appendText(slot->content, index, sizeof(slot->content), "\nAllocatedKiB:  ");
-    appendUint(slot->content, index, sizeof(slot->content), allocatedMemoryKib());
+    appendUint(slot->content, index, sizeof(slot->content), physicalMemoryUsedFrames() * 4);
     appendText(slot->content, index, sizeof(slot->content), "\n");
     slot->length = index;
     return &slot->file;
