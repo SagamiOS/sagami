@@ -363,6 +363,7 @@ void initializeVfs() {
     initializeFat32();
     registerDevice("/dev/console", &g_dev_console);
     registerDevice("/dev/null", &g_dev_null);
+    registerDevice("/dev/zero", &g_dev_zero);
     registerDevice("/dev/display0", displayDeviceFile());
     registerDevice("/dev/input/event0", inputDeviceFile());
     registerDevice("/dev/mixer", audioMixerFile());
@@ -553,7 +554,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     }
 
     const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
-    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null"};
+    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null", "zero"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};
     const char* home_names[] = {"local", "guest"};
