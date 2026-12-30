@@ -416,6 +416,7 @@ static void command_python_usage(void) {
     print("       python -c \"code\"      run a one-liner\n");
     print("       python --demo         run the built-in demo\n");
     print("       python --gui-demo     run the tkinter GUI demo\n");
+    print("       python --pyqt-demo    run the PyQt GUI demo\n");
     print("       python --apps         list bundled tkinter apps\n");
     print("       python --app NAME     run a bundled app (notepad,\n");
     print("                             calculator, todo, clock, files)\n");
@@ -442,6 +443,17 @@ static void command_python(const char* args) {
     if (streq(args, "--gui-demo")) {
         python_run_job(1, python_gui_demo_source, "<gui-demo>",
                        (const char* const*)0, 0);
+        return;
+    }
+    if (streq(args, "--pyqt-demo")) {
+        for (int i = 0; i < sagami_python_app_count; ++i) {
+            if (streq("pyqt", sagami_python_apps[i].name)) {
+                python_run_job(1, sagami_python_apps[i].source,
+                               sagami_python_apps[i].name,
+                               (const char* const*)0, 0);
+                return;
+            }
+        }
         return;
     }
     if (streq(args, "--apps")) {

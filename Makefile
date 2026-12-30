@@ -24,8 +24,8 @@ APPGEN := build/appgen
 # Bundled tkinter apps: .py sources in userland/python/apps/ are
 # embedded into the terminal shell by tools/appgen.cpp and run with
 # `python --app <name>` (also from the desktop icons).
-PYTHON_APP_NAMES := notepad calculator todo clock files
-PYTHON_APP_LABELS := Notepad Calculator Todo Clock PyFiles
+PYTHON_APP_NAMES := notepad calculator todo clock files pyqt
+PYTHON_APP_LABELS := Notepad Calculator Todo Clock PyFiles PyQtDemo
 PYTHON_APP_SOURCES := $(addprefix userland/python/apps/,$(addsuffix .py,$(PYTHON_APP_NAMES)))
 GENERATED_PYTHON_APPS_HPP := build/generated/sagami/python_apps.h
 # UI font: M PLUS 1 Medium. Console font: Cascadia Mono (closest open
