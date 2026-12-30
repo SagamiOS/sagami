@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  head path   show first 10 lines\n");
     print("  cp src dst  copy file to /tmp\n");
     print("  mv old new  rename file in /tmp\n");
     print("  rm path     remove file in /tmp\n");
@@ -968,6 +969,8 @@ static void run_command(const char* line) {
         command_mv(line + 2);
     } else if (streq(line, "cp") || starts_with(line, "cp ")) {
         command_cp(line + 2);
+    } else if (streq(line, "head") || starts_with(line, "head ")) {
+        command_head(line + 4);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {

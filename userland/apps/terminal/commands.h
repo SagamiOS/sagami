@@ -90,3 +90,18 @@ static void command_cp(const char* args) {
     sagami_close(fd);
     if (written < length) print("cp: short write\n");
 }
+
+static void command_head(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: head path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("head: no such file\n"); return; }
+    int lines = 0;
+    for (int i = 0; i < length && lines < 10; ++i) {
+        printn(&buffer[i], 1);
+        if (buffer[i] == '\n') ++lines;
+    }
+}
