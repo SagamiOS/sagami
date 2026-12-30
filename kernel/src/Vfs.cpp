@@ -562,7 +562,7 @@ File* vfsOpen(const char* path, uint32_t flags) {
     if (stringEquals(path, "/doom.wad")) {
         return openWadFile();
     }
-    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio") || stringEquals(path, "/dev/rtc")) {
+    if (stringEquals(path, "/dev/dsp") || stringEquals(path, "/dev/audio")) {
         return audioOpenDsp();
     }
     if (stringEquals(path, "/dev/rtc")) {
