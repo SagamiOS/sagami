@@ -326,3 +326,7 @@ static void command_env(void) {
 
 static void command_true(void) {
 }
+
+static void command_false(void) {
+    print("false\n");
+}
