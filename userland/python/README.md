@@ -23,6 +23,7 @@ python script.py        run a script file
 python /tmp/foo.py a b  script arguments land in sys.argv[1:]
 python -c "print(1+1)"  run a one-liner
 python --demo           run the built-in demo script
+python --gui-demo       run the built-in tkinter GUI demo
 python --version
 ```
 
@@ -86,12 +87,63 @@ REPL. See `examples/hello.py` for a fuller sample script.
   (getcwd/listdir/name/sep, `os.path` join/basename/dirname/exists/
   isfile/isdir/splitext), `time` (time/monotonic/sleep), `random`
   (seed/random/randint/randrange/choice/shuffle/uniform), `string`
-  constants.
+  constants, and `tkinter` (see below).
 - Errors look like Python: `NameError`, `TypeError`, `IndexError`,
   `KeyError`, `ZeroDivisionError`, `ValueError`, `AttributeError`,
   `SyntaxError` with file and line, and they can be caught with
   `try/except`. The exception value bound by `except ... as e` is a
   string like `"ZeroDivisionError: float division by zero"`.
+
+## GUI programs (tkinter)
+
+`import tkinter` works: GUI programs open in the desktop client
+window (the same window DOOM uses, so the two cannot run at the
+same time) and are driven by real pointer and keyboard input.
+Try `python --gui-demo`, or see `examples/gui_counter.py`. Ctrl-Q
+quits a GUI program, and closing the window returns to the shell
+prompt.
+
+Supported, close enough that ordinary small tkinter programs run
+as written:
+
+- Widgets: `Tk`, `Frame`, `LabelFrame`, `Label`, `Button`,
+  `Entry`, `Text`, `Checkbutton`, `Radiobutton`, `Scale`,
+  `Listbox`, `Canvas` (`create_line/rectangle/oval/text`,
+  `coords`, `delete`). `tkinter.ttk` opens too, but its widgets
+  are the plain ones above, not themed ttk widgets.
+- Geometry: `pack`, `grid`, `place` with the usual options
+  (`side/fill/expand/padx/pady/anchor`, `row/column/rowspan/
+  columnspan/sticky`, `grid_columnconfigure`/`grid_rowconfigure`
+  weights, `x/y/relx/rely/width/height/anchor`).
+- Variables: `StringVar`, `IntVar`, `DoubleVar`, `BooleanVar`
+  with `get`/`set`/`trace_add`, `textvariable`/`variable`
+  binding, `config`/`configure`/`cget`, and `widget["text"]`
+  style option access.
+- Events: `command=` callbacks, `bind`/`bind_all` for
+  `<Button-1>`, `<Button-3>`, `<ButtonRelease-1>`, `<B1-Motion>`,
+  `<Motion>`, `<Enter>`, `<Leave>`, key sequences such as
+  `<Return>`, `<KeyPress>`, and `<<ListboxSelect>>`.
+- `after` timers, `update`/`update_idletasks`, `mainloop`,
+  `title`, `geometry`, `destroy`, `quit`, `focus_set`,
+  `winfo_width/height/reqwidth/reqheight/exists/children`.
+- `tkinter.messagebox`: `showinfo`, `showerror`, `showwarning`,
+  `askyesno`, `askokcancel` as modal dialogs in the window.
+- Colors as `#rgb`, `#rrggbb`, or basic color names. Entry
+  editing (cursor keys, Backspace, `show=` masking) works.
+
+Not supported, honestly:
+
+- One root window at a time: `Toplevel` raises `TclError`, as do
+  `PhotoImage`, `BitmapImage`, `Menu`, and `Scrollbar`.
+- `class` definitions do not exist in this interpreter, so the
+  common `class App(tk.Tk)` pattern does not run; write plain
+  functions and widget variables instead.
+- Text is printable ASCII in a fixed bitmap font. The `font`
+  option is accepted and stored but does not change rendering,
+  and many fine widget options are likewise accepted without
+  visual effect.
+- `Canvas.create_polygon` is accepted but not drawn.
+  `after_cancel` does not cancel.
 
 ## Not supported (yet)
 
@@ -132,6 +184,10 @@ py_eval.h         evaluator, operators, statements
 py_builtins.h     built-in table, attribute access, modules
 py_methods.h      str/list/dict/set/file methods
 py_call.h         built-in function dispatch
+py_tkinter.h      tkinter widgets, options, layout
+py_tk_render.h    tkinter drawing into the client frame
+py_tk_api.h       tkinter constructors and widget methods
+py_tk_events.h    tkinter pointer/key events, timers, dialogs
 examples/         sample scripts
 tests/            host-side test (run-host-test.sh)
 ```
@@ -148,5 +204,6 @@ userland/python/tests/run-host-test.sh
 ```
 
 builds the interpreter with the host compiler and runs script cases
-whose expected output matches CPython, including error cases and the
-REPL echo behaviour.
+whose expected output matches CPython, including error cases, the
+REPL echo behaviour, and tkinter cases driven by a fake GUI window
+with scripted pointer/key events.

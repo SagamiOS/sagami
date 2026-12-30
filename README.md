@@ -52,7 +52,8 @@ the kernel.
   basename/dirname/df/id/arch/nproc/hexdump/cal/env/hostname and
   `echo text > /tmp/file` redirection
 - Python: a built-in `python` shell command (REPL, `-c`, script
-  files) running an original Python 3 subset interpreter; see
+  files) running an original Python 3 subset interpreter, with a
+  tkinter-compatible GUI API (`python --gui-demo`); see
   `userland/python/README.md` for the supported range
 - RTC-backed date/time display
 - SMP application-processor startup (APs park; scheduler is BSP-only)
@@ -208,6 +209,7 @@ interactive REPL, `-c` one-liners, and running script files such as
 
 ```text
 python --demo
+python --gui-demo
 echo print('hello') > /tmp/hello.py
 python /tmp/hello.py
 python -c "print(sum(range(101)))"
@@ -216,7 +218,10 @@ python -c "print(sum(range(101)))"
 Variables, arithmetic, `if`/`for`/`while`, functions with recursion
 and closures, lists/strings/dicts/sets, comprehensions, f-strings,
 `try`/`except`, file I/O under `/tmp`, and the `math`, `sys`, `os`,
-`time`, `random`, and `string` modules work. Classes, generators,
+`time`, `random`, and `string` modules work. `import tkinter`
+also works: small GUI programs (Label/Button/Entry/Canvas,
+pack/grid, messagebox, mainloop) open in the desktop client
+window with real pointer and keyboard input. Classes, generators,
 and the wider standard library do not; `userland/python/README.md`
 documents the exact supported range and limits.
 
