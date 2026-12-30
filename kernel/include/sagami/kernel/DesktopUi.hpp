@@ -79,9 +79,7 @@ inline bool pointIn(Rect rect, int32_t x, int32_t y) {
 }
 
 inline int32_t textWidth(const char* text) {
-    int32_t length = 0;
-    while (text[length] != '\0') ++length;
-    return length * BitmapFont::advance;
+    return BitmapFont(FontKind::Ui).textWidth(text);
 }
 
 // Truncating copy into a fixed buffer; returns chars written.

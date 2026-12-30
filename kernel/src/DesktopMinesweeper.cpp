@@ -150,7 +150,7 @@ void Desktop::drawMinesweeper(Framebuffer& framebuffer, const WindowModel& windo
             if (revealed && mine) bg = pal.bad;
             framebuffer.fillRect(rect, bg);
             framebuffer.drawRect(rect, pal.border);
-            const int32_t text_x = rect.x + (layout.cell - BitmapFont::advance) / 2;
+            const int32_t text_x = rect.x + (layout.cell - font.charAdvance('8')) / 2;
             const int32_t text_y = rect.y + (layout.cell - BitmapFont::line_height) / 2;
             if (revealed && mine) {
                 font.drawText(framebuffer, text_x, text_y, "*",

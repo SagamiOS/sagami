@@ -63,11 +63,7 @@ bool inRoundedRect(Rect rect, int32_t radius, int32_t x, int32_t y) {
 }
 
 int32_t textWidth(const char* text) {
-    int32_t length = 0;
-    while (text[length] != '\0') {
-        ++length;
-    }
-    return length * BitmapFont::advance;
+    return BitmapFont(FontKind::Ui).textWidth(text);
 }
 
 void drawRightAlignedText(Framebuffer& framebuffer, BitmapFont& font, int32_t right, int32_t y, const char* text, Rgba color) {
@@ -543,8 +539,13 @@ void Framebuffer::drawWindow(Rect frame, const char* title_text, MaterialIcon ic
         title_buffer[title_chars] = title_text[title_chars];
         ++title_chars;
     }
-    if (title_chars * BitmapFont::advance > title_max_width && title_max_width >= BitmapFont::advance * 4) {
-        title_chars = title_max_width / BitmapFont::advance;
+    title_buffer[title_chars] = '\0';
+    if (font.textWidth(title_buffer) > title_max_width && title_max_width >= 24) {
+        while (title_chars > 3 &&
+               font.textWidth(title_buffer, static_cast<uint32_t>(title_chars - 3)) +
+                       font.textWidth("...") > title_max_width) {
+            --title_chars;
+        }
         title_buffer[title_chars - 3] = '.';
         title_buffer[title_chars - 2] = '.';
         title_buffer[title_chars - 1] = '.';
@@ -623,19 +624,20 @@ uint32_t Framebuffer::pack(Rgba color) const {
            (static_cast<uint32_t>(color.b) << blue_pos_);
 }
 
-void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t glyph[17][11], Rgba color) {
-    if (x + 11 <= 0 || y + 17 <= 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_)) {
+void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t* glyph, int32_t glyph_width,
+                            int32_t glyph_height, int32_t glyph_stride, Rgba color) {
+    if (x + glyph_width <= 0 || y + glyph_height <= 0 || x >= static_cast<int32_t>(width_) || y >= static_cast<int32_t>(height_)) {
         return;
     }
 
     const uint32_t target_pixel = pack(color);
     const bool full_opaque_color = (color.a == 255);
 
-    if (x >= clip_.x && y >= clip_.y && x + 11 <= clip_.x + clip_.width && y + 17 <= clip_.y + clip_.height) {
-        for (int32_t gy = 0; gy < 17; ++gy) {
+    if (x >= clip_.x && y >= clip_.y && x + glyph_width <= clip_.x + clip_.width && y + glyph_height <= clip_.y + clip_.height) {
+        for (int32_t gy = 0; gy < glyph_height; ++gy) {
             volatile uint32_t* row = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(y + gy) * pitch_) + x;
-            for (int32_t gx = 0; gx < 11; ++gx) {
-                const uint8_t glyph_alpha = glyph[gy][gx];
+            for (int32_t gx = 0; gx < glyph_width; ++gx) {
+                const uint8_t glyph_alpha = glyph[gy * glyph_stride + gx];
                 if (glyph_alpha == 0) {
                     continue;
                 }
@@ -663,8 +665,8 @@ void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t glyph[17][11], R
     } else {
         const int32_t x0 = maxInt(x, clip_.x);
         const int32_t y0 = maxInt(y, clip_.y);
-        const int32_t x1 = minInt(x + 11, clip_.x + clip_.width);
-        const int32_t y1 = minInt(y + 17, clip_.y + clip_.height);
+        const int32_t x1 = minInt(x + glyph_width, clip_.x + clip_.width);
+        const int32_t y1 = minInt(y + glyph_height, clip_.y + clip_.height);
 
         if (x0 >= x1 || y0 >= y1) {
             return;
@@ -675,7 +677,7 @@ void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t glyph[17][11], R
             volatile uint32_t* row = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(cy) * pitch_);
             for (int32_t cx = x0; cx < x1; ++cx) {
                 const int32_t gx = cx - x;
-                const uint8_t glyph_alpha = glyph[gy][gx];
+                const uint8_t glyph_alpha = glyph[gy * glyph_stride + gx];
                 if (glyph_alpha == 0) {
                     continue;
                 }

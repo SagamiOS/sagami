@@ -313,15 +313,20 @@ void Desktop::drawTaskbar(Framebuffer& framebuffer) {
                          chrome::kTaskbarIconSize, content);
         // Title, truncated with an ellipsis to fit the button.
         const int32_t text_x = rect.x + 8 + chrome::kTaskbarIconSize + 6;
-        const int32_t max_chars = (rect.x + rect.width - 6 - text_x) / BitmapFont::advance;
+        const int32_t max_width = rect.x + rect.width - 6 - text_x;
         char title_buffer[32];
         int32_t chars = 0;
         while (window.title[chars] != '\0' && chars < 31) {
             title_buffer[chars] = window.title[chars];
             ++chars;
         }
-        if (chars > max_chars && max_chars >= 4) {
-            chars = max_chars;
+        title_buffer[chars] = '\0';
+        if (font.textWidth(title_buffer) > max_width && max_width >= 24) {
+            while (chars > 3 &&
+                   font.textWidth(title_buffer, static_cast<uint32_t>(chars - 3)) +
+                           font.textWidth("...") > max_width) {
+                --chars;
+            }
             title_buffer[chars - 3] = '.';
             title_buffer[chars - 2] = '.';
             title_buffer[chars - 1] = '.';

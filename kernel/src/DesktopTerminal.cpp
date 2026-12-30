@@ -231,7 +231,8 @@ Rect terminalButtonRect(const WindowModel& window, int32_t index) {
 } // namespace
 
 void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) {
-    BitmapFont font;
+    BitmapFont font; // UI font for chrome
+    BitmapFont console_font(FontKind::Console); // terminal text, cmd-like
     const AppPalette pal = paletteFor(static_cast<uint8_t>(theme_));
     const Rect content = contentRect(window);
     const Rect body = bodyRect(content);
@@ -292,7 +293,7 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
             if (row_str[column] == 0) row_str[column] = ' ';
         }
         row_str[visible_columns] = '\0';
-        font.drawText(framebuffer, text_x, text_y + static_cast<int32_t>(row) * BitmapFont::line_height, row_str, term_text);
+        console_font.drawText(framebuffer, text_x, text_y + static_cast<int32_t>(row) * BitmapFont::line_height, row_str, term_text);
     }
 
     if (terminal_block_active_) {
@@ -330,7 +331,7 @@ void Desktop::drawTerminal(Framebuffer& framebuffer, const WindowModel& window) 
                     selected_text[column] = c == 0 ? ' ' : c;
                 }
                 selected_text[selected_columns] = '\0';
-                font.drawText(framebuffer, block_x, block_y, selected_text, pal.text);
+                console_font.drawText(framebuffer, block_x, block_y, selected_text, pal.text);
             }
         }
     }

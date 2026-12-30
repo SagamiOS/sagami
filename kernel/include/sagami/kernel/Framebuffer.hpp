@@ -74,7 +74,8 @@ public:
     void drawDesktop(Rect clip, Rgba topbar = Rgba {0, 0, 0, 255}, Rgba topbar_text = Rgba {255, 255, 255, 255}, Rgba menu_text = Rgba {220, 220, 220, 255});
     void drawWindow(Rect frame, const char* title, MaterialIcon icon, bool focused, bool maximized, Rgba border = Rgba {95, 105, 115, 255}, Rgba title_bar = Rgba {58, 60, 62, 255}, Rgba client_bg = Rgba {0, 0, 0, 255}, Rgba title_color = Rgba {220, 220, 220, 255}, uint8_t alpha = 255, int32_t hover_button = -1);
     void drawCursor(int32_t x, int32_t y, CursorKind kind);
-    void drawGlyph(int32_t x, int32_t y, const uint8_t glyph[17][11], Rgba color);
+    void drawGlyph(int32_t x, int32_t y, const uint8_t* glyph, int32_t glyph_width,
+                   int32_t glyph_height, int32_t glyph_stride, Rgba color);
 
 private:
     void putPixel(int32_t x, int32_t y, Rgba color);

@@ -344,11 +344,7 @@ inline void formatResolution(char* text, uint32_t width, uint32_t height) {
 }
 
 inline int32_t stringWidth(const char* text) {
-    int32_t length = 0;
-    while (text[length] != '\0') {
-        ++length;
-    }
-    return length * BitmapFont::advance;
+    return BitmapFont(FontKind::Ui).textWidth(text);
 }
 
 inline const char* compactVideoBackendName() {
