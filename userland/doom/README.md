@@ -109,11 +109,13 @@ be read back within the session, but vanish at exit.
 | — preloaded WAD | 4.2 MiB (shareware) / ~15 MiB (DOOM II) / ~28 MiB (Freedoom) |
 | — DOOM zone heap | 6 MiB (upstream default) |
 | — `DG_ScreenBuffer` 640x400x4 | ~1 MiB |
-| Display backbuffer at `0x43000000` | 3 MiB @1024x768, 8.3 MiB @1920x1080, 14.7 MiB @2560x1440 |
+| Display backbuffer at `0x43000000` | 640x400x4 = ~1 MiB (native frame, windowed) |
 
 ELF image ends at ~0x428C8000; the backbuffer mapping starts at
-0x43000000 and the window ends at 0x44200000 (1 GiB+66 MiB), so even
-2560x1440 fits. The frontbuffer is never mapped into user space.
+0x43000000 and the window ends at 0x44200000 (1 GiB+66 MiB). Frames
+are submitted with the window-frame display command and composited
+by the desktop inside the DOOM window; the frontbuffer is never
+mapped into user space.
 Stack is the usual 4 pages; DOOM's deepest call chains are the
 renderer and `P_LoadThings`-style setup — unmeasured, watch for a
 guard-page fault on first run.

@@ -167,8 +167,10 @@ whoami     show current user
 ## DOOM
 
 DOOM runs as the embedded userland program with a WAD supplied as a
-Multiboot2 module. No WAD is bundled: use Freedoom (freely licensed)
-or your own IWAD.
+Multiboot2 module, composited by the desktop inside its own window
+(windowed mode; the window opens on the first frame and receives
+keyboard input while focused). No WAD is bundled: use Freedoom
+(freely licensed) or your own IWAD.
 
 ```sh
 make USER_PROGRAM=doom DOOM_WAD=/path/to/freedoom1.wad iso
@@ -178,7 +180,7 @@ make run-qemu
 The first build fetches the doomgeneric sources (GPL-2.0-or-later,
 not vendored in this Apache-2.0 tree) into `build/doomgeneric/`.
 See `userland/doom/README.md` for licensing and controls. Verified
-in QEMU with Freedoom Phase 1 reaching gameplay; sound and
+in QEMU with Freedoom Phase 1 reaching gameplay in the DOOM window; sound and
 savegames are not wired up yet.
 
 ## Clean
