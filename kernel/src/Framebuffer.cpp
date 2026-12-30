@@ -42,24 +42,41 @@ Rgba mix(Rgba a, Rgba b, uint32_t amount, uint32_t max_amount) {
     };
 }
 
-bool inRoundedRect(Rect rect, int32_t radius, int32_t x, int32_t y) {
+// Coverage of one pixel by the rounded rect, 0..16, from 4x4
+// supersampling. The rect is the continuous region
+// [x, x+width] x [y, y+height] with corner arcs of `radius`;
+// binary in/out tests made the corners visibly jagged (desktop
+// icon tiles), so edge pixels blend by their covered fraction.
+// Fixed point at 1/8 px: sample centres are odd eighths.
+int32_t roundedCoverage(Rect rect, int32_t radius, int32_t x, int32_t y) {
     if (radius <= 0) {
-        return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+        return x >= rect.x && x < rect.x + rect.width && y >= rect.y &&
+                       y < rect.y + rect.height
+                   ? 16
+                   : 0;
     }
-
-    const int32_t left = rect.x;
-    const int32_t right = rect.x + rect.width - 1;
-    const int32_t top = rect.y;
-    const int32_t bottom = rect.y + rect.height - 1;
-    if (x < left || x > right || y < top || y > bottom) {
-        return false;
+    const int32_t r8 = radius * 8;
+    const int32_t inner_left = (rect.x + radius) * 8;
+    const int32_t inner_right = (rect.x + rect.width - radius) * 8;
+    const int32_t inner_top = (rect.y + radius) * 8;
+    const int32_t inner_bottom = (rect.y + rect.height - radius) * 8;
+    int32_t covered = 0;
+    for (int32_t sy = 0; sy < 4; ++sy) {
+        const int32_t py = y * 8 + sy * 2 + 1;
+        const int32_t cy = py < inner_top ? inner_top
+                           : py > inner_bottom ? inner_bottom : py;
+        const int32_t dy = py - cy;
+        for (int32_t sx = 0; sx < 4; ++sx) {
+            const int32_t px = x * 8 + sx * 2 + 1;
+            const int32_t cx = px < inner_left ? inner_left
+                               : px > inner_right ? inner_right : px;
+            const int32_t dx = px - cx;
+            if (dx * dx + dy * dy <= r8 * r8) {
+                ++covered;
+            }
+        }
     }
-
-    const int32_t cx = x < left + radius ? left + radius : (x > right - radius ? right - radius : x);
-    const int32_t cy = y < top + radius ? top + radius : (y > bottom - radius ? bottom - radius : y);
-    const int32_t dx = x - cx;
-    const int32_t dy = y - cy;
-    return dx * dx + dy * dy <= radius * radius;
+    return covered;
 }
 
 int32_t textWidth(const char* text) {
@@ -338,42 +355,64 @@ void Framebuffer::blendRect(Rect rect, Rgba color, uint8_t alpha) {
 }
 
 void Framebuffer::fillRoundedRect(Rect rect, int32_t radius, Rgba color, uint8_t alpha) {
+    if (alpha == 0 || rect.width <= 0 || rect.height <= 0) {
+        return;
+    }
+    radius = minInt(radius, minInt(rect.width, rect.height) / 2);
+    if (radius <= 0) {
+        if (alpha == 255) {
+            fillRect(rect, color);
+        } else {
+            blendRect(rect, color, alpha);
+        }
+        return;
+    }
     const int32_t x0 = maxInt(rect.x, 0);
     const int32_t y0 = maxInt(rect.y, 0);
     const int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
     const int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
 
-    if (alpha == 255 && radius > 0) {
-        fillRect({rect.x + radius, rect.y, rect.width - radius * 2, rect.height}, color);
-        fillRect({rect.x, rect.y + radius, radius, rect.height - radius * 2}, color);
-        fillRect({rect.x + rect.width - radius, rect.y + radius, radius, rect.height - radius * 2}, color);
-
-        const Rect corners[4] {
-            {rect.x, rect.y, radius, radius},
-            {rect.x + rect.width - radius, rect.y, radius, radius},
-            {rect.x, rect.y + rect.height - radius, radius, radius},
-            {rect.x + rect.width - radius, rect.y + rect.height - radius, radius, radius},
-        };
-        for (uint32_t corner = 0; corner < 4; ++corner) {
-            const int32_t corner_x0 = maxInt(corners[corner].x, x0);
-            const int32_t corner_y0 = maxInt(corners[corner].y, y0);
-            const int32_t corner_x1 = minInt(corners[corner].x + corners[corner].width, x1);
-            const int32_t corner_y1 = minInt(corners[corner].y + corners[corner].height, y1);
-            for (int32_t y = corner_y0; y < corner_y1; ++y) {
-                for (int32_t x = corner_x0; x < corner_x1; ++x) {
-                    if (inRoundedRect(rect, radius, x, y)) {
-                        putPixel(x, y, color);
-                    }
-                }
-            }
+    // Straight edges and the interior are fully covered; only the
+    // four corner squares need supersampled coverage. That keeps
+    // large window fills on the fast rect paths.
+    const Rect interior[3] {
+        {rect.x + radius, rect.y, rect.width - radius * 2, rect.height},
+        {rect.x, rect.y + radius, radius, rect.height - radius * 2},
+        {rect.x + rect.width - radius, rect.y + radius, radius,
+         rect.height - radius * 2},
+    };
+    for (const Rect& part : interior) {
+        if (alpha == 255) {
+            fillRect(part, color);
+        } else {
+            blendRect(part, color, alpha);
         }
-        return;
     }
 
-    for (int32_t y = y0; y < y1; ++y) {
-        for (int32_t x = x0; x < x1; ++x) {
-            if (inRoundedRect(rect, radius, x, y)) {
-                blendPixel(x, y, color, alpha);
+    const Rect corners[4] {
+        {rect.x, rect.y, radius, radius},
+        {rect.x + rect.width - radius, rect.y, radius, radius},
+        {rect.x, rect.y + rect.height - radius, radius, radius},
+        {rect.x + rect.width - radius, rect.y + rect.height - radius, radius, radius},
+    };
+    for (const Rect& corner : corners) {
+        const int32_t corner_x0 = maxInt(corner.x, x0);
+        const int32_t corner_y0 = maxInt(corner.y, y0);
+        const int32_t corner_x1 = minInt(corner.x + corner.width, x1);
+        const int32_t corner_y1 = minInt(corner.y + corner.height, y1);
+        for (int32_t y = corner_y0; y < corner_y1; ++y) {
+            for (int32_t x = corner_x0; x < corner_x1; ++x) {
+                const int32_t covered = roundedCoverage(rect, radius, x, y);
+                if (covered == 0) {
+                    continue;
+                }
+                // Round to nearest so full coverage stays 255.
+                const uint8_t blended = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(alpha) *
+                         static_cast<uint32_t>(covered) +
+                     8u) /
+                    16u);
+                blendPixel(x, y, color, blended);
             }
         }
     }
