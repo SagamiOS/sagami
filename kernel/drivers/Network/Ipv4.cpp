@@ -101,6 +101,9 @@ void ipv4Handle(const uint8_t source_mac[6], const uint8_t destination_mac[6],
     const uint8_t* body = payload + header_length;
     const uint32_t body_length = total_length - header_length;
     switch (protocol) {
+    case kProtoUdp:
+        udpHandle(source, destination, body, body_length);
+        break;
     case kProtoIcmp:
         icmpHandle(source, destination, payload[8], body, body_length);
         break;

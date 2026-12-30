@@ -115,4 +115,13 @@ bool ipv4SendFrom(Ipv4Address source, Ipv4Address destination, uint8_t protocol,
 void icmpHandle(Ipv4Address source, Ipv4Address destination, uint8_t ttl,
                 const uint8_t* payload, uint32_t length);
 
+// Udp.cpp
+void udpReset();
+void udpHandle(Ipv4Address source, Ipv4Address destination,
+               const uint8_t* payload, uint32_t length);
+int32_t udpSendFrom(Ipv4Address source, Ipv4Address destination,
+                    uint16_t source_port, uint16_t destination_port,
+                    const uint8_t* data, uint32_t length);
+uint16_t udpBindEphemeral(UdpHandler handler, void* context);
+
 } // namespace sagami::kernel::netdetail

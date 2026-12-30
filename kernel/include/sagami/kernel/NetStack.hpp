@@ -100,4 +100,14 @@ struct PingResult {
 int32_t icmpPing(Ipv4Address destination, uint16_t sequence,
                  uint32_t timeout_ms, PingResult& result);
 
+// UDP receive callback, invoked from netStackPoll() context. The data
+// pointer is only valid for the duration of the call.
+using UdpHandler = void (*)(Ipv4Address source, uint16_t source_port,
+                            const uint8_t* data, uint32_t length, void* context);
+bool udpBind(uint16_t port, UdpHandler handler, void* context);
+void udpUnbind(uint16_t port);
+// Returns bytes sent, -22 (invalid) or -101 (no route/configuration).
+int32_t udpSend(Ipv4Address destination, uint16_t source_port,
+                uint16_t destination_port, const uint8_t* data, uint32_t length);
+
 } // namespace sagami::kernel

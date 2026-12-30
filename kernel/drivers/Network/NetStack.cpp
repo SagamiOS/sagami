@@ -141,6 +141,7 @@ void netStackInitialize() {
     g_stats = {};
     g_polling = false;
     netdetail::arpReset();
+    netdetail::udpReset();
 }
 
 void netStackPoll() {
