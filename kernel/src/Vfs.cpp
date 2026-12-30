@@ -514,6 +514,9 @@ File* vfsOpen(const char* path, uint32_t) {
     if (stringEquals(path, "/proc/cmdline")) {
         return createStaticVirtualFile("BOOT_IMAGE=/boot/sagami-os.elf root=/dev/ram0 console=tty0\n");
     }
+    if (stringEquals(path, "/proc/mounts")) {
+        return createStaticVirtualFile("rootfs / rootfs ro 0 0\nproc /proc proc ro 0 0\ndevtmpfs /dev devtmpfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n");
+    }
     if (stringEquals(path, "/etc/motd")) {
         return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
     }
@@ -679,7 +682,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};
     const char* home_names[] = {"local", "guest"};
-    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo", "cmdline"};
+    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo", "cmdline", "mounts"};
     const char* iso_names[] = {"boot"};
     const char* iso_boot_names[] = {"grub", "sagami-os.elf"};
     const char* iso_boot_grub_names[] = {"grub.cfg"};
