@@ -20,6 +20,9 @@ enum class Key {
     Underscore, Plus, LeftBrace, RightBrace, Colon, DoubleQuote, Pipe, LessThan, GreaterThan, Question, Tilde,
     Tab, Alt, Home, End, PageUp, PageDown, Delete, Insert,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    // Appended after F12 so existing ordinals never change.
+    CtrlA, CtrlB, CtrlC, CtrlD, CtrlE, CtrlF, CtrlG, CtrlH, CtrlI, CtrlJ, CtrlK, CtrlL, CtrlM,
+    CtrlN, CtrlO, CtrlP, CtrlR, CtrlT, CtrlU, CtrlV, CtrlW, CtrlX, CtrlY, CtrlZ,
 };
 
 class Ps2Keyboard {

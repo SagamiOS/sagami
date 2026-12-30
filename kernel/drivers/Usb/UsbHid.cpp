@@ -112,6 +112,21 @@ void decodeKeyboardReport(UsbDevice& device, const uint8_t* report,
             key = Key::CtrlQ;
         } else if (control && usage == 0x16) { // s
             key = Key::CtrlS;
+        } else if (control && usage >= 0x04 && usage <= 0x1D) {
+            // a..z except q/s above; CtrlA.. in enum order with
+            // q and s omitted (they keep their early ordinals).
+            static const Key kCtrlKeys[24] = {
+                Key::CtrlA, Key::CtrlB, Key::CtrlC, Key::CtrlD,
+                Key::CtrlE, Key::CtrlF, Key::CtrlG, Key::CtrlH,
+                Key::CtrlI, Key::CtrlJ, Key::CtrlK, Key::CtrlL,
+                Key::CtrlM, Key::CtrlN, Key::CtrlO, Key::CtrlP,
+                Key::CtrlR, Key::CtrlT, Key::CtrlU, Key::CtrlV,
+                Key::CtrlW, Key::CtrlX, Key::CtrlY, Key::CtrlZ,
+            };
+            int index = static_cast<int>(usage - 0x04);
+            if (index > 16) --index; // skip q
+            if (index > 17) --index; // skip s
+            key = kCtrlKeys[index];
         } else if (!control) {
             key = keyForUsage(usage, shift, device.caps_lock);
         }

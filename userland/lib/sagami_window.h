@@ -238,7 +238,26 @@ static inline char sagami_key_char(int code) {
     }
 }
 
+// Ctrl+letter keys: CtrlQ/CtrlS keep their early ordinals (1/2);
+// the rest were appended after F12 (125..148, q and s omitted).
+// Returns 'a'..'z', or 0 when the key is not a Ctrl+letter.
+static inline char sagami_key_ctrl_letter(int code) {
+    if (code == 1) return 'q';
+    if (code == 2) return 's';
+    if (code < 125 || code > 148) return 0;
+    int index = code - 125;
+    if (index >= 16) ++index; // skip q
+    if (index >= 18) ++index; // skip s
+    return (char)('a' + index);
+}
+
 static inline const char* sagami_key_name(int code) {
+    static char ctrl_name[11] = "Control-x";
+    char ctrl = sagami_key_ctrl_letter(code);
+    if (ctrl) {
+        ctrl_name[8] = ctrl;
+        return ctrl_name;
+    }
     switch (code) {
         case 3: return "Up";
         case 4: return "Down";
