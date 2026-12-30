@@ -1,6 +1,7 @@
 #include "sagami/kernel/Paging.hpp"
 
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/Serial.hpp"
 
 extern "C" uint8_t __text_start[];
 extern "C" uint8_t __text_end[];
@@ -100,14 +101,16 @@ void initializePat() {
     asm volatile("wrmsr" : : "a"(low), "d"(high), "c"(0x277));
 }
 
-bool cpuHasSmep() {
+// CPUID leaf 7 subleaf 0 EBX feature bits, or 0 when leaf 7 is absent.
+// Bit 7 = SMEP, bit 20 = SMAP.
+uint32_t cpuLeaf7Ebx() {
     uint32_t eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
     if (eax < 7) {
-        return false;
+        return 0;
     }
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
-    return (ebx & (1u << 7)) != 0;
+    return ebx;
 }
 
 uint64_t* userPageTableFor(uintptr_t virtual_address) {
@@ -206,12 +209,32 @@ void initializePaging() {
     cr0 |= (1ull << 16);
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
 
-    if (cpuHasSmep()) {
+    const uint32_t leaf7_ebx = cpuLeaf7Ebx();
+    const bool has_smep = (leaf7_ebx & (1u << 7)) != 0;
+    const bool has_smap = (leaf7_ebx & (1u << 20)) != 0;
+    if (has_smep || has_smap) {
         uintptr_t cr4;
         asm volatile("mov %%cr4, %0" : "=r"(cr4));
-        cr4 |= (1ull << 20); // SMEP: kernel must not execute user pages
+        if (has_smep) {
+            cr4 |= (1ull << 20); // SMEP: kernel must not execute user pages
+        }
+        if (has_smap) {
+            cr4 |= (1ull << 21); // SMAP: kernel must not access user pages
+                                 // outside an explicit stac/clac window
+                                 // (see UserAccess.cpp)
+        }
         asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+        if (has_smap) {
+            // Start from AC = 0 so SMAP is actually enforced until the
+            // first deliberate stac in the user-copy helpers.
+            asm volatile("clac" ::: "memory");
+        }
     }
+    serialWrite("paging: SMEP=");
+    serialWrite(has_smep ? "on" : "off");
+    serialWrite(" SMAP=");
+    serialWrite(has_smap ? "on" : "off");
+    serialWrite("\n");
 }
 
 uintptr_t allocatePage() {

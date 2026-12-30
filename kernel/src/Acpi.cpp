@@ -191,6 +191,25 @@ bool setupFromFadt(const Fadt* fadt) {
     return true;
 }
 
+void recordLapicId(uint32_t apic_id) {
+    if (apic_id > 0xFF) {
+        // x2APIC ID above the xAPIC range: counted in cpu_count but
+        // cannot be addressed by the xAPIC ICR used for AP startup.
+        serialWrite("acpi: MADT apic id above xAPIC range, not stored: ");
+        serialWriteHex(apic_id);
+        serialWrite("\n");
+        return;
+    }
+    for (uint32_t i = 0; i < g_madt.lapic_id_count; ++i) {
+        if (g_madt.lapic_ids[i] == apic_id) {
+            return;
+        }
+    }
+    if (g_madt.lapic_id_count < AcpiMadtInfo::kMaxCpus) {
+        g_madt.lapic_ids[g_madt.lapic_id_count++] = static_cast<uint8_t>(apic_id);
+    }
+}
+
 void parseMadt(const SdtHeader* header) {
     if (!validSdt(header, "APIC") || header->length < sizeof(SdtHeader) + 8) {
         return;
@@ -209,9 +228,19 @@ void parseMadt(const SdtHeader* header) {
         }
         const uint8_t* entry = bytes + offset;
         if (type == 0 && length >= 8) {
-            // Processor local APIC; flags bit 0 = enabled.
+            // Processor local APIC: ACPI processor UID, APIC ID, flags.
+            // Flags bit 0 = enabled. (Bit 1, online capable, without
+            // bit 0 is not started here.)
             if ((*reinterpret_cast<const uint32_t*>(entry + 4) & 1u) != 0) {
                 ++g_madt.cpu_count;
+                recordLapicId(entry[3]);
+            }
+        } else if (type == 9 && length >= 16) {
+            // Processor local x2APIC: reserved u16, x2APIC ID u32,
+            // flags u32, ACPI UID u32. Flags bit 0 = enabled.
+            if ((*reinterpret_cast<const uint32_t*>(entry + 8) & 1u) != 0) {
+                ++g_madt.cpu_count;
+                recordLapicId(*reinterpret_cast<const uint32_t*>(entry + 4));
             }
         } else if (type == 1 && length >= 12 && g_madt.ioapic_address == 0) {
             g_madt.ioapic_address = *reinterpret_cast<const uint32_t*>(entry + 4);

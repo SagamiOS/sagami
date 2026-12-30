@@ -14,11 +14,20 @@ struct AcpiInterruptOverride {
 };
 
 struct AcpiMadtInfo {
+    // Upper bound on stored APIC IDs; cpu_count still counts every
+    // enabled processor in the MADT even past this cap.
+    static constexpr uint32_t kMaxCpus = 64;
+
     bool present = false;
     uintptr_t lapic_address = 0;
     uintptr_t ioapic_address = 0;
     uint32_t ioapic_gsi_base = 0;
     uint32_t cpu_count = 0;
+    // APIC IDs of enabled processors (MADT type 0, plus type 9 x2APIC
+    // entries whose ID fits in 8 bits), deduplicated, in MADT order.
+    // Includes the boot processor; lapic_id_count <= kMaxCpus.
+    uint8_t lapic_ids[kMaxCpus] {};
+    uint32_t lapic_id_count = 0;
     AcpiInterruptOverride overrides[16] {};
 };
 

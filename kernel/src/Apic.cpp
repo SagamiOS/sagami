@@ -12,6 +12,8 @@ namespace {
 constexpr uint32_t kLapicId = 0x20;
 constexpr uint32_t kLapicEoi = 0xB0;
 constexpr uint32_t kLapicSpurious = 0xF0;
+constexpr uint32_t kLapicIcrLow = 0x300;
+constexpr uint32_t kLapicIcrHigh = 0x310;
 constexpr uint32_t kLapicTimerLvt = 0x320;
 constexpr uint32_t kLapicTimerInitial = 0x380;
 constexpr uint32_t kLapicTimerCurrent = 0x390;
@@ -215,6 +217,85 @@ bool startLapicTimer(uint32_t frequency_hz) {
     serialWrite("apic: LAPIC timer counts/tick=");
     serialWriteHex(counts_per_tick);
     serialWrite("\n");
+    return true;
+}
+
+uint8_t currentLapicId() {
+    if (!g_apic_active) {
+        return 0xFF;
+    }
+    return static_cast<uint8_t>(lapicReg(kLapicId) >> 24);
+}
+
+namespace {
+
+// Waits for the ICR delivery-status bit (12) to clear. The spin cap is
+// a liveness guard only; a healthy local APIC clears it promptly.
+bool waitIcrIdle() {
+    for (uint32_t spins = 0; spins < 1000000; ++spins) {
+        if ((lapicReg(kLapicIcrLow) & (1u << 12)) == 0) {
+            return true;
+        }
+        asm volatile("pause");
+    }
+    return false;
+}
+
+bool sendIpi(uint8_t lapic_id, uint32_t icr_low) {
+    if (!g_apic_active || !waitIcrIdle()) {
+        return false;
+    }
+    lapicReg(kLapicIcrHigh) = static_cast<uint32_t>(lapic_id) << 24;
+    lapicReg(kLapicIcrLow) = icr_low;
+    return waitIcrIdle();
+}
+
+} // namespace
+
+bool sendInitIpi(uint8_t lapic_id) {
+    // INIT delivery mode (101 << 8), level-triggered (bit 15), assert
+    // (bit 14), then the matching deassert. This is the INIT-assert /
+    // INIT-deassert sequence from the Intel SDM AP startup algorithm.
+    if (!sendIpi(lapic_id, (5u << 8) | (1u << 15) | (1u << 14))) {
+        return false;
+    }
+    return sendIpi(lapic_id, (5u << 8) | (1u << 15));
+}
+
+bool sendStartupIpi(uint8_t lapic_id, uint8_t vector) {
+    // STARTUP delivery mode (110 << 8); vector selects the real-mode
+    // entry page (vector << 12).
+    return sendIpi(lapic_id, (6u << 8) | vector);
+}
+
+void enableLocalApicOnCurrentCpu() {
+    if (!g_apic_active) {
+        return;
+    }
+    const uint64_t apic_base = readMsr(0x1B);
+    writeMsr(0x1B, (apic_base & ~0xFFFFF000ull) | (g_lapic & 0xFFFFF000ull) |
+                       (1ull << 11)); // global enable
+
+    lapicReg(kLapicSpurious) = 0x100 | kSpuriousVector;
+    lapicReg(0x80) = 0; // task priority: accept all
+    // Mask every LVT entry (timer, thermal, performance, LINT0, LINT1,
+    // error) so a parked AP is not woken by local sources. A future
+    // per-CPU timer setup unmasks the timer entry explicitly.
+    for (uint32_t offset = 0x320; offset <= 0x370; offset += 0x10) {
+        lapicReg(offset) = 0x10000;
+    }
+}
+
+bool delayMicroseconds(uint32_t microseconds) {
+    if (g_hpet == 0 || g_hpet_period_fs == 0) {
+        return false;
+    }
+    const uint64_t ticks =
+        (static_cast<uint64_t>(microseconds) * 1000000000ull) / g_hpet_period_fs;
+    const uint64_t start = hpetCounter();
+    while (hpetCounter() - start < ticks) {
+        asm volatile("pause");
+    }
     return true;
 }
 
