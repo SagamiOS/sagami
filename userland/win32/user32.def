@@ -248,3 +248,5 @@ RemovePropA
 EnumPropsA
 GetPropW
 SetPropW
+RegisterShellHookWindow
+DeregisterShellHookWindow

@@ -95,8 +95,11 @@ gap is visible instead of hidden.
   marks, radio items, default items, item bitmaps/icons,
   separators, shortcuts, disabled items, ellipsized long labels)
   and deliver `WM_COMMAND`, `WM_INITMENU`, `WM_INITMENUPOPUP`,
-  `WM_MENUSELECT`, `WM_MENUCHAR` and
-  `WM_ENTERMENULOOP`/`WM_EXITMENULOOP`. Keyboard navigation works:
+  `WM_MENUSELECT`, `WM_MENUCHAR`, `WM_UNINITMENUPOPUP`,
+  `WM_MENUCOMMAND` (with `MNS_NOTIFYBYPOS`), `WM_CANCELMODE` and
+  `WM_ENTERMENULOOP`/`WM_EXITMENULOOP`, in Windows delivery order.
+  `WM_INITMENUPOPUP` is sent before the popup is sized or shown, so
+  the handler can rebuild it. Keyboard navigation works:
   Alt or F10 enters menu-bar mode, then access keys, arrows,
   Home/End, Enter and Escape behave as in Windows (the desktop
   delivers key presses only, so Alt is a tap, not a held modifier,
@@ -111,15 +114,21 @@ gap is visible instead of hidden.
   `WM_CONTEXTMENU` with screen coordinates. There is no standard
   Windows "hidden menu item" state; an internal extension flag
   (`0x00010000`) hides an item from layout and navigation.
-  Check-mark bitmaps (`hbmpChecked`/`hbmpUnchecked`) and
-  owner-draw items are recorded but not painted, and the menu
-  font/DPI are fixed (M PLUS 1 at 96 DPI).
+  Check-mark bitmaps (`hbmpChecked`/`hbmpUnchecked`), `HBMMENU_*`
+  system bitmaps and owner-draw items (`WM_MEASUREITEM`/
+  `WM_DRAWITEM`) are painted; the menu font/DPI are fixed
+  (M PLUS 1 at 96 DPI, matching `GetDeviceCaps` LOGPIXELS).
 - **Resource dialogs** (`.rsrc` templates, `DialogBoxParam`) and
   bitmap/icon resources are not parsed; `LoadBitmap` fails cleanly.
 - **Threads** are not started (`CreateThread` fails honestly);
-  events/mutexes/critical sections are single-thread no-ops.
-- **Clipboard, audio, networking, COM/OLE, registry** are not
-  implemented; calls fail or stub as described above.
+  events/mutexes/semaphores keep real signalled state and waits
+  time out as in Windows, critical sections are single-thread.
+- **COM/OLE, Shell and registry basics** live in `win32_shell.h`:
+  apartment init, class registration, `CoCreateInstance` for
+  registered classes only, known-folder paths, PIDLs, an in-memory
+  registry and honest `ShellExecuteEx` failure. See
+  `docs/explorer-compatibility.md` for the Explorer roadmap and the
+  exact differences. Clipboard and audio are not implemented.
 - Text is drawn with the bundled M PLUS 1 font; only ASCII glyphs
   exist, so non-ASCII text shows as missing glyphs. Wide (`W`) API
   variants convert through ASCII.

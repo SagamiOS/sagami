@@ -216,3 +216,10 @@ ReadFileEx
 WriteFileEx
 SetFileCompletionNotificationModes
 GetOverlappedResult
+CreateProcessW
+CreateSemaphoreW
+GetDriveTypeW
+GetLogicalDriveStringsW
+GetDiskFreeSpaceExW
+GetVolumeInformationW
+GetProcessId

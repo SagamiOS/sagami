@@ -1,0 +1,21 @@
+LIBRARY advapi32
+EXPORTS
+RegOpenKeyExW
+RegOpenKeyExA
+RegCreateKeyExW
+RegCreateKeyExA
+RegCloseKey
+RegFlushKey
+RegQueryValueExW
+RegQueryValueExA
+RegSetValueExW
+RegSetValueExA
+RegDeleteValueW
+RegDeleteValueA
+RegDeleteKeyW
+RegDeleteKeyA
+RegEnumKeyExW
+RegEnumValueW
+RegQueryInfoKeyW
+OpenProcessToken
+GetTokenInformation

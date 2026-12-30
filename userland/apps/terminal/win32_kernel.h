@@ -666,33 +666,7 @@ static W32_API void* w32_CreateThread(void* security, unsigned long stack,
     if (thread_id) *thread_id = 0;
     return (void*)0;
 }
-static W32_API w32_u32 w32_WaitForSingleObject(void* handle, w32_u32 ms) {
-    (void)handle;
-    if (ms != 0xFFFFFFFFu && ms > 0) w32_Sleep(ms > 100 ? 100 : ms);
-    return 0; // WAIT_OBJECT_0
-}
-static W32_API void* w32_CreateEventA(void* security, int manual,
-                                      int initial, const char* name) {
-    (void)security; (void)manual; (void)initial; (void)name;
-    return (void*)0x5001;
-}
-static W32_API int w32_SetEvent(void* handle) {
-    (void)handle;
-    return 1;
-}
-static W32_API int w32_ResetEvent(void* handle) {
-    (void)handle;
-    return 1;
-}
-static W32_API void* w32_CreateMutexA(void* security, int owner,
-                                      const char* name) {
-    (void)security; (void)owner; (void)name;
-    return (void*)0x5002;
-}
-static W32_API int w32_ReleaseMutex(void* handle) {
-    (void)handle;
-    return 1;
-}
+// Event/mutex/wait objects live in win32_shell.h (real state).
 static W32_API void w32_InitializeCriticalSection(void* section) {
     if (section) {
         unsigned char* p = (unsigned char*)section;

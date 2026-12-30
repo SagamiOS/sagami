@@ -1,0 +1,22 @@
+LIBRARY shlwapi
+EXPORTS
+PathFileExistsW
+PathFileExistsA
+PathIsDirectoryW
+PathIsDirectoryA
+PathIsDirectoryEmptyW
+PathCombineW
+PathCombineA
+PathFindFileNameW
+PathFindFileNameA
+PathFindExtensionW
+PathFindExtensionA
+PathRemoveFileSpecW
+PathRemoveFileSpecA
+PathAddBackslashW
+PathIsRelativeW
+PathIsRelativeA
+PathCanonicalizeW
+PathCanonicalizeA
+PathStripPathW
+PathMatchSpecW

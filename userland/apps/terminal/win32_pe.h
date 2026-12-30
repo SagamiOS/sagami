@@ -312,6 +312,7 @@ static void w32_reset_runtime(void) {
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
         w32_menu_items[i].used = 0;
     w32_menu_close();
+    w32_shell_reset();
     w32_menu_owner = -1;
     w32_menu_track = 0;
     w32_menu_loop_active = 0;

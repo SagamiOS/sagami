@@ -10,6 +10,7 @@
 #include "win32_gdi.h"
 #include "win32_api.h"
 #include "win32_kernel.h"
+#include "win32_shell.h"
 #include "win32_misc.h"
 #include "win32_symbols.h"
 #include "win32_pe.h"

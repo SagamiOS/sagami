@@ -1,0 +1,3692 @@
+#pragma once
+// Win32 runtime: COM/OLE foundation, Shell API, registry, and the
+// kernel32/user32/shlwapi pieces a shell program (Explorer-class)
+// needs first. NOT YET CONNECTED: include this after win32_kernel.h
+// and before win32_symbols.h, register the symbols listed at the
+// bottom of this file, and call w32_shell_reset() from
+// w32_reset_runtime(). See docs/explorer-compatibility.md.
+//
+// Exactness goal: Windows return values, HRESULTs, structure
+// layouts and vtable slot order follow the documented Windows ABI
+// (MS x64). Where this runtime cannot do what Windows does yet, the
+// call fails honestly (REGDB_E_CLASSNOTREG, E_NOTIMPL,
+// ERROR_CALL_NOT_IMPLEMENTED, ...) instead of pretending success.
+// Known differences are listed in docs/explorer-compatibility.md;
+// the big ones: PIDLs are opaque and only valid inside this
+// runtime (not byte-compatible with Windows shell PIDLs), the
+// registry is in-memory per program run, there is no shell window,
+// tray, list-view/tree-view control, or second process yet, so
+// ShellExecuteEx/CreateProcess cannot launch anything.
+//
+// Reused from earlier headers (include order matters):
+//   w32_u16/w32_u32/w32_u64/w32_i64, w32_last_error, w32_strlen,
+//   w32_streq_ci, w32_copy_str, w32_copy_wstr, w32_copy_to_wstr,
+//   w32_wstrlen (win32_render.h); W32_API, w32_alloc,
+//   w32_alloc_size (win32_gdi.h); w32_map_path, w32_Sleep,
+//   w32_GetCurrentProcessId (win32_kernel.h); sagami_stat,
+//   sagami_mkdir, sagami_readdir, sagami_unlink, sagami_rename,
+//   sagami_open/read/write/close (sagami_syscalls.h).
+// Windows paths map exactly like kernel32 file I/O: C:\foo\bar and
+// relative paths resolve under /tmp (w32_map_path), so the known
+// folders below (C:\Users\user\Desktop etc.) live at
+// /tmp/Users/user/Desktop in the VFS.
+
+#define W32_SHELL_API static W32_API __attribute__((used))
+#define W32_SHELL_HELPER static __attribute__((used))
+
+typedef int w32_hresult; // HRESULT
+typedef struct W32Guid {
+    w32_u32 data1;
+    w32_u16 data2;
+    w32_u16 data3;
+    unsigned char data4[8];
+} W32Guid; // GUID / IID / CLSID, 16 bytes, Windows layout
+
+#define W32_S_OK ((w32_hresult)0)
+#define W32_S_FALSE ((w32_hresult)1)
+#define W32_E_NOTIMPL ((w32_hresult)0x80004001u)
+#define W32_E_NOINTERFACE ((w32_hresult)0x80004002u)
+#define W32_E_POINTER ((w32_hresult)0x80004003u)
+#define W32_E_FAIL ((w32_hresult)0x80004005u)
+#define W32_E_INVALIDARG ((w32_hresult)0x80070057u)
+#define W32_E_OUTOFMEMORY ((w32_hresult)0x8007000Eu)
+#define W32_CO_E_NOTINITIALIZED ((w32_hresult)0x800401F0u)
+#define W32_RPC_E_CHANGED_MODE ((w32_hresult)0x80010106u)
+#define W32_REGDB_E_CLASSNOTREG ((w32_hresult)0x80040154u)
+#define W32_CLASS_E_NOAGGREGATION ((w32_hresult)0x80040110u)
+#define W32_CLASS_E_CLASSNOTAVAILABLE ((w32_hresult)0x80040111u)
+#define W32_HRESULT_FROM_WIN32(e) \
+    ((w32_hresult)((e) <= 0 ? (e) : (0x80070000u | (w32_u32)(e))))
+
+W32_SHELL_HELPER int w32_guid_equal(const W32Guid* a, const W32Guid* b) {
+    if (!a || !b) return 0;
+    if (a->data1 != b->data1 || a->data2 != b->data2 ||
+        a->data3 != b->data3)
+        return 0;
+    for (int i = 0; i < 8; ++i)
+        if (a->data4[i] != b->data4[i]) return 0;
+    return 1;
+}
+static const W32Guid w32_iid_unknown __attribute__((used)) = {
+    0x00000000u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_class_factory __attribute__((used)) = {
+    0x00000001u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_clsid_shell_desktop __attribute__((used)) = {
+    0x00021400u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_shell_folder __attribute__((used)) = {
+    0x000214E6u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_enum_id_list __attribute__((used)) = {
+    0x000214F2u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+// ---- small string helpers (no CRT in this runtime) -----------------
+W32_SHELL_HELPER void w32_shell_zero(void* ptr, int size) {
+    unsigned char* p = (unsigned char*)ptr;
+    for (int i = 0; i < size; ++i) p[i] = 0;
+}
+W32_SHELL_HELPER int w32_shell_streq(const char* a, const char* b) {
+    int i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && a[i] == b[i]) ++i;
+    return a[i] == b[i];
+}
+W32_SHELL_HELPER void w32_shell_cat(char* dst, int cap, const char* src) {
+    int len = w32_strlen(dst);
+    int i = 0;
+    while (src && src[i] && len + 1 < cap) dst[len++] = src[i++];
+    if (cap > 0) dst[len] = '\0';
+}
+// Wide string allocated with CoTaskMemAlloc semantics (caller frees
+// with CoTaskMemFree). Returns NULL on allocation failure.
+W32_SHELL_HELPER unsigned short* w32_shell_dup_wstr(const char* text) {
+    int units = w32_copy_to_wstr((unsigned short*)0, 0, text);
+    unsigned short* out =
+        (unsigned short*)w32_alloc((units + 1) * 2, 1);
+    if (!out) return (unsigned short*)0;
+    w32_copy_to_wstr(out, units + 1, text);
+    return out;
+}
+
+// ---- path conversion ------------------------------------------------
+// Windows path -> VFS path is w32_map_path (kernel32). The reverse
+// for paths this runtime hands out: /tmp/Users/user/Desktop is
+// presented as C:\Users\user\Desktop, /tmp itself as C:\Temp is NOT
+// used here; known-folder paths are stored in Windows form and only
+// mapped when touching the VFS, so no reverse mapping is guessed.
+W32_SHELL_HELPER int w32_shell_is_absolute_winpath(const char* path) {
+    if (!path || !path[0]) return 0;
+    if (path[1] == ':' && (path[2] == '\\' || path[2] == '/' ||
+                           path[2] == '\0'))
+        return 1;
+    return path[0] == '\\' || path[0] == '/';
+}
+// Normalise separators to '\', drop a trailing separator (except a
+// drive root "C:\"). Lexical only; "." and ".." are kept for the
+// caller that canonicalises.
+W32_SHELL_HELPER void w32_shell_normalise(char* path) {
+    for (int i = 0; path[i]; ++i)
+        if (path[i] == '/') path[i] = '\\';
+    int len = w32_strlen(path);
+    while (len > 3 && path[len - 1] == '\\') path[--len] = '\0';
+    if (len == 2 && path[1] == ':') {
+        path[2] = '\\';
+        path[3] = '\0';
+    }
+}
+W32_SHELL_HELPER const char* w32_shell_basename(const char* path) {
+    const char* base = path;
+    for (int i = 0; path[i]; ++i)
+        if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
+    return base;
+}
+// Join a Windows directory and a child name into out (cap bytes).
+W32_SHELL_HELPER void w32_shell_join(char* out, int cap, const char* dir,
+                                     const char* name) {
+    w32_copy_str(out, cap, dir);
+    int len = w32_strlen(out);
+    if (len > 0 && out[len - 1] != '\\') w32_shell_cat(out, cap, "\\");
+    w32_shell_cat(out, cap, name);
+}
+// Stat a Windows path through the kernel32 mapping. Returns 1 and
+// fills is_dir when it exists.
+W32_SHELL_HELPER int w32_shell_stat_winpath(const char* winpath,
+                                            int* is_dir) {
+    char mapped[256];
+    w32_map_path(winpath, mapped, sizeof(mapped));
+    struct sagami_stat st;
+    if (sagami_stat(mapped, &st) < 0) return 0;
+    if (is_dir) *is_dir = st.type == 2; // same test as GetFileAttributesA
+    return 1;
+}
+// mkdir -p for a Windows path (mapped). 1 when the directory exists
+// afterwards.
+W32_SHELL_HELPER int w32_shell_create_dirs(const char* winpath) {
+    char mapped[256];
+    w32_map_path(winpath, mapped, sizeof(mapped));
+    char partial[256];
+    int pi = 0;
+    for (int i = 0;; ++i) {
+        char ch = mapped[i];
+        if ((ch == '/' && pi > 0) || ch == '\0') {
+            partial[pi] = '\0';
+            sagami_mkdir(partial); // existing components fail, ignored
+            if (ch == '\0') break;
+        }
+        if (pi + 1 < (int)sizeof(partial)) partial[pi++] = ch;
+    }
+    int is_dir = 0;
+    return w32_shell_stat_winpath(winpath, &is_dir) && is_dir;
+}
+
+// ---- PIDL (ITEMIDLIST) ----------------------------------------------
+// Wire shape follows Windows: a sequence of SHITEMID { USHORT cb;
+// BYTE abID[] } ended by cb == 0, cb counts itself. The abID payload
+// is this runtime's own (kind byte + NUL-terminated UTF-8 name), so
+// a PIDL is opaque and must not be persisted or handed to Windows;
+// every API here round-trips it. Absolute PIDLs start with a drive
+// item ("C:") or the desktop item; relative PIDLs are bare names.
+#define W32_PIDL_DESKTOP 1
+#define W32_PIDL_DRIVE 2
+#define W32_PIDL_FOLDER 3
+#define W32_PIDL_FILE 4
+#define W32_PIDL_MAX_BYTES 4096
+
+W32_SHELL_HELPER int w32_pidl_item_size(const unsigned char* item) {
+    return item[0] | (item[1] << 8);
+}
+W32_SHELL_HELPER int w32_pidl_size(const void* pidl) {
+    if (!pidl) return 0;
+    const unsigned char* p = (const unsigned char*)pidl;
+    int total = 0;
+    for (;;) {
+        int cb = w32_pidl_item_size(p + total);
+        total += cb == 0 ? 2 : cb;
+        if (cb == 0 || total > W32_PIDL_MAX_BYTES) break;
+    }
+    return total;
+}
+W32_SHELL_HELPER int w32_pidl_valid(const void* pidl) {
+    if (!pidl) return 0;
+    const unsigned char* p = (const unsigned char*)pidl;
+    int total = 0;
+    for (;;) {
+        if (total + 2 > W32_PIDL_MAX_BYTES) return 0;
+        int cb = w32_pidl_item_size(p + total);
+        if (cb == 0) return 1;
+        if (cb < 4 || total + cb > W32_PIDL_MAX_BYTES) return 0;
+        total += cb;
+    }
+}
+// Append one item at dst; returns bytes written (even-aligned).
+W32_SHELL_HELPER int w32_pidl_write_item(unsigned char* dst, int kind,
+                                         const char* name) {
+    int len = w32_strlen(name);
+    int cb = 2 + 1 + len + 1;
+    if (cb & 1) ++cb;
+    dst[0] = (unsigned char)(cb & 0xFF);
+    dst[1] = (unsigned char)((cb >> 8) & 0xFF);
+    dst[2] = (unsigned char)kind;
+    for (int i = 0; i < len; ++i) dst[3 + i] = (unsigned char)name[i];
+    for (int i = 3 + len; i < cb; ++i) dst[i] = 0;
+    return cb;
+}
+// Build an absolute PIDL from a Windows path. Existence is not
+// required (ILCreateFromPath is lexical here; Windows resolves
+// through the shell namespace and can fail for missing items --
+// documented difference). Caller frees with ILFree/CoTaskMemFree.
+W32_SHELL_HELPER void* w32_pidl_from_winpath(const char* winpath) {
+    char path[260];
+    w32_copy_str(path, sizeof(path), winpath ? winpath : "");
+    w32_shell_normalise(path);
+    if (!path[0]) return (void*)0;
+    unsigned char* out = (unsigned char*)w32_alloc(1024, 1);
+    if (!out) return (void*)0;
+    int pos = 0;
+    const char* rest = path;
+    if (path[1] == ':') {
+        char drive[3] = {path[0], ':', '\0'};
+        pos += w32_pidl_write_item(out + pos, W32_PIDL_DRIVE, drive);
+        rest = path + 2;
+        if (*rest == '\\') ++rest;
+    } else if (path[0] == '\\') {
+        // Root-relative: treat as C: root, like w32_map_path does.
+        pos += w32_pidl_write_item(out + pos, W32_PIDL_DRIVE, "C:");
+        rest = path + 1;
+    }
+    char component[128];
+    int ci = 0;
+    for (int i = 0;; ++i) {
+        char ch = rest[i];
+        if (ch == '\\' || ch == '\0') {
+            component[ci] = '\0';
+            if (ci > 0 && !w32_shell_streq(component, ".")) {
+                // Kind of the last item is refined by stat below.
+                pos += w32_pidl_write_item(out + pos, W32_PIDL_FOLDER,
+                                           component);
+            }
+            ci = 0;
+            if (ch == '\0') break;
+        } else if (ci + 1 < (int)sizeof(component)) {
+            component[ci++] = ch;
+        }
+    }
+    // Refine the last item's kind from the filesystem when possible.
+    if (pos > 0) {
+        int is_dir = 0;
+        if (w32_shell_stat_winpath(path, &is_dir) && !is_dir) {
+            int last = 0;
+            while (w32_pidl_item_size(out + last) != 0) {
+                int next = last + w32_pidl_item_size(out + last);
+                if (w32_pidl_item_size(out + next) == 0) break;
+                last = next;
+            }
+            if (out[last + 2] == W32_PIDL_FOLDER)
+                out[last + 2] = W32_PIDL_FILE;
+        }
+    }
+    out[pos] = 0;
+    out[pos + 1] = 0;
+    return out;
+}
+W32_SHELL_HELPER void* w32_pidl_desktop(void) {
+    unsigned char* out = (unsigned char*)w32_alloc(16, 1);
+    if (!out) return (void*)0;
+    int pos = w32_pidl_write_item(out, W32_PIDL_DESKTOP, "");
+    out[pos] = 0;
+    out[pos + 1] = 0;
+    return out;
+}
+W32_SHELL_HELPER void* w32_pidl_relative(const char* name, int is_dir) {
+    unsigned char* out = (unsigned char*)w32_alloc(256, 1);
+    if (!out) return (void*)0;
+    int pos = w32_pidl_write_item(
+        out, is_dir ? W32_PIDL_FOLDER : W32_PIDL_FILE, name);
+    out[pos] = 0;
+    out[pos + 1] = 0;
+    return out;
+}
+// Reconstruct a Windows path. Desktop PIDL maps to the desktop
+// directory; a bare relative PIDL yields just its joined names.
+// Returns 1 on success.
+W32_SHELL_HELPER int w32_pidl_to_winpath(const void* pidl, char* out,
+                                         int cap) {
+    if (!w32_pidl_valid(pidl) || cap <= 0) return 0;
+    const unsigned char* p = (const unsigned char*)pidl;
+    out[0] = '\0';
+    int first = 1;
+    while (w32_pidl_item_size(p) != 0) {
+        int kind = p[2];
+        const char* name = (const char*)p + 3;
+        if (kind == W32_PIDL_DESKTOP) {
+            w32_copy_str(out, cap, "C:\\Users\\user\\Desktop");
+        } else if (kind == W32_PIDL_DRIVE) {
+            w32_copy_str(out, cap, name);
+            w32_shell_cat(out, cap, "\\");
+        } else {
+            int len = w32_strlen(out);
+            if (len > 0 && out[len - 1] != '\\')
+                w32_shell_cat(out, cap, "\\");
+            w32_shell_cat(out, cap, name);
+        }
+        first = 0;
+        p += w32_pidl_item_size(p);
+    }
+    if (first) { // empty PIDL == desktop in the shell namespace
+        w32_copy_str(out, cap, "C:\\Users\\user\\Desktop");
+    }
+    return 1;
+}
+W32_SHELL_HELPER int w32_pidl_is_absolute(const void* pidl) {
+    if (!w32_pidl_valid(pidl)) return 0;
+    const unsigned char* p = (const unsigned char*)pidl;
+    if (w32_pidl_item_size(p) == 0) return 1; // desktop
+    return p[2] == W32_PIDL_DESKTOP || p[2] == W32_PIDL_DRIVE;
+}
+
+// ---- known folders ---------------------------------------------------
+// One profile, matching kernel32's USERNAME=user / C:\Windows /
+// C:\Temp answers. Paths are handed out in Windows form; the VFS
+// location follows from w32_map_path (C:\Users\... -> /tmp/Users/...).
+struct W32KnownFolder {
+    W32Guid id;
+    const char* path;
+};
+static const struct W32KnownFolder w32_known_folders[]
+    __attribute__((used)) = {
+        // FOLDERID_Desktop
+        {{0xB4BFCC3Au, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}},
+         "C:\\Users\\user\\Desktop"},
+        // FOLDERID_Documents
+        {{0xFDD39AD0u, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x04, 0xEB, 0x69, 0xC7, 0x29}},
+         "C:\\Users\\user\\Documents"},
+        // FOLDERID_Downloads
+        {{0x374DE290u, 0x123F, 0x4565, {0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}},
+         "C:\\Users\\user\\Downloads"},
+        // FOLDERID_Pictures
+        {{0x33E28130u, 0x4E1E, 0x4676, {0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xB3}},
+         "C:\\Users\\user\\Pictures"},
+        // FOLDERID_Music
+        {{0x4BD8D571u, 0x6D19, 0x48D3, {0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43}},
+         "C:\\Users\\user\\Music"},
+        // FOLDERID_Videos
+        {{0x18989B1Du, 0x99B5, 0x455B, {0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC}},
+         "C:\\Users\\user\\Videos"},
+        // FOLDERID_Profile
+        {{0x5E6C858Fu, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}},
+         "C:\\Users\\user"},
+        // FOLDERID_RoamingAppData
+        {{0x3EB685DBu, 0x65F1, 0x4CF6, {0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D}},
+         "C:\\Users\\user\\AppData\\Roaming"},
+        // FOLDERID_LocalAppData
+        {{0xF1B32785u, 0x6FBA, 0x4FCF, {0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91}},
+         "C:\\Users\\user\\AppData\\Local"},
+        // FOLDERID_Windows
+        {{0xF38BF404u, 0x1D43, 0x42F2, {0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23}},
+         "C:\\Windows"},
+        // FOLDERID_System
+        {{0x1AC14E77u, 0x02E7, 0x4E5D, {0xB7, 0x44, 0x2E, 0xB1, 0xAE, 0x51, 0x98, 0xB7}},
+         "C:\\Windows\\System32"},
+        // FOLDERID_ProgramFiles
+        {{0x905E63B6u, 0xC1BF, 0x494E, {0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A}},
+         "C:\\Program Files"},
+        // FOLDERID_Public
+        {{0xDFDF76A2u, 0xC82A, 0x4D63, {0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85}},
+         "C:\\Users\\Public"},
+        // FOLDERID_CommonDesktop
+        {{0xC4AA340Du, 0xF20F, 0x4863, {0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25}},
+         "C:\\Users\\Public\\Desktop"},
+        // FOLDERID_StartMenu
+        {{0x625B53C3u, 0xAB48, 0x4EC1, {0xBA, 0x1F, 0xA1, 0xEF, 0x41, 0x46, 0xFC, 0x19}},
+         "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"},
+        // FOLDERID_Programs
+        {{0xA77F5D77u, 0x2E2B, 0x44C3, {0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51}},
+         "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start "
+         "Menu\\Programs"},
+        // FOLDERID_Startup
+        {{0xB97D20BBu, 0xF46A, 0x4C97, {0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54}},
+         "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start "
+         "Menu\\Programs\\Startup"},
+        // FOLDERID_Recent
+        {{0xAE50C081u, 0xEBD2, 0x438A, {0x86, 0x55, 0x8A, 0x09, 0x2E, 0x34, 0x98, 0x7A}},
+         "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Recent"},
+        // FOLDERID_Favorites
+        {{0x1777F761u, 0x68AD, 0x4D8A, {0x87, 0xBD, 0x30, 0xB0, 0x59, 0xFA, 0x33, 0xDD}},
+         "C:\\Users\\user\\Favorites"},
+        // FOLDERID_Fonts
+        {{0xFD228CB7u, 0xAE11, 0x4AE3, {0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE}},
+         "C:\\Windows\\Fonts"},
+};
+W32_SHELL_HELPER const char* w32_known_folder_path(const W32Guid* id) {
+    int count =
+        (int)(sizeof(w32_known_folders) / sizeof(w32_known_folders[0]));
+    for (int i = 0; i < count; ++i)
+        if (w32_guid_equal(id, &w32_known_folders[i].id))
+            return w32_known_folders[i].path;
+    return (const char*)0;
+}
+// CSIDL value -> Windows path, or NULL when the CSIDL has no file
+// system path here (virtual folders, or not modelled).
+W32_SHELL_HELPER const char* w32_csidl_path(int csidl) {
+    switch (csidl & 0xFF) {
+    case 0x00: // CSIDL_DESKTOP (virtual; path of the desktop folder)
+    case 0x10: // CSIDL_DESKTOPDIRECTORY
+        return "C:\\Users\\user\\Desktop";
+    case 0x02: // CSIDL_PROGRAMS
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Start Menu\\Programs";
+    case 0x05: // CSIDL_PERSONAL / CSIDL_MYDOCUMENTS
+        return "C:\\Users\\user\\Documents";
+    case 0x06: return "C:\\Users\\user\\Favorites";       // FAVORITES
+    case 0x07: // CSIDL_STARTUP
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Start Menu\\Programs\\Startup";
+    case 0x08: // CSIDL_RECENT
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Recent";
+    case 0x09: // CSIDL_SENDTO
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "SendTo";
+    case 0x0B: // CSIDL_STARTMENU
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Start Menu";
+    case 0x0D: return "C:\\Users\\user\\Music";           // MYMUSIC
+    case 0x0E: return "C:\\Users\\user\\Videos";          // MYVIDEO
+    case 0x13: // CSIDL_NETHOOD
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Network Shortcuts";
+    case 0x14: return "C:\\Windows\\Fonts";               // FONTS
+    case 0x15: // CSIDL_TEMPLATES
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Templates";
+    case 0x16: // CSIDL_COMMON_STARTMENU
+        return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu";
+    case 0x17: // CSIDL_COMMON_PROGRAMS
+        return "C:\\ProgramData\\Microsoft\\Windows\\Start "
+               "Menu\\Programs";
+    case 0x18: // CSIDL_COMMON_STARTUP
+        return "C:\\ProgramData\\Microsoft\\Windows\\Start "
+               "Menu\\Programs\\Startup";
+    case 0x19: return "C:\\Users\\Public\\Desktop";       // COMMON_DESKTOPDIRECTORY
+    case 0x1A: return "C:\\Users\\user\\AppData\\Roaming"; // APPDATA
+    case 0x1B: // CSIDL_PRINTHOOD
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Printer Shortcuts";
+    case 0x1C: return "C:\\Users\\user\\AppData\\Local";   // LOCAL_APPDATA
+    case 0x20: // CSIDL_INTERNET_CACHE
+        return "C:\\Users\\user\\AppData\\Local\\Microsoft\\Windows\\"
+               "INetCache";
+    case 0x21: // CSIDL_COOKIES
+        return "C:\\Users\\user\\AppData\\Local\\Microsoft\\Windows\\"
+               "INetCookies";
+    case 0x22: // CSIDL_HISTORY
+        return "C:\\Users\\user\\AppData\\Local\\Microsoft\\Windows\\"
+               "History";
+    case 0x23: return "C:\\ProgramData";                  // COMMON_APPDATA
+    case 0x24: return "C:\\Windows";                      // WINDOWS
+    case 0x25: return "C:\\Windows\\System32";            // SYSTEM
+    case 0x26: return "C:\\Program Files";                // PROGRAM_FILES
+    case 0x27: return "C:\\Users\\user\\Pictures";         // MYPICTURES
+    case 0x28: return "C:\\Users\\user";                   // PROFILE
+    case 0x29: return "C:\\Windows\\SysWOW64";            // SYSTEMX86
+    case 0x2A: return "C:\\Program Files (x86)";          // PROGRAM_FILESX86
+    case 0x2B: return "C:\\Program Files\\Common Files";  // COMMON_FILES
+    case 0x2E: return "C:\\Users\\Public\\Documents";      // COMMON_DOCUMENTS
+    case 0x2F: // CSIDL_COMMON_ADMINTOOLS
+        return "C:\\ProgramData\\Microsoft\\Windows\\Start "
+               "Menu\\Programs\\Administrative Tools";
+    case 0x30: // CSIDL_ADMINTOOLS
+        return "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\"
+               "Start Menu\\Programs\\Administrative Tools";
+    case 0x35: return "C:\\Users\\Public\\Music";          // COMMON_MUSIC
+    case 0x36: return "C:\\Users\\Public\\Pictures";       // COMMON_PICTURES
+    case 0x37: return "C:\\Users\\Public\\Videos";         // COMMON_VIDEO
+    case 0x38: return "C:\\Windows\\Resources";           // RESOURCES
+    case 0x3B: // CSIDL_CDBURN_AREA
+        return "C:\\Users\\user\\AppData\\Local\\Microsoft\\Windows\\"
+               "Burn\\Burn";
+    default: return (const char*)0;
+    }
+}
+
+// ---- COM core ---------------------------------------------------------
+// Single-threaded runtime: one apartment. COINIT_APARTMENTTHREADED
+// (0x2) and COINIT_MULTITHREADED (0x0) are both accepted as the
+// first mode (there is only one thread either way); switching mode
+// in a nested call returns RPC_E_CHANGED_MODE like Windows, and a
+// same-mode nested call returns S_FALSE.
+static int w32_com_ref_count __attribute__((used));
+static w32_u32 w32_com_mode __attribute__((used)); // 0 MTA, 2 STA
+static int w32_com_lock_count __attribute__((used));
+
+W32_SHELL_API w32_hresult w32_CoInitializeEx(void* reserved,
+                                             w32_u32 coinit) {
+    (void)reserved;
+    if (coinit & ~0xEu) return W32_E_INVALIDARG; // unknown COINIT bits
+    w32_u32 mode = coinit & 0x2u;                // apartment bit
+    if (w32_com_ref_count > 0) {
+        if (mode != w32_com_mode) return W32_RPC_E_CHANGED_MODE;
+        ++w32_com_ref_count;
+        return W32_S_FALSE;
+    }
+    w32_com_mode = mode;
+    w32_com_ref_count = 1;
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_CoInitialize(void* reserved) {
+    return w32_CoInitializeEx(reserved, 0x2u);
+}
+W32_SHELL_API w32_hresult w32_OleInitialize(void* reserved) {
+    // No OLE drag-and-drop/clipboard yet; the apartment itself is
+    // real, and those APIs fail with E_NOTIMPL below.
+    return w32_CoInitializeEx(reserved, 0x2u);
+}
+W32_SHELL_API void w32_CoUninitialize(void) {
+    if (w32_com_ref_count > 0) --w32_com_ref_count;
+}
+W32_SHELL_API void w32_OleUninitialize(void) { w32_CoUninitialize(); }
+W32_SHELL_API void w32_CoFreeUnusedLibraries(void) {
+    // In-process servers are built into this runtime; nothing to
+    // unload. LockServer counts are still tracked for CoCreateInstance
+    // lifetime rules.
+}
+W32_SHELL_API void* w32_CoTaskMemAlloc(unsigned long size) {
+    // Bump heap: freed at program exit (same model as HeapAlloc).
+    // Contents are uninitialised, as on Windows.
+    if (size > 0x7FFFFFFFul) return (void*)0;
+    return w32_alloc((int)size, 0);
+}
+W32_SHELL_API void* w32_CoTaskMemRealloc(void* ptr, unsigned long size) {
+    if (!ptr) return w32_CoTaskMemAlloc(size);
+    if (size == 0) return (void*)0; // Windows frees and returns NULL
+    void* next = w32_CoTaskMemAlloc(size);
+    if (!next) return (void*)0;
+    int old_size = w32_alloc_size(ptr);
+    int copy = old_size < (int)size ? old_size : (int)size;
+    unsigned char* dst = (unsigned char*)next;
+    const unsigned char* src = (const unsigned char*)ptr;
+    for (int i = 0; i < copy; ++i) dst[i] = src[i];
+    return next;
+}
+W32_SHELL_API void w32_CoTaskMemFree(void* ptr) {
+    (void)ptr; // bump heap, see CoTaskMemAlloc; NULL is accepted
+}
+W32_SHELL_API w32_hresult w32_CoGetMalloc(w32_u32 context, void** malloc_out) {
+    (void)context;
+    if (malloc_out) *malloc_out = (void*)0;
+    return W32_E_NOTIMPL; // use CoTaskMemAlloc/Free
+}
+
+// GUID text conversion. StringFromGUID2 writes "{...}" plus NUL and
+// returns the character count including the NUL (39), or 0 when the
+// buffer is too small -- exactly the Windows contract.
+W32_SHELL_HELPER int w32_shell_hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+W32_SHELL_API int w32_StringFromGUID2(const W32Guid* guid,
+                                      unsigned short* buffer, int cap) {
+    if (!guid || !buffer) return 0;
+    if (cap < 39) return 0;
+    const char* hex = "0123456789ABCDEF";
+    char text[40];
+    int pos = 0;
+    text[pos++] = '{';
+    for (int shift = 28; shift >= 0; shift -= 4)
+        text[pos++] = hex[(guid->data1 >> shift) & 0xF];
+    text[pos++] = '-';
+    for (int shift = 12; shift >= 0; shift -= 4)
+        text[pos++] = hex[(guid->data2 >> shift) & 0xF];
+    text[pos++] = '-';
+    for (int shift = 12; shift >= 0; shift -= 4)
+        text[pos++] = hex[(guid->data3 >> shift) & 0xF];
+    text[pos++] = '-';
+    for (int i = 0; i < 2; ++i) {
+        text[pos++] = hex[(guid->data4[i] >> 4) & 0xF];
+        text[pos++] = hex[guid->data4[i] & 0xF];
+    }
+    text[pos++] = '-';
+    for (int i = 2; i < 8; ++i) {
+        text[pos++] = hex[(guid->data4[i] >> 4) & 0xF];
+        text[pos++] = hex[guid->data4[i] & 0xF];
+    }
+    text[pos++] = '}';
+    text[pos] = '\0';
+    w32_copy_to_wstr(buffer, cap, text);
+    return 39;
+}
+W32_SHELL_HELPER w32_hresult w32_guid_from_wstr(const unsigned short* text,
+                                                W32Guid* guid) {
+    char buf[64];
+    if (!text || !guid) return W32_E_INVALIDARG;
+    w32_copy_wstr(buf, sizeof(buf), text);
+    // Accept "{8-4-4-4-12}" and the same without braces.
+    const char* p = buf;
+    if (*p == '{') ++p;
+    w32_u32 fields[4] = {0, 0, 0, 0};
+    const int widths[4] = {8, 4, 4, 4};
+    for (int f = 0; f < 4; ++f) {
+        for (int i = 0; i < widths[f]; ++i) {
+            int digit = w32_shell_hex_digit(*p++);
+            if (digit < 0) return W32_E_INVALIDARG;
+            fields[f] = (fields[f] << 4) | (w32_u32)digit;
+        }
+        if (*p++ != '-') return W32_E_INVALIDARG;
+    }
+    guid->data1 = fields[0];
+    guid->data2 = (w32_u16)fields[1];
+    guid->data3 = (w32_u16)fields[2];
+    guid->data4[0] = (unsigned char)(fields[3] >> 8);
+    guid->data4[1] = (unsigned char)fields[3];
+    for (int i = 2; i < 8; ++i) {
+        int hi = w32_shell_hex_digit(*p++);
+        int lo = w32_shell_hex_digit(*p++);
+        if (hi < 0 || lo < 0) return W32_E_INVALIDARG;
+        guid->data4[i] = (unsigned char)((hi << 4) | lo);
+    }
+    if (buf[0] == '{' && *p != '}') return W32_E_INVALIDARG;
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_CLSIDFromString(const unsigned short* text,
+                                              W32Guid* clsid) {
+    return w32_guid_from_wstr(text, clsid);
+}
+W32_SHELL_API w32_hresult w32_IIDFromString(const unsigned short* text,
+                                            W32Guid* iid) {
+    return w32_guid_from_wstr(text, iid);
+}
+W32_SHELL_API w32_hresult w32_StringFromCLSID(const W32Guid* clsid,
+                                              unsigned short** text) {
+    if (!clsid || !text) return W32_E_POINTER;
+    *text = (unsigned short*)w32_CoTaskMemAlloc(39 * 2);
+    if (!*text) return W32_E_OUTOFMEMORY;
+    w32_StringFromGUID2(clsid, *text, 39);
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_StringFromIID(const W32Guid* iid,
+                                            unsigned short** text) {
+    return w32_StringFromCLSID(iid, text);
+}
+W32_SHELL_API w32_hresult w32_CLSIDFromProgID(const unsigned short* prog_id,
+                                              W32Guid* clsid) {
+    (void)prog_id;
+    if (clsid) w32_shell_zero(clsid, (int)sizeof(*clsid));
+    // No ProgID registrations exist (the registry below is seeded
+    // without class registrations), so this is the honest answer a
+    // Windows machine without that ProgID would give.
+    return W32_REGDB_E_CLASSNOTREG;
+}
+W32_SHELL_API w32_hresult w32_ProgIDFromCLSID(const W32Guid* clsid,
+                                              unsigned short** prog_id) {
+    (void)clsid;
+    if (prog_id) *prog_id = (unsigned short*)0;
+    return W32_REGDB_E_CLASSNOTREG;
+}
+
+// ---- COM objects: shell folder + enumerator ---------------------------
+// Vtable layout is the Windows ABI: the object's first word points
+// to an array of ms_abi function pointers, IUnknown slots first
+// (QueryInterface, AddRef, Release), then the interface's own
+// methods in declaration order.
+typedef w32_hresult (*W32ComQueryInterfaceFn)(void*, const W32Guid*,
+                                              void**) __attribute__((ms_abi));
+typedef w32_u32 (*W32ComRefFn)(void*) __attribute__((ms_abi));
+typedef w32_hresult (*W32ComCreateInstanceFn)(void*, void*,
+                                              const W32Guid*, void**)
+    __attribute__((ms_abi));
+
+struct W32ShellFolder {
+    void** vtbl;
+    int ref_count;
+    int is_desktop;
+    char winpath[260]; // directory this folder represents
+};
+struct W32EnumIdList {
+    void** vtbl;
+    int ref_count;
+    int index;      // next sagami_readdir index
+    w32_u32 flags;  // SHCONTF_*
+    char winpath[260];
+};
+static void* w32_shell_folder_vtbl[13] __attribute__((used));
+static void* w32_enum_id_list_vtbl[7] __attribute__((used));
+static void w32_shell_init_vtbls(void);
+
+W32_SHELL_HELPER struct W32ShellFolder* w32_shell_folder_new(
+    const char* winpath, int is_desktop) {
+    w32_shell_init_vtbls();
+    struct W32ShellFolder* folder =
+        (struct W32ShellFolder*)w32_alloc((int)sizeof(*folder), 1);
+    if (!folder) return (struct W32ShellFolder*)0;
+    folder->vtbl = w32_shell_folder_vtbl;
+    folder->ref_count = 1;
+    folder->is_desktop = is_desktop;
+    w32_copy_str(folder->winpath, sizeof(folder->winpath), winpath);
+    return folder;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_folder_query_interface(void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_shell_folder)) {
+        struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+        ++folder->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_folder_add_ref(void* self) {
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    return (w32_u32)++folder->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_folder_release(void* self) {
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    int refs = --folder->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0; // bump heap: memory reclaimed at exit
+}
+// IShellFolder::ParseDisplayName(hwnd, pbc, pszDisplayName,
+//   pchEaten, ppidl, pdwAttributes)
+static W32_API __attribute__((used)) w32_hresult w32_folder_parse(
+    void* self, void* hwnd, void* bind_ctx,
+    const unsigned short* display_name, w32_u32* eaten, void** pidl,
+    w32_u32* attributes) {
+    (void)hwnd; (void)bind_ctx;
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!display_name || !pidl) return W32_E_INVALIDARG;
+    *pidl = (void*)0;
+    char name[260];
+    w32_copy_wstr(name, sizeof(name), display_name);
+    char full[260];
+    if (w32_shell_is_absolute_winpath(name)) {
+        w32_copy_str(full, sizeof(full), name);
+    } else {
+        w32_shell_join(full, sizeof(full), folder->winpath, name);
+    }
+    w32_shell_normalise(full);
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(full, &is_dir)) {
+        // Windows fails the parse for a name that does not exist.
+        return W32_HRESULT_FROM_WIN32(2); // ERROR_FILE_NOT_FOUND
+    }
+    *pidl = w32_pidl_from_winpath(full);
+    if (!*pidl) return W32_E_OUTOFMEMORY;
+    if (eaten) *eaten = (w32_u32)w32_wstrlen(display_name);
+    if (attributes && *attributes) {
+        w32_u32 computed = 0x40000000u; // SFGAO_FILESYSTEM
+        if (is_dir) computed |= 0x20000000u; // SFGAO_FOLDER
+        *attributes &= computed;
+    }
+    return W32_S_OK;
+}
+// IShellFolder::EnumObjects(hwnd, grfFlags, ppenumIDList)
+static W32_API __attribute__((used)) w32_hresult w32_folder_enum(
+    void* self, void* hwnd, w32_u32 flags, void** enum_out) {
+    (void)hwnd;
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!enum_out) return W32_E_POINTER;
+    *enum_out = (void*)0;
+    // SHCONTF_FOLDERS 0x20, SHCONTF_NONFOLDERS 0x40.
+    if (!(flags & 0x60u)) return W32_E_INVALIDARG;
+    w32_shell_init_vtbls();
+    struct W32EnumIdList* enumerator =
+        (struct W32EnumIdList*)w32_alloc((int)sizeof(*enumerator), 1);
+    if (!enumerator) return W32_E_OUTOFMEMORY;
+    enumerator->vtbl = w32_enum_id_list_vtbl;
+    enumerator->ref_count = 1;
+    enumerator->index = 0;
+    enumerator->flags = flags;
+    w32_copy_str(enumerator->winpath, sizeof(enumerator->winpath),
+                 folder->winpath);
+    *enum_out = enumerator;
+    return W32_S_OK;
+}
+// IShellFolder::BindToObject(pidl, pbc, riid, ppv)
+static W32_API __attribute__((used)) w32_hresult w32_folder_bind(
+    void* self, const void* pidl, void* bind_ctx, const W32Guid* iid,
+    void** out) {
+    (void)bind_ctx;
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!w32_pidl_valid(pidl)) return W32_E_INVALIDARG;
+    if (!w32_guid_equal(iid, &w32_iid_shell_folder) &&
+        !w32_guid_equal(iid, &w32_iid_unknown))
+        return W32_E_NOINTERFACE;
+    char child[260];
+    if (!w32_pidl_to_winpath(pidl, child, sizeof(child)))
+        return W32_E_INVALIDARG;
+    char full[260];
+    if (w32_pidl_is_absolute(pidl)) {
+        w32_copy_str(full, sizeof(full), child);
+    } else {
+        w32_shell_join(full, sizeof(full), folder->winpath, child);
+    }
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(full, &is_dir) || !is_dir)
+        return W32_HRESULT_FROM_WIN32(2);
+    struct W32ShellFolder* bound = w32_shell_folder_new(full, 0);
+    if (!bound) return W32_E_OUTOFMEMORY;
+    *out = bound;
+    return W32_S_OK;
+}
+// Unimplemented IShellFolder slots, each with its exact Windows
+// arity so no argument register is read that the caller never set.
+static W32_API __attribute__((used)) w32_hresult w32_folder_bind_storage(
+    void* self, const void* pidl, void* bind_ctx, const W32Guid* iid,
+    void** out) {
+    (void)self; (void)pidl; (void)bind_ctx; (void)iid;
+    if (out) *out = (void*)0;
+    return W32_E_NOTIMPL;
+}
+static W32_API __attribute__((used)) w32_hresult w32_folder_create_view(
+    void* self, void* hwnd, const W32Guid* iid, void** out) {
+    (void)self; (void)hwnd; (void)iid;
+    if (out) *out = (void*)0;
+    return W32_E_NOTIMPL; // no IShellView yet
+}
+static W32_API __attribute__((used)) w32_hresult w32_folder_get_ui_object(
+    void* self, void* hwnd, w32_u32 count, const void** pidls,
+    const W32Guid* iid, w32_u32* reserved, void** out) {
+    (void)self; (void)hwnd; (void)count; (void)pidls; (void)iid;
+    (void)reserved;
+    if (out) *out = (void*)0;
+    return W32_E_NOTIMPL; // no IContextMenu/IExtractIcon yet
+}
+// IShellFolder::CompareIDs(lParam, pidl1, pidl2): the signed result
+// lives in the low word of the HRESULT, as on Windows.
+static W32_API __attribute__((used)) w32_hresult w32_folder_compare(
+    void* self, unsigned long lparam, const void* pidl1,
+    const void* pidl2) {
+    (void)self; (void)lparam;
+    char a[260], b[260];
+    if (!w32_pidl_to_winpath(pidl1, a, sizeof(a)) ||
+        !w32_pidl_to_winpath(pidl2, b, sizeof(b)))
+        return W32_E_INVALIDARG;
+    int i = 0;
+    while (a[i] && b[i]) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return (w32_hresult)(short)(ca < cb ? -1 : 1);
+        ++i;
+    }
+    if (a[i] == b[i]) return W32_S_OK;
+    return (w32_hresult)(short)(a[i] ? 1 : -1);
+}
+// IShellFolder::GetAttributesOf(cidl, apidl, rgfInOut)
+static W32_API __attribute__((used)) w32_hresult w32_folder_attributes(
+    void* self, w32_u32 count, const void** pidls, w32_u32* in_out) {
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!in_out) return W32_E_POINTER;
+    w32_u32 common = 0xFFFFFFFFu;
+    for (w32_u32 i = 0; i < count; ++i) {
+        char child[260], full[260];
+        if (!w32_pidl_to_winpath(pidls[i], child, sizeof(child)))
+            return W32_E_INVALIDARG;
+        if (w32_pidl_is_absolute(pidls[i])) {
+            w32_copy_str(full, sizeof(full), child);
+        } else {
+            w32_shell_join(full, sizeof(full), folder->winpath, child);
+        }
+        int is_dir = 0;
+        if (!w32_shell_stat_winpath(full, &is_dir))
+            return W32_HRESULT_FROM_WIN32(2);
+        // SFGAO_CANCOPY|CANMOVE|CANRENAME|CANDELETE|FILESYSTEM,
+        // plus FOLDER|STORAGE|DROPTARGET for directories.
+        w32_u32 attrs = 0x40000000u | 0x1u | 0x2u | 0x10u | 0x20u;
+        if (is_dir) attrs |= 0x20000000u | 0x8u | 0x100u;
+        common &= attrs;
+    }
+    if (count == 0) common = 0x40000000u | 0x20000000u;
+    *in_out = *in_out ? (*in_out & common) : common;
+    return W32_S_OK;
+}
+// STRRET: { UINT uType; union { LPWSTR pOleStr; UINT uOffset;
+// char cStr[260]; } } -- 272 bytes on x64.
+struct W32StrRet {
+    w32_u32 type; // STRRET_WSTR = 0
+    w32_u32 reserved;
+    union {
+        unsigned short* wide;
+        char cstr[260];
+    } value;
+};
+// IShellFolder::GetDisplayNameOf(pidl, uFlags, pName)
+static W32_API __attribute__((used)) w32_hresult w32_folder_display_name(
+    void* self, const void* pidl, w32_u32 flags,
+    struct W32StrRet* name) {
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!name) return W32_E_POINTER;
+    char child[260], full[260];
+    if (!w32_pidl_to_winpath(pidl, child, sizeof(child)))
+        return W32_E_INVALIDARG;
+    if (w32_pidl_is_absolute(pidl)) {
+        w32_copy_str(full, sizeof(full), child);
+    } else {
+        w32_shell_join(full, sizeof(full), folder->winpath, child);
+    }
+    // SHGDN_FORPARSING 0x8000: full path; otherwise the leaf name
+    // (a drive root keeps "C:\", the desktop its folder name).
+    const char* shown = (flags & 0x8000u) ? full
+                        : w32_strlen(full) <= 3
+                            ? full
+                            : w32_shell_basename(full);
+    name->type = 0; // STRRET_WSTR, caller CoTaskMemFrees
+    name->value.wide = w32_shell_dup_wstr(shown);
+    if (!name->value.wide) return W32_E_OUTOFMEMORY;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_folder_set_name(
+    void* self, void* hwnd, const void* pidl,
+    const unsigned short* name, w32_u32 flags, void** pidl_out) {
+    (void)self; (void)hwnd; (void)pidl; (void)name; (void)flags;
+    if (pidl_out) *pidl_out = (void*)0;
+    return W32_E_NOTIMPL; // rename through the folder is not wired yet
+}
+
+// IEnumIDList: Next / Skip / Reset / Clone after IUnknown.
+static W32_API __attribute__((used)) w32_hresult w32_enum_query_interface(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_enum_id_list)) {
+        struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+        ++e->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32 w32_enum_add_ref(void* self) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    return (w32_u32)++e->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32 w32_enum_release(void* self) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    int refs = --e->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+W32_SHELL_HELPER int w32_enum_next_one(struct W32EnumIdList* e,
+                                       void** pidl_out) {
+    char mapped[256];
+    w32_map_path(e->winpath, mapped, sizeof(mapped));
+    for (;;) {
+        struct sagami_dir_entry entry;
+        if (sagami_readdir(mapped, e->index, &entry) < 0) return 0;
+        ++e->index;
+        int is_dir = entry.type == 2;
+        if (is_dir && !(e->flags & 0x20u)) continue;  // SHCONTF_FOLDERS
+        if (!is_dir && !(e->flags & 0x40u)) continue; // SHCONTF_NONFOLDERS
+        *pidl_out = w32_pidl_relative(entry.name, is_dir);
+        return *pidl_out != (void*)0;
+    }
+}
+static W32_API __attribute__((used)) w32_hresult w32_enum_next(
+    void* self, w32_u32 count, void** pidls, w32_u32* fetched) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    if (!pidls) return W32_E_POINTER;
+    if (count > 1 && !fetched) return W32_E_INVALIDARG;
+    w32_u32 got = 0;
+    while (got < count && w32_enum_next_one(e, &pidls[got])) ++got;
+    if (fetched) *fetched = got;
+    return got == count ? W32_S_OK : W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult w32_enum_skip(
+    void* self, w32_u32 count) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    for (w32_u32 i = 0; i < count; ++i) {
+        void* pidl = (void*)0;
+        if (!w32_enum_next_one(e, &pidl)) return W32_S_FALSE;
+    }
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_enum_reset(void* self) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    e->index = 0;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_enum_clone(
+    void* self, void** out) {
+    struct W32EnumIdList* e = (struct W32EnumIdList*)self;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    w32_shell_init_vtbls();
+    struct W32EnumIdList* copy =
+        (struct W32EnumIdList*)w32_alloc((int)sizeof(*copy), 1);
+    if (!copy) return W32_E_OUTOFMEMORY;
+    *copy = *e;
+    copy->ref_count = 1;
+    *out = copy;
+    return W32_S_OK;
+}
+static void w32_shell_init_vtbls(void) {
+    if (w32_shell_folder_vtbl[0]) return;
+    // IShellFolder slot order (shobjidl): IUnknown x3, then
+    // ParseDisplayName, EnumObjects, BindToObject, BindToStorage,
+    // CompareIDs, CreateViewObject, GetAttributesOf, GetUIObjectOf,
+    // GetDisplayNameOf, SetNameOf.
+    w32_shell_folder_vtbl[0] = (void*)w32_folder_query_interface;
+    w32_shell_folder_vtbl[1] = (void*)w32_folder_add_ref;
+    w32_shell_folder_vtbl[2] = (void*)w32_folder_release;
+    w32_shell_folder_vtbl[3] = (void*)w32_folder_parse;
+    w32_shell_folder_vtbl[4] = (void*)w32_folder_enum;
+    w32_shell_folder_vtbl[5] = (void*)w32_folder_bind;
+    w32_shell_folder_vtbl[6] = (void*)w32_folder_bind_storage;
+    w32_shell_folder_vtbl[7] = (void*)w32_folder_compare;
+    w32_shell_folder_vtbl[8] = (void*)w32_folder_create_view;
+    w32_shell_folder_vtbl[9] = (void*)w32_folder_attributes;
+    w32_shell_folder_vtbl[10] = (void*)w32_folder_get_ui_object;
+    w32_shell_folder_vtbl[11] = (void*)w32_folder_display_name;
+    w32_shell_folder_vtbl[12] = (void*)w32_folder_set_name;
+    w32_enum_id_list_vtbl[0] = (void*)w32_enum_query_interface;
+    w32_enum_id_list_vtbl[1] = (void*)w32_enum_add_ref;
+    w32_enum_id_list_vtbl[2] = (void*)w32_enum_release;
+    w32_enum_id_list_vtbl[3] = (void*)w32_enum_next;
+    w32_enum_id_list_vtbl[4] = (void*)w32_enum_skip;
+    w32_enum_id_list_vtbl[5] = (void*)w32_enum_reset;
+    w32_enum_id_list_vtbl[6] = (void*)w32_enum_clone;
+}
+
+// ---- class factories and CoCreateInstance -----------------------------
+// Built-in registered classes: CLSID_ShellDesktop only, for now.
+// Anything else is REGDB_E_CLASSNOTREG, exactly like a Windows
+// machine where the class is not registered -- in particular
+// CLSID_ShellLink and Shell.Application are NOT faked; they arrive
+// with IShellLinkW/IDispatch in a later phase.
+struct W32ClassFactory {
+    void** vtbl;
+    int ref_count;
+    W32Guid clsid;
+};
+static void* w32_class_factory_vtbl[5] __attribute__((used));
+static void w32_class_factory_init_vtbl(void);
+
+// Classes registered at run time with CoRegisterClassObject.
+#define W32_MAX_EXTERNAL_CLASSES 8
+struct W32ExternalClass {
+    int used;
+    W32Guid clsid;
+    void* factory; // IClassFactory* owned by the registrant
+    w32_u32 cookie;
+};
+static struct W32ExternalClass w32_external_classes[W32_MAX_EXTERNAL_CLASSES]
+    __attribute__((used));
+static w32_u32 w32_next_class_cookie __attribute__((used)) = 1;
+
+W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
+    const W32Guid* clsid, void* outer, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!clsid || !iid) return W32_E_POINTER;
+    if (outer) return W32_CLASS_E_NOAGGREGATION;
+    // Run-time registrations first, like the running object table
+    // would win over the registry on Windows.
+    for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i) {
+        if (!w32_external_classes[i].used) continue;
+        if (!w32_guid_equal(clsid, &w32_external_classes[i].clsid))
+            continue;
+        void* factory = w32_external_classes[i].factory;
+        void** vtbl = *(void***)factory;
+        W32ComCreateInstanceFn create =
+            (W32ComCreateInstanceFn)vtbl[3]; // IClassFactory::CreateInstance
+        return create(factory, outer, iid, out);
+    }
+    if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) {
+        if (!w32_guid_equal(iid, &w32_iid_shell_folder) &&
+            !w32_guid_equal(iid, &w32_iid_unknown))
+            return W32_E_NOINTERFACE;
+        struct W32ShellFolder* folder = w32_shell_folder_new(
+            "C:\\Users\\user\\Desktop", 1);
+        if (!folder) return W32_E_OUTOFMEMORY;
+        *out = folder;
+        return W32_S_OK;
+    }
+    return W32_REGDB_E_CLASSNOTREG;
+}
+static W32_API __attribute__((used)) w32_hresult w32_factory_query_interface(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_class_factory)) {
+        struct W32ClassFactory* factory = (struct W32ClassFactory*)self;
+        ++factory->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32 w32_factory_add_ref(void* self) {
+    struct W32ClassFactory* factory = (struct W32ClassFactory*)self;
+    return (w32_u32)++factory->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32 w32_factory_release(void* self) {
+    struct W32ClassFactory* factory = (struct W32ClassFactory*)self;
+    int refs = --factory->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult w32_factory_create_instance(
+    void* self, void* outer, const W32Guid* iid, void** out) {
+    struct W32ClassFactory* factory = (struct W32ClassFactory*)self;
+    return w32_shell_create_instance(&factory->clsid, outer, iid, out);
+}
+static W32_API __attribute__((used)) w32_hresult w32_factory_lock_server(
+    void* self, int lock) {
+    (void)self;
+    if (lock) ++w32_com_lock_count;
+    else if (w32_com_lock_count > 0) --w32_com_lock_count;
+    return W32_S_OK;
+}
+static void w32_class_factory_init_vtbl(void) {
+    if (w32_class_factory_vtbl[0]) return;
+    // IClassFactory: IUnknown x3, CreateInstance, LockServer.
+    w32_class_factory_vtbl[0] = (void*)w32_factory_query_interface;
+    w32_class_factory_vtbl[1] = (void*)w32_factory_add_ref;
+    w32_class_factory_vtbl[2] = (void*)w32_factory_release;
+    w32_class_factory_vtbl[3] = (void*)w32_factory_create_instance;
+    w32_class_factory_vtbl[4] = (void*)w32_factory_lock_server;
+}
+W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
+    if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
+    for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
+        if (w32_external_classes[i].used &&
+            w32_guid_equal(clsid, &w32_external_classes[i].clsid))
+            return 1;
+    return 0;
+}
+// CLSCTX: INPROC_SERVER 0x1, INPROC_HANDLER 0x2, LOCAL_SERVER 0x4,
+// REMOTE_SERVER 0x10, ALL 0x17. Only in-process classes exist here.
+W32_SHELL_HELPER w32_hresult w32_shell_check_context(w32_u32 context) {
+    if (context & 0x3u) return W32_S_OK;
+    return W32_REGDB_E_CLASSNOTREG;
+}
+W32_SHELL_API w32_hresult w32_CoGetClassObject(const W32Guid* clsid,
+                                               w32_u32 context,
+                                               void* server_info,
+                                               const W32Guid* iid,
+                                               void** out) {
+    (void)server_info;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!clsid || !iid) return W32_E_POINTER;
+    if (w32_com_ref_count == 0) return W32_CO_E_NOTINITIALIZED;
+    if (!w32_shell_class_registered(clsid))
+        return W32_REGDB_E_CLASSNOTREG;
+    w32_hresult hr = w32_shell_check_context(context);
+    if (hr != W32_S_OK) return hr;
+    if (!w32_guid_equal(iid, &w32_iid_class_factory) &&
+        !w32_guid_equal(iid, &w32_iid_unknown))
+        return W32_E_NOINTERFACE;
+    w32_class_factory_init_vtbl();
+    struct W32ClassFactory* factory =
+        (struct W32ClassFactory*)w32_alloc((int)sizeof(*factory), 1);
+    if (!factory) return W32_E_OUTOFMEMORY;
+    factory->vtbl = w32_class_factory_vtbl;
+    factory->ref_count = 1;
+    factory->clsid = *clsid;
+    *out = factory;
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_CoCreateInstance(const W32Guid* clsid,
+                                               void* outer,
+                                               w32_u32 context,
+                                               const W32Guid* iid,
+                                               void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!clsid || !iid) return W32_E_POINTER;
+    if (w32_com_ref_count == 0) return W32_CO_E_NOTINITIALIZED;
+    if (outer) return W32_CLASS_E_NOAGGREGATION;
+    if (!w32_shell_class_registered(clsid))
+        return W32_REGDB_E_CLASSNOTREG;
+    w32_hresult hr = w32_shell_check_context(context);
+    if (hr != W32_S_OK) return hr;
+    return w32_shell_create_instance(clsid, outer, iid, out);
+}
+W32_SHELL_API w32_hresult w32_CoCreateInstanceEx(
+    const W32Guid* clsid, void* outer, w32_u32 context,
+    void* server_info, w32_u32 count, void* results) {
+    (void)clsid; (void)outer; (void)context; (void)server_info;
+    (void)count; (void)results;
+    return W32_E_NOTIMPL; // MULTI_QI form; use CoCreateInstance
+}
+W32_SHELL_API w32_hresult w32_CoRegisterClassObject(
+    const W32Guid* clsid, void* factory, w32_u32 context, w32_u32 flags,
+    w32_u32* cookie) {
+    (void)context; (void)flags;
+    if (!clsid || !factory || !cookie) return W32_E_POINTER;
+    *cookie = 0;
+    if (w32_com_ref_count == 0) return W32_CO_E_NOTINITIALIZED;
+    for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i) {
+        if (w32_external_classes[i].used) continue;
+        w32_external_classes[i].used = 1;
+        w32_external_classes[i].clsid = *clsid;
+        w32_external_classes[i].factory = factory;
+        w32_external_classes[i].cookie = w32_next_class_cookie++;
+        *cookie = w32_external_classes[i].cookie;
+        // The registrant keeps ownership; COM AddRefs the factory.
+        void** vtbl = *(void***)factory;
+        ((W32ComRefFn)vtbl[1])(factory); // AddRef
+        return W32_S_OK;
+    }
+    return W32_E_OUTOFMEMORY;
+}
+W32_SHELL_API w32_hresult w32_CoRevokeClassObject(w32_u32 cookie) {
+    for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i) {
+        if (!w32_external_classes[i].used ||
+            w32_external_classes[i].cookie != cookie)
+            continue;
+        void* factory = w32_external_classes[i].factory;
+        w32_external_classes[i].used = 0;
+        void** vtbl = *(void***)factory;
+        ((W32ComRefFn)vtbl[2])(factory); // Release
+        return W32_S_OK;
+    }
+    return W32_E_INVALIDARG;
+}
+// OLE drag-and-drop / clipboard: no OLE data path yet.
+W32_SHELL_API w32_hresult w32_RegisterDragDrop(void* hwnd, void* target) {
+    (void)hwnd; (void)target;
+    return W32_E_NOTIMPL;
+}
+W32_SHELL_API w32_hresult w32_RevokeDragDrop(void* hwnd) {
+    (void)hwnd;
+    return W32_E_NOTIMPL;
+}
+W32_SHELL_API w32_hresult w32_DoDragDrop(void* data, void* source,
+                                         w32_u32 effects, w32_u32* effect) {
+    (void)data; (void)source; (void)effects;
+    if (effect) *effect = 0; // DROPEFFECT_NONE
+    return W32_E_NOTIMPL;
+}
+W32_SHELL_API w32_hresult w32_OleSetClipboard(void* data) {
+    (void)data;
+    return W32_E_NOTIMPL;
+}
+W32_SHELL_API w32_hresult w32_OleGetClipboard(void** data) {
+    if (data) *data = (void*)0;
+    return W32_E_NOTIMPL;
+}
+W32_SHELL_API w32_hresult w32_OleIsCurrentClipboard(void* data) {
+    (void)data;
+    return W32_S_FALSE; // nothing was ever placed on the clipboard
+}
+
+// ---- Shell API (shell32) ----------------------------------------------
+W32_SHELL_API w32_hresult w32_SHGetKnownFolderPath(const W32Guid* folder_id,
+                                                   w32_u32 flags,
+                                                   void* token,
+                                                   unsigned short** path) {
+    (void)token;
+    if (!path) return W32_E_POINTER;
+    *path = (unsigned short*)0;
+    if (!folder_id) return W32_E_POINTER;
+    const char* known = w32_known_folder_path(folder_id);
+    if (!known) return W32_E_INVALIDARG; // unknown FOLDERID
+    if (flags & 0x8000u) { // KF_FLAG_CREATE
+        if (!w32_shell_create_dirs(known))
+            return W32_HRESULT_FROM_WIN32(3); // ERROR_PATH_NOT_FOUND
+    }
+    *path = w32_shell_dup_wstr(known); // caller CoTaskMemFrees
+    if (!*path) return W32_E_OUTOFMEMORY;
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_SHGetKnownFolderIDList(const W32Guid* folder_id,
+                                                     w32_u32 flags,
+                                                     void* token,
+                                                     void** pidl) {
+    (void)token;
+    if (!pidl) return W32_E_POINTER;
+    *pidl = (void*)0;
+    if (!folder_id) return W32_E_POINTER;
+    const char* known = w32_known_folder_path(folder_id);
+    if (!known) return W32_E_INVALIDARG;
+    if (flags & 0x8000u) w32_shell_create_dirs(known);
+    *pidl = w32_pidl_from_winpath(known);
+    return *pidl ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+// SHGetFolderPathW/A: pszPath is a MAX_PATH (260) buffer.
+W32_SHELL_API w32_hresult w32_SHGetFolderPathW(void* hwnd, int csidl,
+                                               void* token, w32_u32 flags,
+                                               unsigned short* path) {
+    (void)hwnd; (void)token; (void)flags;
+    if (!path) return W32_E_POINTER;
+    path[0] = 0;
+    const char* known = w32_csidl_path(csidl);
+    if (!known) return W32_E_INVALIDARG;
+    if (csidl & 0x8000) { // CSIDL_FLAG_CREATE
+        if (!w32_shell_create_dirs(known))
+            return W32_HRESULT_FROM_WIN32(3);
+    }
+    w32_copy_to_wstr(path, 260, known);
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_SHGetFolderPathA(void* hwnd, int csidl,
+                                               void* token, w32_u32 flags,
+                                               char* path) {
+    (void)hwnd; (void)token; (void)flags;
+    if (!path) return W32_E_POINTER;
+    path[0] = '\0';
+    const char* known = w32_csidl_path(csidl);
+    if (!known) return W32_E_INVALIDARG;
+    if (csidl & 0x8000) {
+        if (!w32_shell_create_dirs(known))
+            return W32_HRESULT_FROM_WIN32(3);
+    }
+    w32_copy_str(path, 260, known);
+    return W32_S_OK;
+}
+W32_SHELL_API int w32_SHGetSpecialFolderPathW(void* hwnd,
+                                              unsigned short* path,
+                                              int csidl, int create) {
+    if (!path) return 0;
+    const char* known = w32_csidl_path(csidl);
+    if (!known) {
+        path[0] = 0;
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if (create) w32_shell_create_dirs(known);
+    (void)hwnd;
+    w32_copy_to_wstr(path, 260, known);
+    return 1;
+}
+W32_SHELL_API int w32_SHGetSpecialFolderPathA(void* hwnd, char* path,
+                                              int csidl, int create) {
+    if (!path) return 0;
+    const char* known = w32_csidl_path(csidl);
+    if (!known) {
+        path[0] = '\0';
+        w32_last_error = 87;
+        return 0;
+    }
+    if (create) w32_shell_create_dirs(known);
+    (void)hwnd;
+    w32_copy_str(path, 260, known);
+    return 1;
+}
+W32_SHELL_API w32_hresult w32_SHGetSpecialFolderLocation(void* hwnd,
+                                                         int csidl,
+                                                         void** pidl) {
+    (void)hwnd;
+    if (!pidl) return W32_E_POINTER;
+    *pidl = (void*)0;
+    if ((csidl & 0xFF) == 0x00) { // CSIDL_DESKTOP: virtual desktop
+        *pidl = w32_pidl_desktop();
+        return *pidl ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    const char* known = w32_csidl_path(csidl);
+    if (!known) return W32_E_INVALIDARG;
+    if (csidl & 0x8000) w32_shell_create_dirs(known);
+    *pidl = w32_pidl_from_winpath(known);
+    return *pidl ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_SHELL_API w32_hresult w32_SHGetDesktopFolder(void** folder) {
+    if (!folder) return W32_E_POINTER;
+    *folder = (void*)0;
+    // Works without CoInitializeEx on Windows (shell32 creates it
+    // directly), so no apartment check here.
+    struct W32ShellFolder* desktop =
+        w32_shell_folder_new("C:\\Users\\user\\Desktop", 1);
+    if (!desktop) return W32_E_OUTOFMEMORY;
+    *folder = desktop;
+    return W32_S_OK;
+}
+W32_SHELL_API w32_hresult w32_SHParseDisplayName(
+    const unsigned short* name, void* bind_ctx, void** pidl,
+    w32_u32 attributes_in, w32_u32* attributes_out) {
+    (void)bind_ctx;
+    if (!name || !pidl) return W32_E_POINTER;
+    *pidl = (void*)0;
+    char path[260];
+    w32_copy_wstr(path, sizeof(path), name);
+    if (!w32_shell_is_absolute_winpath(path)) {
+        // Relative names resolve against the desktop, as the shell
+        // namespace root does for a bare display name.
+        char full[260];
+        w32_shell_join(full, sizeof(full), "C:\\Users\\user\\Desktop",
+                       path);
+        w32_copy_str(path, sizeof(path), full);
+    }
+    w32_shell_normalise(path);
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(path, &is_dir))
+        return W32_HRESULT_FROM_WIN32(2);
+    *pidl = w32_pidl_from_winpath(path);
+    if (!*pidl) return W32_E_OUTOFMEMORY;
+    if (attributes_out) {
+        w32_u32 computed = 0x40000000u;
+        if (is_dir) computed |= 0x20000000u;
+        *attributes_out = attributes_in ? (attributes_in & computed)
+                                        : computed;
+    }
+    return W32_S_OK;
+}
+// IL* PIDL helpers. ILFree is CoTaskMemFree for these allocations.
+W32_SHELL_API void w32_ILFree(void* pidl) { w32_CoTaskMemFree(pidl); }
+W32_SHELL_API void* w32_ILClone(const void* pidl) {
+    if (!w32_pidl_valid(pidl)) return (void*)0;
+    int size = w32_pidl_size(pidl);
+    unsigned char* copy = (unsigned char*)w32_alloc(size, 0);
+    if (!copy) return (void*)0;
+    const unsigned char* src = (const unsigned char*)pidl;
+    for (int i = 0; i < size; ++i) copy[i] = src[i];
+    return copy;
+}
+W32_SHELL_API void* w32_ILCombine(const void* parent, const void* child) {
+    if (!parent) return w32_ILClone(child);
+    if (!child) return w32_ILClone(parent);
+    if (!w32_pidl_valid(parent) || !w32_pidl_valid(child))
+        return (void*)0;
+    int parent_size = w32_pidl_size(parent) - 2; // drop terminator
+    int child_size = w32_pidl_size(child);
+    unsigned char* out =
+        (unsigned char*)w32_alloc(parent_size + child_size, 0);
+    if (!out) return (void*)0;
+    const unsigned char* a = (const unsigned char*)parent;
+    const unsigned char* b = (const unsigned char*)child;
+    for (int i = 0; i < parent_size; ++i) out[i] = a[i];
+    for (int i = 0; i < child_size; ++i) out[parent_size + i] = b[i];
+    return out;
+}
+W32_SHELL_API w32_u32 w32_ILGetSize(const void* pidl) {
+    return (w32_u32)w32_pidl_size(pidl);
+}
+W32_SHELL_API int w32_ILIsEqual(const void* pidl1, const void* pidl2) {
+    char a[260], b[260];
+    if (!w32_pidl_to_winpath(pidl1, a, sizeof(a)) ||
+        !w32_pidl_to_winpath(pidl2, b, sizeof(b)))
+        return 0;
+    return w32_streq_ci(a, b);
+}
+W32_SHELL_API int w32_ILIsParent(const void* parent, const void* child,
+                                 int immediate) {
+    char a[260], b[260];
+    if (!w32_pidl_to_winpath(parent, a, sizeof(a)) ||
+        !w32_pidl_to_winpath(child, b, sizeof(b)))
+        return 0;
+    int len = w32_strlen(a);
+    if (len == 0) return 0;
+    for (int i = 0; i < len; ++i) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    if (b[len] != '\\' && !(len > 0 && a[len - 1] == '\\')) return 0;
+    if (!immediate) return 1;
+    const char* rest = b + len + (b[len] == '\\' ? 1 : 0);
+    for (int i = 0; rest[i]; ++i)
+        if (rest[i] == '\\') return 0;
+    return rest[0] != '\0';
+}
+W32_SHELL_API void* w32_ILFindLastID(const void* pidl) {
+    if (!w32_pidl_valid(pidl)) return (void*)0;
+    const unsigned char* p = (const unsigned char*)pidl;
+    const unsigned char* last = p;
+    while (w32_pidl_item_size(p) != 0) {
+        last = p;
+        p += w32_pidl_item_size(p);
+    }
+    return (void*)last;
+}
+W32_SHELL_API int w32_ILRemoveLastID(void* pidl) {
+    if (!w32_pidl_valid(pidl)) return 0;
+    unsigned char* p = (unsigned char*)pidl;
+    unsigned char* last = p;
+    int count = 0;
+    while (w32_pidl_item_size(p) != 0) {
+        last = p;
+        p += w32_pidl_item_size(p);
+        ++count;
+    }
+    if (count <= 1) return 0; // Windows keeps a single-item PIDL
+    last[0] = 0;
+    last[1] = 0;
+    return 1;
+}
+W32_SHELL_API void* w32_ILCreateFromPathW(const unsigned short* path) {
+    if (!path) return (void*)0;
+    char narrow[260];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    if (!w32_shell_is_absolute_winpath(narrow)) {
+        char full[260];
+        w32_shell_join(full, sizeof(full), "C:\\Users\\user\\Desktop",
+                       narrow);
+        w32_copy_str(narrow, sizeof(narrow), full);
+    }
+    return w32_pidl_from_winpath(narrow);
+}
+W32_SHELL_API void* w32_ILCreateFromPathA(const char* path) {
+    if (!path) return (void*)0;
+    char narrow[260];
+    w32_copy_str(narrow, sizeof(narrow), path);
+    if (!w32_shell_is_absolute_winpath(narrow)) {
+        char full[260];
+        w32_shell_join(full, sizeof(full), "C:\\Users\\user\\Desktop",
+                       narrow);
+        w32_copy_str(narrow, sizeof(narrow), full);
+    }
+    return w32_pidl_from_winpath(narrow);
+}
+W32_SHELL_API int w32_SHGetPathFromIDListW(const void* pidl,
+                                           unsigned short* path) {
+    if (!path) return 0;
+    path[0] = 0;
+    char narrow[260];
+    if (!w32_pidl_to_winpath(pidl, narrow, sizeof(narrow))) return 0;
+    w32_copy_to_wstr(path, 260, narrow);
+    return 1;
+}
+W32_SHELL_API int w32_SHGetPathFromIDListA(const void* pidl, char* path) {
+    if (!path) return 0;
+    path[0] = '\0';
+    return w32_pidl_to_winpath(pidl, path, 260);
+}
+W32_SHELL_API int w32_SHGetPathFromIDListEx(const void* pidl,
+                                            unsigned short* path,
+                                            w32_u32 path_cap,
+                                            w32_u32 options) {
+    (void)options;
+    if (!path || path_cap == 0) return 0;
+    path[0] = 0;
+    char narrow[260];
+    if (!w32_pidl_to_winpath(pidl, narrow, sizeof(narrow))) return 0;
+    if ((w32_u32)w32_copy_to_wstr((unsigned short*)0, 0, narrow) + 1 >
+        path_cap)
+        return 0;
+    w32_copy_to_wstr(path, (int)path_cap, narrow);
+    return 1;
+}
+
+// SHFILEINFOW/A layouts (x64): HICON, int iIcon, DWORD dwAttributes,
+// szDisplayName[260], szTypeName[80].
+struct W32ShFileInfoW {
+    void* icon;
+    int icon_index;
+    w32_u32 attributes; // SFGAO_*
+    unsigned short display_name[260];
+    unsigned short type_name[80];
+};
+struct W32ShFileInfoA {
+    void* icon;
+    int icon_index;
+    w32_u32 attributes;
+    char display_name[260];
+    char type_name[80];
+};
+// Shared core. flags: SHGFI_ICON 0x100, DISPLAYNAME 0x200,
+// TYPENAME 0x400, ATTRIBUTES 0x800, SYSICONINDEX 0x4000,
+// USEFILEATTRIBUTES 0x10, PIDL 0x8. Returns 1 on success.
+// There is no system image list or icon resource yet: hIcon is a
+// tag in the same range LoadIconA returns (0x20000+index) and
+// iIcon is a category index (3 folder, 0 generic file, matching
+// the classic shell32 ordering for those two). Drawing the icon
+// is a later phase; the fields are not faked beyond that.
+W32_SHELL_HELPER int w32_shell_file_info(const char* winpath,
+                                         w32_u32 file_attributes,
+                                         w32_u32 flags, void** icon,
+                                         int* icon_index,
+                                         w32_u32* attributes,
+                                         char* display_name,
+                                         char* type_name) {
+    int is_dir;
+    if (flags & 0x10u) { // SHGFI_USEFILEATTRIBUTES: do not touch disk
+        is_dir = (file_attributes & 0x10u) != 0; // FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        if (!w32_shell_stat_winpath(winpath, &is_dir)) {
+            w32_last_error = 2; // ERROR_FILE_NOT_FOUND
+            return 0;
+        }
+    }
+    const char* base = w32_shell_basename(winpath);
+    if (!base[0]) base = winpath; // drive root
+    if (display_name) w32_copy_str(display_name, 260, base);
+    if (type_name) {
+        if (is_dir) {
+            w32_copy_str(type_name, 80, "File folder");
+        } else {
+            const char* ext = (const char*)0;
+            for (int i = 0; base[i]; ++i)
+                if (base[i] == '.' && base[i + 1]) ext = base + i + 1;
+            if (ext) {
+                char upper[16];
+                int ui = 0;
+                for (int i = 0; ext[i] && ui < 12; ++i) {
+                    char ch = ext[i];
+                    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+                    upper[ui++] = ch;
+                }
+                upper[ui] = '\0';
+                w32_copy_str(type_name, 80, upper);
+                w32_shell_cat(type_name, 80, " File");
+            } else {
+                w32_copy_str(type_name, 80, "File");
+            }
+        }
+    }
+    if (attributes) {
+        w32_u32 attrs = 0x40000000u; // SFGAO_FILESYSTEM
+        if (is_dir) attrs |= 0x20000000u | 0x8u | 0x100u;
+        *attributes = attrs;
+    }
+    int index = is_dir ? 3 : 0;
+    if (icon_index) *icon_index = index;
+    if (icon) {
+        *icon = (flags & 0x100u)
+                    ? (void*)(unsigned long)(0x20000 + index)
+                    : (void*)0;
+    }
+    return 1;
+}
+W32_SHELL_API unsigned long w32_SHGetFileInfoW(const unsigned short* path,
+                                               w32_u32 file_attributes,
+                                               struct W32ShFileInfoW* info,
+                                               w32_u32 info_size,
+                                               w32_u32 flags) {
+    if (!info || info_size < sizeof(*info)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    char winpath[260];
+    if (flags & 0x8u) { // SHGFI_PIDL: path is really a PIDL
+        if (!w32_pidl_to_winpath(path, winpath, sizeof(winpath))) {
+            w32_last_error = 87;
+            return 0;
+        }
+    } else {
+        if (!path) {
+            w32_last_error = 87;
+            return 0;
+        }
+        w32_copy_wstr(winpath, sizeof(winpath), path);
+    }
+    char display[260], type[80];
+    void* icon = (void*)0;
+    int index = 0;
+    w32_u32 attributes = 0;
+    if (!w32_shell_file_info(winpath, file_attributes, flags, &icon,
+                             &index, &attributes, display, type))
+        return 0;
+    info->icon = icon;
+    info->icon_index = index;
+    info->attributes = attributes;
+    w32_copy_to_wstr(info->display_name, 260,
+                     (flags & 0x200u) ? display : "");
+    w32_copy_to_wstr(info->type_name, 80, (flags & 0x400u) ? type : "");
+    // With SHGFI_SYSICONINDEX Windows returns the image-list handle;
+    // there is no image list yet, so return the same nonzero success
+    // value and let iIcon carry the index (documented difference).
+    return 1;
+}
+W32_SHELL_API unsigned long w32_SHGetFileInfoA(const char* path,
+                                               w32_u32 file_attributes,
+                                               struct W32ShFileInfoA* info,
+                                               w32_u32 info_size,
+                                               w32_u32 flags) {
+    if (!info || info_size < sizeof(*info)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    char winpath[260];
+    if (flags & 0x8u) {
+        if (!w32_pidl_to_winpath(path, winpath, sizeof(winpath))) {
+            w32_last_error = 87;
+            return 0;
+        }
+    } else {
+        if (!path) {
+            w32_last_error = 87;
+            return 0;
+        }
+        w32_copy_str(winpath, sizeof(winpath), path);
+    }
+    char display[260], type[80];
+    void* icon = (void*)0;
+    int index = 0;
+    w32_u32 attributes = 0;
+    if (!w32_shell_file_info(winpath, file_attributes, flags, &icon,
+                             &index, &attributes, display, type))
+        return 0;
+    info->icon = icon;
+    info->icon_index = index;
+    info->attributes = attributes;
+    w32_copy_str(info->display_name, 260,
+                 (flags & 0x200u) ? display : "");
+    w32_copy_str(info->type_name, 80, (flags & 0x400u) ? type : "");
+    return 1;
+}
+// SHELLEXECUTEINFOW layout (x64, 112 bytes).
+struct W32ShellExecuteInfoW {
+    w32_u32 size;
+    w32_u32 mask;
+    void* hwnd;
+    const unsigned short* verb;
+    const unsigned short* file;
+    const unsigned short* parameters;
+    const unsigned short* directory;
+    int show;
+    void* inst_app;
+    void* id_list;
+    const unsigned short* class_name;
+    void* key_class;
+    w32_u32 hot_key;
+    w32_u32 reserved;
+    void* icon_or_monitor;
+    void* process;
+};
+struct W32ShellExecuteInfoA {
+    w32_u32 size;
+    w32_u32 mask;
+    void* hwnd;
+    const char* verb;
+    const char* file;
+    const char* parameters;
+    const char* directory;
+    int show;
+    void* inst_app;
+    void* id_list;
+    const char* class_name;
+    void* key_class;
+    w32_u32 hot_key;
+    w32_u32 reserved;
+    void* icon_or_monitor;
+    void* process;
+};
+// Launching is not possible yet: the runtime runs one PE program
+// with global state, there is no second process and no file
+// association table. Existing files therefore fail with
+// ERROR_CALL_NOT_IMPLEMENTED (120) and missing files with
+// ERROR_FILE_NOT_FOUND (2), hInstApp carrying the SE_ERR_* code
+// (<= 32) exactly as Windows reports failure. Nothing is faked as
+// launched.
+W32_SHELL_HELPER int w32_shell_execute_core(const char* verb,
+                                            const char* file,
+                                            const void* pidl,
+                                            void** inst_app,
+                                            void** process) {
+    if (process) *process = (void*)0;
+    char winpath[260];
+    if (pidl) {
+        if (!w32_pidl_to_winpath(pidl, winpath, sizeof(winpath))) {
+            w32_last_error = 87;
+            if (inst_app) *inst_app = (void*)0;
+            return 0;
+        }
+    } else if (file && file[0]) {
+        w32_copy_str(winpath, sizeof(winpath), file);
+    } else {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        if (inst_app) *inst_app = (void*)0;
+        return 0;
+    }
+    if (verb && verb[0] && !w32_streq_ci(verb, "open") &&
+        !w32_streq_ci(verb, "explore") && !w32_streq_ci(verb, "runas")) {
+        w32_last_error = 1155; // ERROR_NO_ASSOCIATION
+        if (inst_app) *inst_app = (void*)31; // SE_ERR_NOASSOC
+        return 0;
+    }
+    // URLs and shell namespace names have no handler here.
+    int is_url = 0;
+    for (int i = 0; winpath[i]; ++i)
+        if (winpath[i] == ':' && winpath[i + 1] == '/' &&
+            winpath[i + 2] == '/')
+            is_url = 1;
+    if (is_url) {
+        w32_last_error = 1155;
+        if (inst_app) *inst_app = (void*)31;
+        return 0;
+    }
+    char full[260];
+    if (w32_shell_is_absolute_winpath(winpath)) {
+        w32_copy_str(full, sizeof(full), winpath);
+    } else {
+        w32_shell_join(full, sizeof(full), "C:\\Users\\user\\Desktop",
+                       winpath);
+    }
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(full, &is_dir)) {
+        w32_last_error = 2; // ERROR_FILE_NOT_FOUND
+        if (inst_app) *inst_app = (void*)2; // SE_ERR_FNF
+        return 0;
+    }
+    (void)is_dir;
+    w32_last_error = 120; // ERROR_CALL_NOT_IMPLEMENTED
+    if (inst_app) *inst_app = (void*)0;
+    return 0;
+}
+W32_SHELL_API int w32_ShellExecuteExW(struct W32ShellExecuteInfoW* info) {
+    if (!info || info->size < sizeof(*info)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    char verb[64], file[260];
+    verb[0] = '\0';
+    file[0] = '\0';
+    if (info->verb) w32_copy_wstr(verb, sizeof(verb), info->verb);
+    if (info->file) w32_copy_wstr(file, sizeof(file), info->file);
+    const void* pidl = (info->mask & 0x4u) ? info->id_list : (void*)0;
+    return w32_shell_execute_core(verb, file, pidl, &info->inst_app,
+                                  &info->process);
+}
+W32_SHELL_API int w32_ShellExecuteExA(struct W32ShellExecuteInfoA* info) {
+    if (!info || info->size < sizeof(*info)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    const void* pidl = (info->mask & 0x4u) ? info->id_list : (void*)0;
+    return w32_shell_execute_core(info->verb, info->file, pidl,
+                                  &info->inst_app, &info->process);
+}
+// ShellExecute returns an HINSTANCE > 32 on success, an SE_ERR_*
+// code (<= 32) on failure.
+W32_SHELL_API void* w32_ShellExecuteW(void* hwnd,
+                                      const unsigned short* verb,
+                                      const unsigned short* file,
+                                      const unsigned short* parameters,
+                                      const unsigned short* directory,
+                                      int show) {
+    (void)hwnd; (void)parameters; (void)directory; (void)show;
+    char verb_narrow[64], file_narrow[260];
+    verb_narrow[0] = '\0';
+    file_narrow[0] = '\0';
+    if (verb) w32_copy_wstr(verb_narrow, sizeof(verb_narrow), verb);
+    if (file) w32_copy_wstr(file_narrow, sizeof(file_narrow), file);
+    void* inst_app = (void*)0;
+    if (w32_shell_execute_core(verb_narrow, file_narrow, (void*)0,
+                               &inst_app, (void**)0))
+        return (void*)33;
+    return inst_app ? inst_app : (void*)0;
+}
+W32_SHELL_API void* w32_ShellExecuteA(void* hwnd, const char* verb,
+                                      const char* file,
+                                      const char* parameters,
+                                      const char* directory, int show) {
+    (void)hwnd; (void)parameters; (void)directory; (void)show;
+    void* inst_app = (void*)0;
+    if (w32_shell_execute_core(verb, file, (void*)0, &inst_app,
+                               (void**)0))
+        return (void*)33;
+    return inst_app ? inst_app : (void*)0;
+}
+// SHFILEOPSTRUCTW/A layout (x64, 56 bytes).
+struct W32ShFileOpW {
+    void* hwnd;
+    w32_u32 func; // FO_MOVE 1, FO_COPY 2, FO_DELETE 3, FO_RENAME 4
+    const unsigned short* from; // double-NUL terminated list
+    const unsigned short* to;
+    unsigned short flags;       // FOF_*
+    unsigned short reserved0;
+    int any_aborted;
+    void* name_mappings;
+    const unsigned short* progress_title;
+};
+struct W32ShFileOpA {
+    void* hwnd;
+    w32_u32 func;
+    const char* from;
+    const char* to;
+    unsigned short flags;
+    unsigned short reserved0;
+    int any_aborted;
+    void* name_mappings;
+    const char* progress_title;
+};
+// Single-file copy/move/delete/rename through the VFS mapping.
+// Returns 0 on success or a Win32 error code, as Windows does.
+// Multi-file lists, wildcards and FOF_ALLOWUNDO (recycle bin)
+// return ERROR_NOT_SUPPORTED (50) instead of half-working.
+W32_SHELL_HELPER int w32_shell_file_op(w32_u32 func, const char* from,
+                                       const char* to,
+                                       unsigned short flags,
+                                       int multi) {
+    if (multi) return 50;
+    if (flags & 0x40u) return 50; // FOF_ALLOWUNDO: no recycle bin yet
+    if (!from || !from[0]) return 87;
+    for (int i = 0; from[i]; ++i)
+        if (from[i] == '*' || from[i] == '?') return 50;
+    char mapped_from[256], mapped_to[256];
+    w32_map_path(from, mapped_from, sizeof(mapped_from));
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(from, &is_dir)) return 2;
+    if (func == 3) { // FO_DELETE
+        if (is_dir) return 50; // recursive delete is a later phase
+        return sagami_unlink(mapped_from) == 0 ? 0 : 5;
+    }
+    if (!to || !to[0]) return 87;
+    char target[260];
+    w32_copy_str(target, sizeof(target), to);
+    int target_is_dir = 0;
+    if (w32_shell_stat_winpath(target, &target_is_dir) && target_is_dir) {
+        char joined[260];
+        w32_shell_join(joined, sizeof(joined), target,
+                       w32_shell_basename(from));
+        w32_copy_str(target, sizeof(target), joined);
+    }
+    w32_map_path(target, mapped_to, sizeof(mapped_to));
+    if (func == 1 || func == 4) { // FO_MOVE / FO_RENAME
+        return sagami_rename(mapped_from, mapped_to) == 0 ? 0 : 5;
+    }
+    if (func == 2) { // FO_COPY
+        if (is_dir) return 50;
+        int in = sagami_open(mapped_from, 0);
+        if (in < 0) return 2;
+        int out = sagami_open(mapped_to, 0100 | 01000);
+        if (out < 0) {
+            sagami_close(in);
+            return 5;
+        }
+        char buffer[4096];
+        int count;
+        while ((count = sagami_read(in, buffer, sizeof(buffer))) > 0)
+            sagami_write(out, buffer, count);
+        sagami_close(in);
+        sagami_close(out);
+        return 0;
+    }
+    return 87;
+}
+W32_SHELL_API int w32_SHFileOperationW(struct W32ShFileOpW* op) {
+    if (!op) return 87;
+    op->any_aborted = 0;
+    op->name_mappings = (void*)0;
+    char from[260], to[260];
+    from[0] = '\0';
+    to[0] = '\0';
+    int multi = 0;
+    if (op->from) {
+        w32_copy_wstr(from, sizeof(from), op->from);
+        int len = w32_wstrlen(op->from);
+        if (op->from[len + 1] != 0) multi = 1;
+    }
+    if (op->to) w32_copy_wstr(to, sizeof(to), op->to);
+    return w32_shell_file_op(op->func, from, to, op->flags, multi);
+}
+W32_SHELL_API int w32_SHFileOperationA(struct W32ShFileOpA* op) {
+    if (!op) return 87;
+    op->any_aborted = 0;
+    op->name_mappings = (void*)0;
+    int multi = 0;
+    if (op->from && op->from[w32_strlen(op->from) + 1] != '\0')
+        multi = 1;
+    return w32_shell_file_op(op->func, op->from, op->to, op->flags,
+                             multi);
+}
+W32_SHELL_API int w32_SHCreateDirectoryExW(void* hwnd,
+                                           const unsigned short* path,
+                                           void* security) {
+    (void)hwnd; (void)security;
+    if (!path) return 87;
+    char narrow[260];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    int is_dir = 0;
+    if (w32_shell_stat_winpath(narrow, &is_dir))
+        return is_dir ? 183 : 80; // ALREADY_EXISTS / FILE_EXISTS
+    return w32_shell_create_dirs(narrow) ? 0 : 3;
+}
+W32_SHELL_API int w32_SHCreateDirectory(void* hwnd, const char* path) {
+    (void)hwnd;
+    if (!path) return 87;
+    int is_dir = 0;
+    if (w32_shell_stat_winpath(path, &is_dir))
+        return is_dir ? 183 : 80;
+    return w32_shell_create_dirs(path) ? 0 : 3;
+}
+// No shell window, tray, or appbar exists yet. These say so.
+W32_SHELL_API void w32_SHChangeNotify(long event_id, w32_u32 flags,
+                                      const void* item1,
+                                      const void* item2) {
+    (void)event_id; (void)flags; (void)item1; (void)item2;
+    // No registered shell windows to notify; delivery is a no-op
+    // until a shell window registers (documented difference).
+}
+W32_SHELL_API void* w32_SHBrowseForFolderW(void* browse_info) {
+    (void)browse_info;
+    w32_last_error = 120;
+    return (void*)0;
+}
+W32_SHELL_API int w32_Shell_NotifyIconW(w32_u32 message, void* data) {
+    (void)message; (void)data;
+    w32_last_error = 120; // no notification area yet
+    return 0;
+}
+W32_SHELL_API int w32_Shell_NotifyIconA(w32_u32 message, void* data) {
+    (void)message; (void)data;
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API unsigned long w32_SHAppBarMessage(w32_u32 message,
+                                                void* data) {
+    (void)message; (void)data;
+    w32_last_error = 120; // no taskbar/appbar yet
+    return 0;
+}
+W32_SHELL_API w32_u32 w32_ExtractIconExW(const unsigned short* file,
+                                         int index, void** large,
+                                         void** small, w32_u32 count) {
+    (void)file; (void)index; (void)count;
+    if (large) *large = (void*)0;
+    if (small) *small = (void*)0;
+    w32_last_error = 120; // .ico/.exe icon resources are not parsed
+    return 0;
+}
+W32_SHELL_API void w32_DragAcceptFiles(void* hwnd, int accept) {
+    (void)hwnd; (void)accept;
+    w32_last_error = 120; // no OLE drag-and-drop source yet
+}
+W32_SHELL_API w32_u32 w32_DragQueryFileW(void* drop, w32_u32 index,
+                                         unsigned short* file,
+                                         w32_u32 cap) {
+    (void)drop; (void)index;
+    if (file && cap > 0) file[0] = 0;
+    return 0;
+}
+W32_SHELL_API w32_u32 w32_DragQueryFileA(void* drop, w32_u32 index,
+                                         char* file, w32_u32 cap) {
+    (void)drop; (void)index;
+    if (file && cap > 0) file[0] = '\0';
+    return 0;
+}
+W32_SHELL_API void w32_DragFinish(void* drop) { (void)drop; }
+W32_SHELL_API int w32_DragQueryPoint(void* drop, void* point) {
+    (void)drop; (void)point;
+    return 0;
+}
+// CommandLineToArgvW: standard quoting (backslash before a quote
+// escapes it; doubled backslashes collapse). One CoTaskMem block,
+// freed with LocalFree/CoTaskMemFree like Windows.
+W32_SHELL_API unsigned short** w32_CommandLineToArgvW(
+    const unsigned short* command_line, int* arg_count) {
+    if (!command_line || !arg_count) {
+        w32_last_error = 87;
+        return (unsigned short**)0;
+    }
+    char narrow[1024];
+    w32_copy_wstr(narrow, sizeof(narrow), command_line);
+    // Parse into a scratch list of narrow arguments first.
+    static char args[32][260] __attribute__((used));
+    int count = 0;
+    int i = 0;
+    while (narrow[i] && count < 32) {
+        while (narrow[i] == ' ' || narrow[i] == '\t') ++i;
+        if (!narrow[i]) break;
+        int out = 0;
+        int quoted = 0;
+        while (narrow[i] && (quoted || (narrow[i] != ' ' &&
+                                        narrow[i] != '\t'))) {
+            if (narrow[i] == '\\') {
+                int slashes = 0;
+                while (narrow[i] == '\\') {
+                    ++slashes;
+                    ++i;
+                }
+                if (narrow[i] == '"') {
+                    for (int s = 0; s < slashes / 2; ++s)
+                        if (out < 259) args[count][out++] = '\\';
+                    if (slashes % 2 == 1) {
+                        if (out < 259) args[count][out++] = '"';
+                    } else {
+                        quoted = !quoted;
+                    }
+                    ++i;
+                } else {
+                    for (int s = 0; s < slashes; ++s)
+                        if (out < 259) args[count][out++] = '\\';
+                }
+                continue;
+            }
+            if (narrow[i] == '"') {
+                quoted = !quoted;
+                ++i;
+                continue;
+            }
+            if (out < 259) args[count][out++] = narrow[i];
+            ++i;
+        }
+        args[count][out] = '\0';
+        ++count;
+    }
+    if (count == 0) { // Windows returns the program name slot
+        args[0][0] = '\0';
+        count = 1;
+    }
+    int total = count * 8;
+    for (int a = 0; a < count; ++a)
+        total += (w32_strlen(args[a]) + 1) * 2;
+    unsigned char* block = (unsigned char*)w32_alloc(total, 1);
+    if (!block) {
+        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+        return (unsigned short**)0;
+    }
+    unsigned short** argv = (unsigned short**)block;
+    unsigned short* strings =
+        (unsigned short*)(block + count * 8);
+    for (int a = 0; a < count; ++a) {
+        argv[a] = strings;
+        int units = w32_copy_to_wstr(strings, 260, args[a]);
+        strings += units + 1;
+    }
+    *arg_count = count;
+    return argv;
+}
+
+// ---- registry (advapi32) ----------------------------------------------
+// In-memory tree, reseeded on every program run (w32_shell_reset).
+// Persistence to the VFS is a later phase; within a run, create /
+// set / query / enumerate / delete behave with Windows return
+// codes (ERROR_SUCCESS 0, ERROR_FILE_NOT_FOUND 2,
+// ERROR_INVALID_HANDLE 6, ERROR_MORE_DATA 234,
+// ERROR_NO_MORE_ITEMS 259). Limits: 48 keys, 6 values per key,
+// 48-char names, 192-byte values; exceeding them returns
+// ERROR_INSUFFICIENT_BUFFER (122) / ERROR_OUTOFMEMORY-shaped codes
+// instead of truncating silently.
+#define W32_REG_MAX_KEYS 48
+#define W32_REG_MAX_VALUES 6
+#define W32_REG_NAME_CAP 48
+#define W32_REG_DATA_CAP 192
+struct W32RegValue {
+    int used;
+    char name[W32_REG_NAME_CAP];
+    w32_u32 type; // REG_SZ 1, EXPAND_SZ 2, BINARY 3, DWORD 4, MULTI_SZ 7, QWORD 11
+    w32_u32 size;
+    unsigned char data[W32_REG_DATA_CAP];
+};
+struct W32RegKey {
+    int used;
+    int parent; // key index or -1 for a predefined root
+    char name[W32_REG_NAME_CAP];
+    struct W32RegValue values[W32_REG_MAX_VALUES];
+};
+static struct W32RegKey w32_reg_keys[W32_REG_MAX_KEYS]
+    __attribute__((used));
+static int w32_reg_seeded __attribute__((used));
+// Predefined roots keep their Windows values (sign-extended LONG).
+#define W32_HKEY_CLASSES_ROOT ((void*)(unsigned long)0xFFFFFFFF80000000ull)
+#define W32_HKEY_CURRENT_USER ((void*)(unsigned long)0xFFFFFFFF80000001ull)
+#define W32_HKEY_LOCAL_MACHINE ((void*)(unsigned long)0xFFFFFFFF80000002ull)
+#define W32_HKEY_USERS ((void*)(unsigned long)0xFFFFFFFF80000003ull)
+#define W32_HKEY_CURRENT_CONFIG ((void*)(unsigned long)0xFFFFFFFF80000005ull)
+
+W32_SHELL_HELPER int w32_reg_new_key(int parent, const char* name) {
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (w32_reg_keys[i].used) continue;
+        w32_shell_zero(&w32_reg_keys[i], (int)sizeof(w32_reg_keys[i]));
+        w32_reg_keys[i].used = 1;
+        w32_reg_keys[i].parent = parent;
+        w32_copy_str(w32_reg_keys[i].name, W32_REG_NAME_CAP, name);
+        return i;
+    }
+    return -1;
+}
+W32_SHELL_HELPER int w32_reg_find_child(int parent, const char* name) {
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (w32_reg_keys[i].used && w32_reg_keys[i].parent == parent &&
+            w32_streq_ci(w32_reg_keys[i].name, name))
+            return i;
+    }
+    return -1;
+}
+W32_SHELL_HELPER int w32_reg_set_value_raw(int key, const char* name,
+                                           w32_u32 type,
+                                           const void* data,
+                                           w32_u32 size) {
+    if (key < 0 || size > W32_REG_DATA_CAP) return 122;
+    struct W32RegKey* k = &w32_reg_keys[key];
+    struct W32RegValue* slot = (struct W32RegValue*)0;
+    for (int i = 0; i < W32_REG_MAX_VALUES; ++i) {
+        if (k->values[i].used &&
+            w32_streq_ci(k->values[i].name, name)) {
+            slot = &k->values[i];
+            break;
+        }
+        if (!k->values[i].used && !slot) slot = &k->values[i];
+    }
+    if (!slot) return 122;
+    slot->used = 1;
+    w32_copy_str(slot->name, W32_REG_NAME_CAP, name);
+    slot->type = type;
+    slot->size = size;
+    const unsigned char* src = (const unsigned char*)data;
+    for (w32_u32 i = 0; i < size; ++i) slot->data[i] = src ? src[i] : 0;
+    return 0;
+}
+W32_SHELL_HELPER void w32_reg_seed_sz(int key, const char* name,
+                                      const char* text) {
+    // Stored as UTF-16 with NUL, like a REG_SZ written by a W API.
+    unsigned short wide[96];
+    int units = w32_copy_to_wstr(wide, 96, text);
+    w32_reg_set_value_raw(key, name, 1, wide, (w32_u32)(units + 1) * 2);
+}
+W32_SHELL_HELPER int w32_reg_ensure_path(int root, const char* path) {
+    int current = root;
+    char component[W32_REG_NAME_CAP];
+    int ci = 0;
+    for (int i = 0;; ++i) {
+        char ch = path[i];
+        if (ch == '\\' || ch == '\0') {
+            component[ci] = '\0';
+            if (ci > 0) {
+                int child = w32_reg_find_child(current, component);
+                if (child < 0) child = w32_reg_new_key(current, component);
+                if (child < 0) return -1;
+                current = child;
+            }
+            ci = 0;
+            if (ch == '\0') break;
+        } else if (ci + 1 < W32_REG_NAME_CAP) {
+            component[ci++] = ch;
+        } else {
+            return -1;
+        }
+    }
+    return current;
+}
+W32_SHELL_HELPER void w32_reg_seed(void) {
+    if (w32_reg_seeded) return;
+    w32_reg_seeded = 1;
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) w32_reg_keys[i].used = 0;
+    int hkcr = w32_reg_new_key(-1, "HKEY_CLASSES_ROOT");
+    int hkcu = w32_reg_new_key(-1, "HKEY_CURRENT_USER");
+    int hklm = w32_reg_new_key(-1, "HKEY_LOCAL_MACHINE");
+    w32_reg_new_key(-1, "HKEY_USERS");
+    w32_reg_new_key(-1, "HKEY_CURRENT_CONFIG");
+    (void)hkcr;
+    // Consistent with kernel32 GetVersion: Windows 7 SP1, 6.1.7601.
+    int version = w32_reg_ensure_path(
+        hklm, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    if (version >= 0) {
+        w32_reg_seed_sz(version, "ProductName", "Windows 7 Professional");
+        w32_reg_seed_sz(version, "CurrentVersion", "6.1");
+        w32_reg_seed_sz(version, "CurrentBuild", "7601");
+        w32_reg_seed_sz(version, "SystemRoot", "C:\\Windows");
+        w32_reg_seed_sz(version, "RegisteredOwner", "user");
+    }
+    int shell_folders = w32_reg_ensure_path(
+        hkcu,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+        "Shell Folders");
+    if (shell_folders >= 0) {
+        w32_reg_seed_sz(shell_folders, "Desktop",
+                        "C:\\Users\\user\\Desktop");
+        w32_reg_seed_sz(shell_folders, "Personal",
+                        "C:\\Users\\user\\Documents");
+        w32_reg_seed_sz(shell_folders, "AppData",
+                        "C:\\Users\\user\\AppData\\Roaming");
+        w32_reg_seed_sz(shell_folders, "Local AppData",
+                        "C:\\Users\\user\\AppData\\Local");
+        w32_reg_seed_sz(shell_folders, "Start Menu",
+                        "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\"
+                        "Windows\\Start Menu");
+        w32_reg_seed_sz(shell_folders, "Programs",
+                        "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\"
+                        "Windows\\Start Menu\\Programs");
+        w32_reg_seed_sz(shell_folders, "Startup",
+                        "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\"
+                        "Windows\\Start Menu\\Programs\\Startup");
+    }
+    int common = w32_reg_ensure_path(
+        hklm,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+        "Shell Folders");
+    if (common >= 0) {
+        w32_reg_seed_sz(common, "Common Desktop",
+                        "C:\\Users\\Public\\Desktop");
+        w32_reg_seed_sz(common, "Common Documents",
+                        "C:\\Users\\Public\\Documents");
+        w32_reg_seed_sz(common, "Common AppData", "C:\\ProgramData");
+    }
+    // No file associations are seeded: there is no associated
+    // program to honour them yet, and a fake association would make
+    // ShellExecute look more capable than it is.
+}
+W32_SHELL_HELPER int w32_reg_index_of(void* handle) {
+    w32_reg_seed();
+    unsigned long value = (unsigned long)handle;
+    // Accept both sign-extended and zero-extended predefined roots.
+    w32_u32 low = (w32_u32)value;
+    if (low >= 0x80000000u && low <= 0x80000005u) {
+        // Seed order: HKCR, HKCU, HKLM, HKU, HKCC.
+        static const int roots[6] = {0, 1, 2, 3, -1, 4};
+        return roots[low - 0x80000000u];
+    }
+    if (value >= 0x6000 && value < 0x6000 + W32_REG_MAX_KEYS) {
+        int index = (int)value - 0x6000;
+        if (w32_reg_keys[index].used) return index;
+    }
+    return -1;
+}
+W32_SHELL_HELPER void* w32_reg_handle_of(int index) {
+    return (void*)(unsigned long)(0x6000 + index);
+}
+W32_SHELL_HELPER int w32_reg_open_path(int root, const char* path,
+                                       int create, int* created) {
+    if (created) *created = 0;
+    if (!path || !path[0]) return root;
+    int current = root;
+    char component[W32_REG_NAME_CAP];
+    int ci = 0;
+    for (int i = 0;; ++i) {
+        char ch = path[i];
+        if (ch == '\\' || ch == '\0') {
+            component[ci] = '\0';
+            if (ci > 0) {
+                int child = w32_reg_find_child(current, component);
+                if (child < 0) {
+                    if (!create) return -1;
+                    child = w32_reg_new_key(current, component);
+                    if (child < 0) return -2;
+                    if (created) *created = 1;
+                }
+                current = child;
+            }
+            ci = 0;
+            if (ch == '\0') break;
+        } else if (ci + 1 < W32_REG_NAME_CAP) {
+            component[ci++] = ch;
+        } else {
+            return -1; // name longer than this registry models
+        }
+    }
+    return current;
+}
+W32_SHELL_API int w32_RegOpenKeyExW(void* key,
+                                    const unsigned short* sub_key,
+                                    w32_u32 options, w32_u32 sam,
+                                    void** result) {
+    (void)options; (void)sam;
+    if (!result) return 87;
+    *result = (void*)0;
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6; // ERROR_INVALID_HANDLE
+    char path[256];
+    path[0] = '\0';
+    if (sub_key) w32_copy_wstr(path, sizeof(path), sub_key);
+    int found = w32_reg_open_path(root, path, 0, (int*)0);
+    if (found < 0) return 2; // ERROR_FILE_NOT_FOUND
+    *result = w32_reg_handle_of(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegOpenKeyExA(void* key, const char* sub_key,
+                                    w32_u32 options, w32_u32 sam,
+                                    void** result) {
+    (void)options; (void)sam;
+    if (!result) return 87;
+    *result = (void*)0;
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6;
+    int found = w32_reg_open_path(root, sub_key ? sub_key : "", 0,
+                                  (int*)0);
+    if (found < 0) return 2;
+    *result = w32_reg_handle_of(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegCreateKeyExW(void* key,
+                                      const unsigned short* sub_key,
+                                      w32_u32 reserved,
+                                      unsigned short* class_name,
+                                      w32_u32 options, w32_u32 sam,
+                                      void* security, void** result,
+                                      w32_u32* disposition) {
+    (void)reserved; (void)class_name; (void)options; (void)sam;
+    (void)security;
+    if (!result) return 87;
+    *result = (void*)0;
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6;
+    char path[256];
+    path[0] = '\0';
+    if (sub_key) w32_copy_wstr(path, sizeof(path), sub_key);
+    int created = 0;
+    int found = w32_reg_open_path(root, path, 1, &created);
+    if (found == -2) return 122;
+    if (found < 0) return 2;
+    if (disposition) *disposition = created ? 1 : 2;
+    *result = w32_reg_handle_of(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegCreateKeyExA(void* key, const char* sub_key,
+                                      w32_u32 reserved, char* class_name,
+                                      w32_u32 options, w32_u32 sam,
+                                      void* security, void** result,
+                                      w32_u32* disposition) {
+    (void)reserved; (void)class_name; (void)options; (void)sam;
+    (void)security;
+    if (!result) return 87;
+    *result = (void*)0;
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6;
+    int created = 0;
+    int found = w32_reg_open_path(root, sub_key ? sub_key : "", 1,
+                                  &created);
+    if (found == -2) return 122;
+    if (found < 0) return 2;
+    if (disposition) *disposition = created ? 1 : 2;
+    *result = w32_reg_handle_of(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegCloseKey(void* key) {
+    // Closing a predefined root is a successful no-op on Windows.
+    return w32_reg_index_of(key) >= 0 ? 0 : 6;
+}
+W32_SHELL_API int w32_RegFlushKey(void* key) {
+    // In-memory registry: nothing to flush, and nothing persists
+    // across runs yet (documented).
+    return w32_reg_index_of(key) >= 0 ? 0 : 6;
+}
+W32_SHELL_HELPER struct W32RegValue* w32_reg_find_value(int key,
+                                                        const char* name) {
+    struct W32RegKey* k = &w32_reg_keys[key];
+    for (int i = 0; i < W32_REG_MAX_VALUES; ++i) {
+        if (k->values[i].used &&
+            w32_streq_ci(k->values[i].name, name ? name : ""))
+            return &k->values[i];
+    }
+    return (struct W32RegValue*)0;
+}
+W32_SHELL_API int w32_RegQueryValueExW(void* key,
+                                       const unsigned short* value_name,
+                                       w32_u32* reserved, w32_u32* type,
+                                       unsigned char* data,
+                                       w32_u32* data_size) {
+    (void)reserved;
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    char name[W32_REG_NAME_CAP];
+    name[0] = '\0';
+    if (value_name) w32_copy_wstr(name, sizeof(name), value_name);
+    struct W32RegValue* value = w32_reg_find_value(index, name);
+    if (!value) return 2;
+    if (type) *type = value->type;
+    if (!data) {
+        if (data_size) *data_size = value->size;
+        return 0;
+    }
+    if (!data_size) return 87;
+    if (*data_size < value->size) {
+        *data_size = value->size;
+        return 234; // ERROR_MORE_DATA
+    }
+    for (w32_u32 i = 0; i < value->size; ++i) data[i] = value->data[i];
+    *data_size = value->size;
+    return 0;
+}
+W32_SHELL_API int w32_RegQueryValueExA(void* key, const char* value_name,
+                                       w32_u32* reserved, w32_u32* type,
+                                       unsigned char* data,
+                                       w32_u32* data_size) {
+    (void)reserved;
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    struct W32RegValue* value =
+        w32_reg_find_value(index, value_name ? value_name : "");
+    if (!value) return 2;
+    if (type) *type = value->type;
+    // A values are stored as written; REG_SZ seeded through the W
+    // path is UTF-16, so convert it back for an A query.
+    if (value->type == 1 || value->type == 2) {
+        char narrow[W32_REG_DATA_CAP];
+        w32_copy_wstr(narrow, sizeof(narrow),
+                      (const unsigned short*)value->data);
+        w32_u32 needed = (w32_u32)w32_strlen(narrow) + 1;
+        if (!data) {
+            if (data_size) *data_size = needed;
+            return 0;
+        }
+        if (!data_size) return 87;
+        if (*data_size < needed) {
+            *data_size = needed;
+            return 234;
+        }
+        for (w32_u32 i = 0; i < needed; ++i) data[i] = (unsigned char)narrow[i];
+        *data_size = needed;
+        return 0;
+    }
+    if (!data) {
+        if (data_size) *data_size = value->size;
+        return 0;
+    }
+    if (!data_size) return 87;
+    if (*data_size < value->size) {
+        *data_size = value->size;
+        return 234;
+    }
+    for (w32_u32 i = 0; i < value->size; ++i) data[i] = value->data[i];
+    *data_size = value->size;
+    return 0;
+}
+W32_SHELL_API int w32_RegSetValueExW(void* key,
+                                     const unsigned short* value_name,
+                                     w32_u32 reserved, w32_u32 type,
+                                     const unsigned char* data,
+                                     w32_u32 data_size) {
+    (void)reserved;
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    char name[W32_REG_NAME_CAP];
+    name[0] = '\0';
+    if (value_name) {
+        char full[256];
+        w32_copy_wstr(full, sizeof(full), value_name);
+        if (w32_strlen(full) >= W32_REG_NAME_CAP) return 122;
+        w32_copy_str(name, sizeof(name), full);
+    }
+    return w32_reg_set_value_raw(index, name, type, data, data_size);
+}
+W32_SHELL_API int w32_RegSetValueExA(void* key, const char* value_name,
+                                     w32_u32 reserved, w32_u32 type,
+                                     const unsigned char* data,
+                                     w32_u32 data_size) {
+    (void)reserved;
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    const char* name = value_name ? value_name : "";
+    if (w32_strlen(name) >= W32_REG_NAME_CAP) return 122;
+    if (type == 1 || type == 2) {
+        // Store REG_SZ as UTF-16 so W queries see the same value.
+        char narrow[W32_REG_DATA_CAP];
+        w32_u32 copy = data_size < sizeof(narrow) ? data_size
+                                                  : sizeof(narrow) - 1;
+        for (w32_u32 i = 0; i < copy; ++i)
+            narrow[i] = data ? (char)data[i] : '\0';
+        narrow[copy] = '\0';
+        unsigned short wide[96];
+        int units = w32_copy_to_wstr(wide, 96, narrow);
+        return w32_reg_set_value_raw(index, name, type, wide,
+                                     (w32_u32)(units + 1) * 2);
+    }
+    return w32_reg_set_value_raw(index, name, type, data, data_size);
+}
+W32_SHELL_API int w32_RegDeleteValueW(void* key,
+                                      const unsigned short* value_name) {
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    char name[W32_REG_NAME_CAP];
+    name[0] = '\0';
+    if (value_name) w32_copy_wstr(name, sizeof(name), value_name);
+    struct W32RegValue* value = w32_reg_find_value(index, name);
+    if (!value) return 2;
+    value->used = 0;
+    return 0;
+}
+W32_SHELL_API int w32_RegDeleteValueA(void* key, const char* value_name) {
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6;
+    struct W32RegValue* value =
+        w32_reg_find_value(index, value_name ? value_name : "");
+    if (!value) return 2;
+    value->used = 0;
+    return 0;
+}
+W32_SHELL_HELPER void w32_reg_delete_tree(int index) {
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (w32_reg_keys[i].used && w32_reg_keys[i].parent == index)
+            w32_reg_delete_tree(i);
+    }
+    w32_reg_keys[index].used = 0;
+}
+W32_SHELL_API int w32_RegDeleteKeyW(void* key,
+                                    const unsigned short* sub_key) {
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6;
+    char path[256];
+    path[0] = '\0';
+    if (sub_key) w32_copy_wstr(path, sizeof(path), sub_key);
+    if (!path[0]) return 87;
+    int found = w32_reg_open_path(root, path, 0, (int*)0);
+    if (found < 0) return 2;
+    if (w32_reg_keys[found].parent < 0) return 5; // predefined root
+    w32_reg_delete_tree(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegDeleteKeyA(void* key, const char* sub_key) {
+    int root = w32_reg_index_of(key);
+    if (root < 0) return 6;
+    if (!sub_key || !sub_key[0]) return 87;
+    int found = w32_reg_open_path(root, sub_key, 0, (int*)0);
+    if (found < 0) return 2;
+    if (w32_reg_keys[found].parent < 0) return 5;
+    w32_reg_delete_tree(found);
+    return 0;
+}
+W32_SHELL_API int w32_RegEnumKeyExW(void* key, w32_u32 index,
+                                    unsigned short* name,
+                                    w32_u32* name_size,
+                                    w32_u32* reserved,
+                                    unsigned short* class_name,
+                                    w32_u32* class_size,
+                                    void* last_write) {
+    (void)reserved; (void)last_write;
+    int parent = w32_reg_index_of(key);
+    if (parent < 0) return 6;
+    if (!name || !name_size) return 87;
+    w32_u32 seen = 0;
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (!w32_reg_keys[i].used || w32_reg_keys[i].parent != parent)
+            continue;
+        if (seen++ != index) continue;
+        int units = w32_copy_to_wstr((unsigned short*)0, 0,
+                                     w32_reg_keys[i].name);
+        if (*name_size < (w32_u32)units + 1) {
+            *name_size = (w32_u32)units + 1;
+            return 234;
+        }
+        w32_copy_to_wstr(name, (int)*name_size, w32_reg_keys[i].name);
+        *name_size = (w32_u32)units; // excluding NUL, as Windows
+        if (class_name && class_size && *class_size > 0) {
+            class_name[0] = 0;
+            *class_size = 0;
+        }
+        return 0;
+    }
+    return 259; // ERROR_NO_MORE_ITEMS
+}
+W32_SHELL_API int w32_RegEnumValueW(void* key, w32_u32 index,
+                                    unsigned short* value_name,
+                                    w32_u32* name_size,
+                                    w32_u32* reserved, w32_u32* type,
+                                    unsigned char* data,
+                                    w32_u32* data_size) {
+    (void)reserved;
+    int parent = w32_reg_index_of(key);
+    if (parent < 0) return 6;
+    if (!value_name || !name_size) return 87;
+    w32_u32 seen = 0;
+    struct W32RegKey* k = &w32_reg_keys[parent];
+    for (int i = 0; i < W32_REG_MAX_VALUES; ++i) {
+        if (!k->values[i].used) continue;
+        if (seen++ != index) continue;
+        int units =
+            w32_copy_to_wstr((unsigned short*)0, 0, k->values[i].name);
+        if (*name_size < (w32_u32)units + 1) {
+            *name_size = (w32_u32)units + 1;
+            return 234;
+        }
+        w32_copy_to_wstr(value_name, (int)*name_size, k->values[i].name);
+        *name_size = (w32_u32)units;
+        if (type) *type = k->values[i].type;
+        if (data_size) {
+            if (data && *data_size < k->values[i].size) {
+                *data_size = k->values[i].size;
+                return 234;
+            }
+            if (data) {
+                for (w32_u32 b = 0; b < k->values[i].size; ++b)
+                    data[b] = k->values[i].data[b];
+            }
+            *data_size = k->values[i].size;
+        }
+        return 0;
+    }
+    return 259;
+}
+W32_SHELL_API int w32_RegQueryInfoKeyW(void* key, unsigned short* class_name,
+                                       w32_u32* class_size,
+                                       w32_u32* reserved,
+                                       w32_u32* sub_keys,
+                                       w32_u32* max_sub_key_len,
+                                       w32_u32* max_class_len,
+                                       w32_u32* values,
+                                       w32_u32* max_value_name_len,
+                                       w32_u32* max_value_len,
+                                       w32_u32* security_descriptor,
+                                       void* last_write) {
+    (void)reserved; (void)last_write;
+    int parent = w32_reg_index_of(key);
+    if (parent < 0) return 6;
+    if (class_name && class_size && *class_size > 0) {
+        class_name[0] = 0;
+        *class_size = 0;
+    }
+    w32_u32 sub_count = 0, sub_max = 0;
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (!w32_reg_keys[i].used || w32_reg_keys[i].parent != parent)
+            continue;
+        ++sub_count;
+        w32_u32 len = (w32_u32)w32_strlen(w32_reg_keys[i].name);
+        if (len > sub_max) sub_max = len;
+    }
+    w32_u32 value_count = 0, name_max = 0, data_max = 0;
+    struct W32RegKey* k = &w32_reg_keys[parent];
+    for (int i = 0; i < W32_REG_MAX_VALUES; ++i) {
+        if (!k->values[i].used) continue;
+        ++value_count;
+        w32_u32 len = (w32_u32)w32_strlen(k->values[i].name);
+        if (len > name_max) name_max = len;
+        if (k->values[i].size > data_max) data_max = k->values[i].size;
+    }
+    if (sub_keys) *sub_keys = sub_count;
+    if (max_sub_key_len) *max_sub_key_len = sub_max;
+    if (max_class_len) *max_class_len = 0;
+    if (values) *values = value_count;
+    if (max_value_name_len) *max_value_name_len = name_max;
+    if (max_value_len) *max_value_len = data_max;
+    if (security_descriptor) *security_descriptor = 0;
+    return 0;
+}
+// Token APIs: no security token model yet.
+W32_SHELL_API int w32_OpenProcessToken(void* process, w32_u32 access,
+                                       void** token) {
+    (void)process; (void)access;
+    if (token) *token = (void*)0;
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API int w32_GetTokenInformation(void* token, int info_class,
+                                          void* info, w32_u32 info_size,
+                                          w32_u32* return_length) {
+    (void)token; (void)info_class; (void)info; (void)info_size;
+    if (return_length) *return_length = 0;
+    w32_last_error = 120;
+    return 0;
+}
+
+// ---- synchronisation and process (kernel32 gaps) ----------------------
+// Existing win32_kernel.h has CreateEventA/CreateMutexA returning
+// constant handles and WaitForSingleObject always succeeding.
+// Those names are NOT redefined here (no duplicate symbols); the
+// w32_shell_* versions below keep real state, and the connection
+// step may point the CreateEventW/CreateMutexW/... registrations
+// (and eventually the A ones) at them. Single thread: a wait on an
+// unsignalled object can only time out, which it does honestly
+// after sleeping, instead of reporting WAIT_OBJECT_0.
+#define W32_SYNC_MAX 32
+#define W32_SYNC_EVENT 1
+#define W32_SYNC_MUTEX 2
+#define W32_SYNC_SEMAPHORE 3
+struct W32SyncObject {
+    int used;
+    int kind;
+    int manual_reset;
+    int signaled;
+    int count;       // semaphore count / mutex recursion
+    int max_count;
+    w32_u32 owner;   // mutex owner thread id
+    char name[64];
+};
+static struct W32SyncObject w32_sync_objects[W32_SYNC_MAX]
+    __attribute__((used));
+W32_SHELL_HELPER struct W32SyncObject* w32_sync_of(void* handle) {
+    unsigned long value = (unsigned long)handle;
+    if (value < 0x5100 || value >= 0x5100 + W32_SYNC_MAX)
+        return (struct W32SyncObject*)0;
+    struct W32SyncObject* object = &w32_sync_objects[value - 0x5100];
+    return object->used ? object : (struct W32SyncObject*)0;
+}
+W32_SHELL_HELPER void* w32_sync_new(int kind, const char* name,
+                                    int* already_exists) {
+    if (already_exists) *already_exists = 0;
+    if (name && name[0]) {
+        for (int i = 0; i < W32_SYNC_MAX; ++i) {
+            if (w32_sync_objects[i].used &&
+                w32_sync_objects[i].kind == kind &&
+                w32_streq_ci(w32_sync_objects[i].name, name)) {
+                if (already_exists) *already_exists = 1;
+                w32_last_error = 183; // ERROR_ALREADY_EXISTS
+                return (void*)(unsigned long)(0x5100 + i);
+            }
+        }
+    }
+    for (int i = 0; i < W32_SYNC_MAX; ++i) {
+        if (w32_sync_objects[i].used) continue;
+        w32_shell_zero(&w32_sync_objects[i],
+                       (int)sizeof(w32_sync_objects[i]));
+        w32_sync_objects[i].used = 1;
+        w32_sync_objects[i].kind = kind;
+        if (name)
+            w32_copy_str(w32_sync_objects[i].name, 64, name);
+        return (void*)(unsigned long)(0x5100 + i);
+    }
+    w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+    return (void*)0;
+}
+W32_SHELL_API void* w32_shell_CreateEventW(void* security, int manual_reset,
+                                           int initial_state,
+                                           const unsigned short* name) {
+    (void)security;
+    char narrow[64];
+    narrow[0] = '\0';
+    if (name) w32_copy_wstr(narrow, sizeof(narrow), name);
+    int exists = 0;
+    void* handle = w32_sync_new(W32_SYNC_EVENT, narrow, &exists);
+    if (handle && !exists) {
+        struct W32SyncObject* object = w32_sync_of(handle);
+        object->manual_reset = manual_reset;
+        object->signaled = initial_state;
+    }
+    return handle;
+}
+W32_SHELL_API void* w32_shell_CreateEventA(void* security, int manual_reset,
+                                           int initial_state,
+                                           const char* name) {
+    (void)security;
+    int exists = 0;
+    void* handle = w32_sync_new(W32_SYNC_EVENT, name ? name : "",
+                                &exists);
+    if (handle && !exists) {
+        struct W32SyncObject* object = w32_sync_of(handle);
+        object->manual_reset = manual_reset;
+        object->signaled = initial_state;
+    }
+    return handle;
+}
+W32_SHELL_API void* w32_shell_CreateMutexA(void* security, int initial_owner,
+                                           const char* name) {
+    (void)security;
+    int exists = 0;
+    void* handle = w32_sync_new(W32_SYNC_MUTEX, name ? name : "",
+                                &exists);
+    if (handle && !exists && initial_owner) {
+        struct W32SyncObject* object = w32_sync_of(handle);
+        object->owner = w32_GetCurrentProcessId();
+        object->count = 1;
+    }
+    return handle;
+}
+W32_SHELL_API void* w32_shell_CreateMutexW(void* security, int initial_owner,
+                                           const unsigned short* name) {
+    (void)security;
+    char narrow[64];
+    narrow[0] = '\0';
+    if (name) w32_copy_wstr(narrow, sizeof(narrow), name);
+    int exists = 0;
+    void* handle = w32_sync_new(W32_SYNC_MUTEX, narrow, &exists);
+    if (handle && !exists && initial_owner) {
+        struct W32SyncObject* object = w32_sync_of(handle);
+        object->owner = w32_GetCurrentProcessId();
+        object->count = 1;
+    }
+    return handle;
+}
+W32_SHELL_API void* w32_shell_CreateSemaphoreW(void* security,
+                                               int initial_count,
+                                               int max_count,
+                                               const unsigned short* name) {
+    (void)security;
+    if (max_count <= 0 || initial_count < 0 || initial_count > max_count) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    char narrow[64];
+    narrow[0] = '\0';
+    if (name) w32_copy_wstr(narrow, sizeof(narrow), name);
+    int exists = 0;
+    void* handle = w32_sync_new(W32_SYNC_SEMAPHORE, narrow, &exists);
+    if (handle && !exists) {
+        struct W32SyncObject* object = w32_sync_of(handle);
+        object->count = initial_count;
+        object->max_count = max_count;
+    }
+    return handle;
+}
+W32_SHELL_HELPER int w32_sync_is_signaled(struct W32SyncObject* object) {
+    if (object->kind == W32_SYNC_EVENT) return object->signaled;
+    if (object->kind == W32_SYNC_SEMAPHORE) return object->count > 0;
+    if (object->kind == W32_SYNC_MUTEX)
+        return object->owner == 0 ||
+               object->owner == w32_GetCurrentProcessId();
+    return 0;
+}
+W32_SHELL_HELPER void w32_sync_consume(struct W32SyncObject* object) {
+    if (object->kind == W32_SYNC_EVENT && !object->manual_reset)
+        object->signaled = 0;
+    if (object->kind == W32_SYNC_SEMAPHORE && object->count > 0)
+        --object->count;
+    if (object->kind == W32_SYNC_MUTEX) {
+        object->owner = w32_GetCurrentProcessId();
+        ++object->count;
+    }
+}
+// WAIT_OBJECT_0 0, WAIT_TIMEOUT 258, WAIT_FAILED 0xFFFFFFFF.
+W32_SHELL_API w32_u32 w32_shell_WaitForSingleObject(void* handle,
+                                                    w32_u32 milliseconds) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object) {
+        w32_last_error = 6; // ERROR_INVALID_HANDLE
+        return 0xFFFFFFFFu;
+    }
+    if (w32_sync_is_signaled(object)) {
+        w32_sync_consume(object);
+        return 0;
+    }
+    if (milliseconds == 0) return 258;
+    // Nothing else can signal it in a single-thread runtime; sleep
+    // the requested time (capped like the existing wait) and time
+    // out. INFINITE waits would hang forever, so they time out
+    // after the cap instead -- documented difference.
+    w32_Sleep(milliseconds == 0xFFFFFFFFu || milliseconds > 5000
+                  ? 5000
+                  : milliseconds);
+    if (w32_sync_is_signaled(object)) {
+        w32_sync_consume(object);
+        return 0;
+    }
+    return 258;
+}
+W32_SHELL_API w32_u32 w32_WaitForMultipleObjects(w32_u32 count,
+                                                 void** handles,
+                                                 int wait_all,
+                                                 w32_u32 milliseconds) {
+    if (!handles || count == 0 || count > 64) {
+        w32_last_error = 87;
+        return 0xFFFFFFFFu;
+    }
+    for (w32_u32 i = 0; i < count; ++i) {
+        if (!w32_sync_of(handles[i])) {
+            w32_last_error = 6;
+            return 0xFFFFFFFFu;
+        }
+    }
+    for (;;) {
+        if (wait_all) {
+            int all = 1;
+            for (w32_u32 i = 0; i < count; ++i)
+                if (!w32_sync_is_signaled(w32_sync_of(handles[i])))
+                    all = 0;
+            if (all) {
+                for (w32_u32 i = 0; i < count; ++i)
+                    w32_sync_consume(w32_sync_of(handles[i]));
+                return 0;
+            }
+        } else {
+            for (w32_u32 i = 0; i < count; ++i) {
+                struct W32SyncObject* object = w32_sync_of(handles[i]);
+                if (w32_sync_is_signaled(object)) {
+                    w32_sync_consume(object);
+                    return i; // WAIT_OBJECT_0 + index
+                }
+            }
+        }
+        if (milliseconds == 0) return 258;
+        w32_Sleep(milliseconds == 0xFFFFFFFFu || milliseconds > 5000
+                      ? 5000
+                      : milliseconds);
+        milliseconds = 0; // one sleep, then re-check and time out
+    }
+}
+W32_SHELL_API int w32_shell_SetEvent(void* handle) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_EVENT) {
+        w32_last_error = 6;
+        return 0;
+    }
+    object->signaled = 1;
+    return 1;
+}
+W32_SHELL_API int w32_shell_ResetEvent(void* handle) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_EVENT) {
+        w32_last_error = 6;
+        return 0;
+    }
+    object->signaled = 0;
+    return 1;
+}
+W32_SHELL_API int w32_shell_ReleaseMutex(void* handle) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_MUTEX) {
+        w32_last_error = 6;
+        return 0;
+    }
+    if (object->owner != w32_GetCurrentProcessId() || object->count <= 0) {
+        w32_last_error = 288; // ERROR_NOT_OWNER
+        return 0;
+    }
+    if (--object->count == 0) object->owner = 0;
+    return 1;
+}
+W32_SHELL_API int w32_ReleaseSemaphore(void* handle, int release_count,
+                                       int* previous_count) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_SEMAPHORE) {
+        w32_last_error = 6;
+        return 0;
+    }
+    if (previous_count) *previous_count = object->count;
+    if (release_count <= 0 ||
+        object->count + release_count > object->max_count) {
+        w32_last_error = 298; // ERROR_TOO_MANY_POSTS
+        return 0;
+    }
+    object->count += release_count;
+    return 1;
+}
+// Process creation: one PE program runs at a time with global
+// runtime state, so a child process cannot start yet.
+struct W32ProcessInformation {
+    void* process;
+    void* thread;
+    w32_u32 process_id;
+    w32_u32 thread_id;
+};
+W32_SHELL_API int w32_CreateProcessW(const unsigned short* app_name,
+                                     unsigned short* command_line,
+                                     void* process_security,
+                                     void* thread_security,
+                                     int inherit_handles,
+                                     w32_u32 creation_flags,
+                                     void* environment,
+                                     const unsigned short* current_dir,
+                                     void* startup_info,
+                                     struct W32ProcessInformation* info) {
+    (void)process_security; (void)thread_security;
+    (void)inherit_handles; (void)creation_flags; (void)environment;
+    (void)current_dir; (void)startup_info;
+    if (info) w32_shell_zero(info, (int)sizeof(*info));
+    if (!app_name && !command_line) {
+        w32_last_error = 87;
+        return 0;
+    }
+    char path[260];
+    path[0] = '\0';
+    if (app_name) w32_copy_wstr(path, sizeof(path), app_name);
+    else w32_copy_wstr(path, sizeof(path), command_line);
+    // A missing executable is ERROR_FILE_NOT_FOUND on Windows; an
+    // existing one still cannot launch here (120).
+    char exe[260];
+    int ei = 0;
+    int quoted = path[0] == '"';
+    for (int i = quoted ? 1 : 0; path[i] && ei < 259; ++i) {
+        if (quoted && path[i] == '"') break;
+        if (!quoted && path[i] == ' ') break;
+        exe[ei++] = path[i];
+    }
+    exe[ei] = '\0';
+    int is_dir = 0;
+    if (w32_shell_is_absolute_winpath(exe) &&
+        !w32_shell_stat_winpath(exe, &is_dir)) {
+        w32_last_error = 2;
+        return 0;
+    }
+    w32_last_error = 120; // ERROR_CALL_NOT_IMPLEMENTED
+    return 0;
+}
+W32_SHELL_API int w32_CreateProcessA(const char* app_name,
+                                     char* command_line,
+                                     void* process_security,
+                                     void* thread_security,
+                                     int inherit_handles,
+                                     w32_u32 creation_flags,
+                                     void* environment,
+                                     const char* current_dir,
+                                     void* startup_info,
+                                     struct W32ProcessInformation* info) {
+    (void)process_security; (void)thread_security;
+    (void)inherit_handles; (void)creation_flags; (void)environment;
+    (void)current_dir; (void)startup_info;
+    if (info) w32_shell_zero(info, (int)sizeof(*info));
+    if (!app_name && !command_line) {
+        w32_last_error = 87;
+        return 0;
+    }
+    const char* path = app_name ? app_name : command_line;
+    char exe[260];
+    int ei = 0;
+    int quoted = path[0] == '"';
+    for (int i = quoted ? 1 : 0; path[i] && ei < 259; ++i) {
+        if (quoted && path[i] == '"') break;
+        if (!quoted && path[i] == ' ') break;
+        exe[ei++] = path[i];
+    }
+    exe[ei] = '\0';
+    int is_dir = 0;
+    if (w32_shell_is_absolute_winpath(exe) &&
+        !w32_shell_stat_winpath(exe, &is_dir)) {
+        w32_last_error = 2;
+        return 0;
+    }
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API void* w32_GetCurrentProcess(void) {
+    return (void*)(unsigned long)-1; // pseudo-handle
+}
+W32_SHELL_API void* w32_GetCurrentThread(void) {
+    return (void*)(unsigned long)-2; // pseudo-handle
+}
+W32_SHELL_API w32_u32 w32_GetProcessId(void* process) {
+    if (process == (void*)(unsigned long)-1)
+        return w32_GetCurrentProcessId();
+    w32_last_error = 6;
+    return 0;
+}
+W32_SHELL_API int w32_TerminateProcess(void* process, w32_u32 exit_code) {
+    (void)exit_code;
+    if (process == (void*)(unsigned long)-1) {
+        w32_last_error = 5; // ERROR_ACCESS_DENIED for self here
+        return 0;
+    }
+    w32_last_error = 6;
+    return 0;
+}
+W32_SHELL_API int w32_GetExitCodeProcess(void* process,
+                                         w32_u32* exit_code) {
+    (void)process;
+    if (exit_code) *exit_code = 259; // STILL_ACTIVE shape
+    w32_last_error = 6;              // no child process handles exist
+    return 0;
+}
+W32_SHELL_API int w32_DuplicateHandle(void* source_process, void* source,
+                                      void* target_process, void** target,
+                                      w32_u32 access, int inherit,
+                                      w32_u32 options) {
+    (void)source_process; (void)source; (void)target_process;
+    (void)access; (void)inherit; (void)options;
+    if (target) *target = (void*)0;
+    w32_last_error = 120;
+    return 0;
+}
+// One fixed drive, matching w32_map_path: only C: is modelled.
+W32_SHELL_API w32_u32 w32_GetDriveTypeW(const unsigned short* root) {
+    char narrow[64];
+    narrow[0] = '\0';
+    if (root) w32_copy_wstr(narrow, sizeof(narrow), root);
+    if ((narrow[0] == 'C' || narrow[0] == 'c') && narrow[1] == ':')
+        return 3; // DRIVE_FIXED
+    if (!narrow[0]) return 3; // current drive is C:
+    return 1;                 // DRIVE_NO_ROOT_DIR
+}
+W32_SHELL_API w32_u32 w32_GetDriveTypeA(const char* root) {
+    if (!root || !root[0]) return 3;
+    if ((root[0] == 'C' || root[0] == 'c') && root[1] == ':') return 3;
+    return 1;
+}
+W32_SHELL_API w32_u32 w32_GetLogicalDrives(void) {
+    return 1u << 2; // C: only
+}
+W32_SHELL_API w32_u32 w32_GetLogicalDriveStringsW(w32_u32 cap,
+                                                  unsigned short* buffer) {
+    // "C:\\\0\0" is 5 code units including both terminators.
+    if (!buffer || cap < 5) return 5;
+    w32_copy_to_wstr(buffer, (int)cap, "C:\\");
+    buffer[3] = 0;
+    buffer[4] = 0;
+    return 4; // excluding the final terminator, as Windows
+}
+W32_SHELL_API w32_u32 w32_GetLogicalDriveStringsA(w32_u32 cap,
+                                                  char* buffer) {
+    if (!buffer || cap < 5) return 5;
+    w32_copy_str(buffer, (int)cap, "C:\\");
+    buffer[3] = '\0';
+    buffer[4] = '\0';
+    return 4;
+}
+W32_SHELL_API int w32_GetDiskFreeSpaceExW(const unsigned short* directory,
+                                          w32_u64* free_available,
+                                          w32_u64* total,
+                                          w32_u64* total_free) {
+    (void)directory;
+    // The VFS exposes no capacity; inventing numbers would be a
+    // fake success, so fail until a statfs-style syscall exists.
+    if (free_available) *free_available = 0;
+    if (total) *total = 0;
+    if (total_free) *total_free = 0;
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API int w32_GetVolumeInformationW(
+    const unsigned short* root, unsigned short* volume_name,
+    w32_u32 volume_name_cap, w32_u32* serial, w32_u32* max_component,
+    w32_u32* flags, unsigned short* file_system, w32_u32 file_system_cap) {
+    (void)root;
+    if (volume_name && volume_name_cap > 0) volume_name[0] = 0;
+    if (serial) *serial = 0;
+    if (max_component) *max_component = 0;
+    if (flags) *flags = 0;
+    if (file_system && file_system_cap > 0) file_system[0] = 0;
+    w32_last_error = 120; // no volume model yet
+    return 0;
+}
+
+// ---- path helpers (shlwapi) -------------------------------------------
+W32_SHELL_API int w32_PathFileExistsW(const unsigned short* path) {
+    if (!path) return 0;
+    char narrow[260];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    int is_dir = 0;
+    return w32_shell_stat_winpath(narrow, &is_dir);
+}
+W32_SHELL_API int w32_PathFileExistsA(const char* path) {
+    if (!path) return 0;
+    int is_dir = 0;
+    return w32_shell_stat_winpath(path, &is_dir);
+}
+W32_SHELL_API int w32_PathIsDirectoryW(const unsigned short* path) {
+    if (!path) return 0;
+    char narrow[260];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    int is_dir = 0;
+    return w32_shell_stat_winpath(narrow, &is_dir) && is_dir
+               ? 0x10 // FILE_ATTRIBUTE_DIRECTORY, as Windows returns
+               : 0;
+}
+W32_SHELL_API int w32_PathIsDirectoryA(const char* path) {
+    if (!path) return 0;
+    int is_dir = 0;
+    return w32_shell_stat_winpath(path, &is_dir) && is_dir ? 0x10 : 0;
+}
+W32_SHELL_API int w32_PathIsDirectoryEmptyW(const unsigned short* path) {
+    if (!path) return 0;
+    char narrow[260], mapped[256];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(narrow, &is_dir) || !is_dir) return 0;
+    w32_map_path(narrow, mapped, sizeof(mapped));
+    struct sagami_dir_entry entry;
+    return sagami_readdir(mapped, 0, &entry) < 0;
+}
+W32_SHELL_HELPER int w32_shell_path_combine(char* out, int cap,
+                                            const char* dir,
+                                            const char* file) {
+    if (!out) return 0;
+    out[0] = '\0';
+    if (!file || !file[0]) {
+        if (dir) w32_copy_str(out, cap, dir);
+        return out[0] != '\0';
+    }
+    if (w32_shell_is_absolute_winpath(file) || !dir || !dir[0]) {
+        w32_copy_str(out, cap, file);
+        return 1;
+    }
+    w32_shell_join(out, cap, dir, file);
+    return 1;
+}
+W32_SHELL_API unsigned short* w32_PathCombineW(unsigned short* out,
+                                               const unsigned short* dir,
+                                               const unsigned short* file) {
+    if (!out) return (unsigned short*)0;
+    char dir_narrow[260], file_narrow[260], combined[260];
+    dir_narrow[0] = '\0';
+    file_narrow[0] = '\0';
+    if (dir) w32_copy_wstr(dir_narrow, sizeof(dir_narrow), dir);
+    if (file) w32_copy_wstr(file_narrow, sizeof(file_narrow), file);
+    if (!w32_shell_path_combine(combined, sizeof(combined), dir_narrow,
+                                file_narrow)) {
+        out[0] = 0;
+        return (unsigned short*)0;
+    }
+    w32_copy_to_wstr(out, 260, combined);
+    return out;
+}
+W32_SHELL_API char* w32_PathCombineA(char* out, const char* dir,
+                                     const char* file) {
+    if (!out) return (char*)0;
+    if (!w32_shell_path_combine(out, 260, dir, file)) return (char*)0;
+    return out;
+}
+W32_SHELL_API unsigned short* w32_PathFindFileNameW(
+    const unsigned short* path) {
+    if (!path) return (unsigned short*)0;
+    const unsigned short* base = path;
+    for (int i = 0; path[i]; ++i)
+        if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
+    return (unsigned short*)base;
+}
+W32_SHELL_API char* w32_PathFindFileNameA(const char* path) {
+    if (!path) return (char*)0;
+    return (char*)w32_shell_basename(path);
+}
+W32_SHELL_API unsigned short* w32_PathFindExtensionW(
+    const unsigned short* path) {
+    if (!path) return (unsigned short*)0;
+    const unsigned short* base = w32_PathFindFileNameW(path);
+    const unsigned short* dot = (const unsigned short*)0;
+    for (int i = 0; base[i]; ++i)
+        if (base[i] == '.') dot = base + i;
+    if (!dot || dot == base)
+        return (unsigned short*)(base + w32_wstrlen(base));
+    return (unsigned short*)dot;
+}
+W32_SHELL_API char* w32_PathFindExtensionA(const char* path) {
+    if (!path) return (char*)0;
+    const char* base = w32_shell_basename(path);
+    const char* dot = (const char*)0;
+    for (int i = 0; base[i]; ++i)
+        if (base[i] == '.') dot = base + i;
+    if (!dot || dot == base) return (char*)(base + w32_strlen(base));
+    return (char*)dot;
+}
+W32_SHELL_API int w32_PathRemoveFileSpecW(unsigned short* path) {
+    if (!path) return 0;
+    int last = -1;
+    for (int i = 0; path[i]; ++i)
+        if (path[i] == '\\' || path[i] == '/') last = i;
+    if (last < 0) {
+        path[0] = 0;
+        return 0;
+    }
+    if (last == 2 && path[1] == ':') { // keep "C:\"
+        path[3] = 0;
+        return 1;
+    }
+    path[last] = 0;
+    return 1;
+}
+W32_SHELL_API int w32_PathRemoveFileSpecA(char* path) {
+    if (!path) return 0;
+    int last = -1;
+    for (int i = 0; path[i]; ++i)
+        if (path[i] == '\\' || path[i] == '/') last = i;
+    if (last < 0) {
+        path[0] = '\0';
+        return 0;
+    }
+    if (last == 2 && path[1] == ':') {
+        path[3] = '\0';
+        return 1;
+    }
+    path[last] = '\0';
+    return 1;
+}
+W32_SHELL_API unsigned short* w32_PathAddBackslashW(unsigned short* path) {
+    if (!path) return (unsigned short*)0;
+    int len = w32_wstrlen(path);
+    if (len == 0 || path[len - 1] == '\\' || path[len - 1] == '/')
+        return path;
+    if (len + 2 > 260) return (unsigned short*)0;
+    path[len] = '\\';
+    path[len + 1] = 0;
+    return path;
+}
+W32_SHELL_API int w32_PathIsRelativeW(const unsigned short* path) {
+    if (!path || !path[0]) return 1;
+    if (path[0] == '\\' || path[0] == '/') return 0;
+    if (path[1] == ':') return 0;
+    return 1;
+}
+W32_SHELL_API int w32_PathIsRelativeA(const char* path) {
+    if (!path || !path[0]) return 1;
+    return !w32_shell_is_absolute_winpath(path);
+}
+// Lexical canonicalisation: resolve "." and ".." components without
+// touching the disk, like PathCanonicalize.
+W32_SHELL_HELPER int w32_shell_canonicalise(const char* path, char* out,
+                                            int cap) {
+    char work[260];
+    w32_copy_str(work, sizeof(work), path);
+    w32_shell_normalise(work);
+    char parts[32][64];
+    int part_count = 0;
+    char prefix[8] = "";
+    const char* rest = work;
+    if (work[1] == ':') {
+        prefix[0] = work[0];
+        prefix[1] = ':';
+        prefix[2] = '\\';
+        prefix[3] = '\0';
+        rest = work + 2;
+        if (*rest == '\\') ++rest;
+    } else if (work[0] == '\\') {
+        w32_copy_str(prefix, sizeof(prefix), "\\");
+        rest = work + 1;
+    }
+    char component[64];
+    int ci = 0;
+    for (int i = 0;; ++i) {
+        char ch = rest[i];
+        if (ch == '\\' || ch == '\0') {
+            component[ci] = '\0';
+            if (ci > 0 && !w32_shell_streq(component, ".")) {
+                if (w32_shell_streq(component, "..")) {
+                    if (part_count > 0 &&
+                        !w32_shell_streq(parts[part_count - 1], "..")) {
+                        --part_count;
+                    } else if (!prefix[0] && part_count < 32) {
+                        w32_copy_str(parts[part_count++], 64, "..");
+                    }
+                } else if (part_count < 32) {
+                    w32_copy_str(parts[part_count++], 64, component);
+                }
+            }
+            ci = 0;
+            if (ch == '\0') break;
+        } else if (ci + 1 < (int)sizeof(component)) {
+            component[ci++] = ch;
+        }
+    }
+    w32_copy_str(out, cap, prefix);
+    for (int i = 0; i < part_count; ++i) {
+        int len = w32_strlen(out);
+        if (len > 0 && out[len - 1] != '\\')
+            w32_shell_cat(out, cap, "\\");
+        w32_shell_cat(out, cap, parts[i]);
+    }
+    if (!out[0]) w32_copy_str(out, cap, ".");
+    return 1;
+}
+W32_SHELL_API int w32_PathCanonicalizeW(unsigned short* out,
+                                        const unsigned short* path) {
+    if (!out || !path) return 0;
+    char narrow[260], canon[260];
+    w32_copy_wstr(narrow, sizeof(narrow), path);
+    if (!w32_shell_canonicalise(narrow, canon, sizeof(canon))) return 0;
+    w32_copy_to_wstr(out, 260, canon);
+    return 1;
+}
+W32_SHELL_API int w32_PathCanonicalizeA(char* out, const char* path) {
+    if (!out || !path) return 0;
+    return w32_shell_canonicalise(path, out, 260);
+}
+W32_SHELL_API void w32_PathStripPathW(unsigned short* path) {
+    if (!path) return;
+    const unsigned short* base = w32_PathFindFileNameW(path);
+    int i = 0;
+    while (base[i]) {
+        path[i] = base[i];
+        ++i;
+    }
+    path[i] = 0;
+}
+W32_SHELL_API int w32_PathMatchSpecW(const unsigned short* file,
+                                     const unsigned short* spec) {
+    (void)file; (void)spec;
+    w32_last_error = 120; // wildcard matching is not wired yet
+    return 0;
+}
+
+// ---- common controls / shell window (honest absence) ------------------
+// SysListView32, SysTreeView32, ToolbarWindow32, RebarWindow32 and
+// friends are not registered window classes in this runtime yet, so
+// InitCommonControlsEx fails and CreateWindow for them keeps
+// failing with ERROR_CANNOT_FIND_WND_CLASS. That is the honest
+// chain; registering empty classes would fake an Explorer view.
+struct W32InitCommonControlsEx {
+    w32_u32 size;
+    w32_u32 classes; // ICC_*
+};
+W32_SHELL_API int w32_InitCommonControlsEx(
+    const struct W32InitCommonControlsEx* init) {
+    if (!init || init->size < sizeof(*init)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API void w32_InitCommonControls(void) {
+    w32_last_error = 120; // void API: downstream class creation fails
+}
+W32_SHELL_API void* w32_GetShellWindow(void) {
+    return (void*)0; // no shell window exists yet
+}
+W32_SHELL_API int w32_RegisterShellHookWindow(void* hwnd) {
+    (void)hwnd;
+    w32_last_error = 120;
+    return 0;
+}
+W32_SHELL_API int w32_DeregisterShellHookWindow(void* hwnd) {
+    (void)hwnd;
+    w32_last_error = 120;
+    return 0;
+}
+
+// Windows x64 structure layouts, checked at compile time.
+_Static_assert(sizeof(W32Guid) == 16, "GUID size");
+_Static_assert(sizeof(struct W32StrRet) == 272, "STRRET size");
+_Static_assert(sizeof(struct W32ShFileInfoW) == 696, "SHFILEINFOW size");
+_Static_assert(sizeof(struct W32ShFileInfoA) == 360, "SHFILEINFOA size");
+_Static_assert(sizeof(struct W32ShellExecuteInfoW) == 112,
+               "SHELLEXECUTEINFOW size");
+_Static_assert(sizeof(struct W32ShellExecuteInfoA) == 112,
+               "SHELLEXECUTEINFOA size");
+_Static_assert(sizeof(struct W32ShFileOpW) == 56, "SHFILEOPSTRUCTW size");
+_Static_assert(sizeof(struct W32ShFileOpA) == 56, "SHFILEOPSTRUCTA size");
+_Static_assert(sizeof(struct W32ProcessInformation) == 24,
+               "PROCESS_INFORMATION size");
+_Static_assert(sizeof(struct W32InitCommonControlsEx) == 8,
+               "INITCOMMONCONTROLSEX size");
+
+// ---- reset -------------------------------------------------------------
+// Call from w32_reset_runtime() so each PE program starts with a
+// clean apartment, registry, sync table and class registrations.
+static __attribute__((used)) void w32_shell_reset(void) {
+    w32_com_ref_count = 0;
+    w32_com_mode = 0;
+    w32_com_lock_count = 0;
+    for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
+        w32_external_classes[i].used = 0;
+    for (int i = 0; i < W32_SYNC_MAX; ++i) w32_sync_objects[i].used = 0;
+    w32_reg_seeded = 0;
+    w32_reg_seed();
+}
+
+// ---- connection points (for the parent agent) --------------------------
+// 1. win32_command.h include order:
+//      #include "win32_kernel.h"
+//      #include "win32_shell.h"   // add here, before win32_misc.h
+// 2. win32_pe.h w32_reset_runtime(): add w32_shell_reset();
+// 3. win32_symbols.h: add the registrations below. Names already
+//    registered there must NOT be duplicated: CreateEventW and
+//    CreateMutexW currently point at w32_CreateEventA /
+//    w32_CreateMutexA; repoint them at w32_shell_CreateEventW /
+//    w32_shell_CreateMutexW, and SetEvent/ResetEvent/ReleaseMutex/
+//    WaitForSingleObject at the w32_shell_* versions when ready
+//    (behaviour change: unsignalled waits time out instead of
+//    succeeding immediately -- that is the Windows behaviour).
+// 4. win32_kernel.h w32_GetModuleHandleA: optionally return the
+//    same tags w32_LoadLibraryA uses for advapi32 (0x1100),
+//    shell32 (0x1101), comctl32 (0x1102), ole32 (0x1104),
+//    shlwapi (0x110A). GetProcAddress already resolves by name.
+// 5. userland/win32/*.def for test programs: ole32.def,
+//    shell32.def, advapi32.def, shlwapi.def are new files next to
+//    the existing .def files; kernel32.def additions needed for
+//    CreateProcessW/A, WaitForMultipleObjects (present),
+//    CreateSemaphoreW, ReleaseSemaphore, GetCurrentProcess,
+//    GetCurrentThread, GetDriveTypeW/A, GetLogicalDriveStringsW/A,
+//    GetDiskFreeSpaceExW, GetVolumeInformationW, DuplicateHandle,
+//    TerminateProcess, GetExitCodeProcess, GetProcessId.
+//    user32.def additions: GetShellWindow,
+//    RegisterShellHookWindow, DeregisterShellHookWindow.
+//
+// Registration lines (paste into w32_symbols[]):
+//    W32_SYM("ole32", "CoInitializeEx", w32_CoInitializeEx),
+//    W32_SYM("ole32", "CoInitialize", w32_CoInitialize),
+//    W32_SYM("ole32", "CoUninitialize", w32_CoUninitialize),
+//    W32_SYM("ole32", "OleInitialize", w32_OleInitialize),
+//    W32_SYM("ole32", "OleUninitialize", w32_OleUninitialize),
+//    W32_SYM("ole32", "CoCreateInstance", w32_CoCreateInstance),
+//    W32_SYM("ole32", "CoCreateInstanceEx", w32_CoCreateInstanceEx),
+//    W32_SYM("ole32", "CoGetClassObject", w32_CoGetClassObject),
+//    W32_SYM("ole32", "CoRegisterClassObject", w32_CoRegisterClassObject),
+//    W32_SYM("ole32", "CoRevokeClassObject", w32_CoRevokeClassObject),
+//    W32_SYM("ole32", "CoTaskMemAlloc", w32_CoTaskMemAlloc),
+//    W32_SYM("ole32", "CoTaskMemRealloc", w32_CoTaskMemRealloc),
+//    W32_SYM("ole32", "CoTaskMemFree", w32_CoTaskMemFree),
+//    W32_SYM("ole32", "CoGetMalloc", w32_CoGetMalloc),
+//    W32_SYM("ole32", "CoFreeUnusedLibraries", w32_CoFreeUnusedLibraries),
+//    W32_SYM("ole32", "StringFromGUID2", w32_StringFromGUID2),
+//    W32_SYM("ole32", "StringFromCLSID", w32_StringFromCLSID),
+//    W32_SYM("ole32", "StringFromIID", w32_StringFromIID),
+//    W32_SYM("ole32", "CLSIDFromString", w32_CLSIDFromString),
+//    W32_SYM("ole32", "IIDFromString", w32_IIDFromString),
+//    W32_SYM("ole32", "CLSIDFromProgID", w32_CLSIDFromProgID),
+//    W32_SYM("ole32", "ProgIDFromCLSID", w32_ProgIDFromCLSID),
+//    W32_SYM("ole32", "RegisterDragDrop", w32_RegisterDragDrop),
+//    W32_SYM("ole32", "RevokeDragDrop", w32_RevokeDragDrop),
+//    W32_SYM("ole32", "DoDragDrop", w32_DoDragDrop),
+//    W32_SYM("ole32", "OleSetClipboard", w32_OleSetClipboard),
+//    W32_SYM("ole32", "OleGetClipboard", w32_OleGetClipboard),
+//    W32_SYM("ole32", "OleIsCurrentClipboard", w32_OleIsCurrentClipboard),
+//    W32_SYM("shell32", "SHGetKnownFolderPath", w32_SHGetKnownFolderPath),
+//    W32_SYM("shell32", "SHGetKnownFolderIDList", w32_SHGetKnownFolderIDList),
+//    W32_SYM("shell32", "SHGetFolderPathW", w32_SHGetFolderPathW),
+//    W32_SYM("shell32", "SHGetFolderPathA", w32_SHGetFolderPathA),
+//    W32_SYM("shell32", "SHGetSpecialFolderPathW", w32_SHGetSpecialFolderPathW),
+//    W32_SYM("shell32", "SHGetSpecialFolderPathA", w32_SHGetSpecialFolderPathA),
+//    W32_SYM("shell32", "SHGetSpecialFolderLocation", w32_SHGetSpecialFolderLocation),
+//    W32_SYM("shell32", "SHGetDesktopFolder", w32_SHGetDesktopFolder),
+//    W32_SYM("shell32", "SHParseDisplayName", w32_SHParseDisplayName),
+//    W32_SYM("shell32", "ILFree", w32_ILFree),
+//    W32_SYM("shell32", "ILClone", w32_ILClone),
+//    W32_SYM("shell32", "ILCombine", w32_ILCombine),
+//    W32_SYM("shell32", "ILGetSize", w32_ILGetSize),
+//    W32_SYM("shell32", "ILIsEqual", w32_ILIsEqual),
+//    W32_SYM("shell32", "ILIsParent", w32_ILIsParent),
+//    W32_SYM("shell32", "ILFindLastID", w32_ILFindLastID),
+//    W32_SYM("shell32", "ILRemoveLastID", w32_ILRemoveLastID),
+//    W32_SYM("shell32", "ILCreateFromPathW", w32_ILCreateFromPathW),
+//    W32_SYM("shell32", "ILCreateFromPathA", w32_ILCreateFromPathA),
+//    W32_SYM("shell32", "SHGetPathFromIDListW", w32_SHGetPathFromIDListW),
+//    W32_SYM("shell32", "SHGetPathFromIDListA", w32_SHGetPathFromIDListA),
+//    W32_SYM("shell32", "SHGetPathFromIDListEx", w32_SHGetPathFromIDListEx),
+//    W32_SYM("shell32", "SHGetFileInfoW", w32_SHGetFileInfoW),
+//    W32_SYM("shell32", "SHGetFileInfoA", w32_SHGetFileInfoA),
+//    W32_SYM("shell32", "ShellExecuteExW", w32_ShellExecuteExW),
+//    W32_SYM("shell32", "ShellExecuteExA", w32_ShellExecuteExA),
+//    W32_SYM("shell32", "ShellExecuteW", w32_ShellExecuteW),
+//    W32_SYM("shell32", "ShellExecuteA", w32_ShellExecuteA),
+//    W32_SYM("shell32", "SHFileOperationW", w32_SHFileOperationW),
+//    W32_SYM("shell32", "SHFileOperationA", w32_SHFileOperationA),
+//    W32_SYM("shell32", "SHCreateDirectoryExW", w32_SHCreateDirectoryExW),
+//    W32_SYM("shell32", "SHCreateDirectory", w32_SHCreateDirectory),
+//    W32_SYM("shell32", "SHChangeNotify", w32_SHChangeNotify),
+//    W32_SYM("shell32", "SHBrowseForFolderW", w32_SHBrowseForFolderW),
+//    W32_SYM("shell32", "Shell_NotifyIconW", w32_Shell_NotifyIconW),
+//    W32_SYM("shell32", "Shell_NotifyIconA", w32_Shell_NotifyIconA),
+//    W32_SYM("shell32", "SHAppBarMessage", w32_SHAppBarMessage),
+//    W32_SYM("shell32", "ExtractIconExW", w32_ExtractIconExW),
+//    W32_SYM("shell32", "DragAcceptFiles", w32_DragAcceptFiles),
+//    W32_SYM("shell32", "DragQueryFileW", w32_DragQueryFileW),
+//    W32_SYM("shell32", "DragQueryFileA", w32_DragQueryFileA),
+//    W32_SYM("shell32", "DragFinish", w32_DragFinish),
+//    W32_SYM("shell32", "DragQueryPoint", w32_DragQueryPoint),
+//    W32_SYM("shell32", "CommandLineToArgvW", w32_CommandLineToArgvW),
+//    W32_SYM("advapi32", "RegOpenKeyExW", w32_RegOpenKeyExW),
+//    W32_SYM("advapi32", "RegOpenKeyExA", w32_RegOpenKeyExA),
+//    W32_SYM("advapi32", "RegCreateKeyExW", w32_RegCreateKeyExW),
+//    W32_SYM("advapi32", "RegCreateKeyExA", w32_RegCreateKeyExA),
+//    W32_SYM("advapi32", "RegCloseKey", w32_RegCloseKey),
+//    W32_SYM("advapi32", "RegFlushKey", w32_RegFlushKey),
+//    W32_SYM("advapi32", "RegQueryValueExW", w32_RegQueryValueExW),
+//    W32_SYM("advapi32", "RegQueryValueExA", w32_RegQueryValueExA),
+//    W32_SYM("advapi32", "RegSetValueExW", w32_RegSetValueExW),
+//    W32_SYM("advapi32", "RegSetValueExA", w32_RegSetValueExA),
+//    W32_SYM("advapi32", "RegDeleteValueW", w32_RegDeleteValueW),
+//    W32_SYM("advapi32", "RegDeleteValueA", w32_RegDeleteValueA),
+//    W32_SYM("advapi32", "RegDeleteKeyW", w32_RegDeleteKeyW),
+//    W32_SYM("advapi32", "RegDeleteKeyA", w32_RegDeleteKeyA),
+//    W32_SYM("advapi32", "RegEnumKeyExW", w32_RegEnumKeyExW),
+//    W32_SYM("advapi32", "RegEnumValueW", w32_RegEnumValueW),
+//    W32_SYM("advapi32", "RegQueryInfoKeyW", w32_RegQueryInfoKeyW),
+//    W32_SYM("advapi32", "OpenProcessToken", w32_OpenProcessToken),
+//    W32_SYM("advapi32", "GetTokenInformation", w32_GetTokenInformation),
+//    W32_SYM("kernel32", "WaitForMultipleObjects", w32_WaitForMultipleObjects),
+//    W32_SYM("kernel32", "CreateSemaphoreW", w32_shell_CreateSemaphoreW),
+//    W32_SYM("kernel32", "ReleaseSemaphore", w32_ReleaseSemaphore),
+//    W32_SYM("kernel32", "CreateProcessW", w32_CreateProcessW),
+//    W32_SYM("kernel32", "CreateProcessA", w32_CreateProcessA),
+//    W32_SYM("kernel32", "GetCurrentProcess", w32_GetCurrentProcess),
+//    W32_SYM("kernel32", "GetCurrentThread", w32_GetCurrentThread),
+//    W32_SYM("kernel32", "GetProcessId", w32_GetProcessId),
+//    W32_SYM("kernel32", "TerminateProcess", w32_TerminateProcess),
+//    W32_SYM("kernel32", "GetExitCodeProcess", w32_GetExitCodeProcess),
+//    W32_SYM("kernel32", "DuplicateHandle", w32_DuplicateHandle),
+//    W32_SYM("kernel32", "GetDriveTypeW", w32_GetDriveTypeW),
+//    W32_SYM("kernel32", "GetDriveTypeA", w32_GetDriveTypeA),
+//    W32_SYM("kernel32", "GetLogicalDrives", w32_GetLogicalDrives),
+//    W32_SYM("kernel32", "GetLogicalDriveStringsW", w32_GetLogicalDriveStringsW),
+//    W32_SYM("kernel32", "GetLogicalDriveStringsA", w32_GetLogicalDriveStringsA),
+//    W32_SYM("kernel32", "GetDiskFreeSpaceExW", w32_GetDiskFreeSpaceExW),
+//    W32_SYM("kernel32", "GetVolumeInformationW", w32_GetVolumeInformationW),
+//    W32_SYM("shlwapi", "PathFileExistsW", w32_PathFileExistsW),
+//    W32_SYM("shlwapi", "PathFileExistsA", w32_PathFileExistsA),
+//    W32_SYM("shlwapi", "PathIsDirectoryW", w32_PathIsDirectoryW),
+//    W32_SYM("shlwapi", "PathIsDirectoryA", w32_PathIsDirectoryA),
+//    W32_SYM("shlwapi", "PathIsDirectoryEmptyW", w32_PathIsDirectoryEmptyW),
+//    W32_SYM("shlwapi", "PathCombineW", w32_PathCombineW),
+//    W32_SYM("shlwapi", "PathCombineA", w32_PathCombineA),
+//    W32_SYM("shlwapi", "PathFindFileNameW", w32_PathFindFileNameW),
+//    W32_SYM("shlwapi", "PathFindFileNameA", w32_PathFindFileNameA),
+//    W32_SYM("shlwapi", "PathFindExtensionW", w32_PathFindExtensionW),
+//    W32_SYM("shlwapi", "PathFindExtensionA", w32_PathFindExtensionA),
+//    W32_SYM("shlwapi", "PathRemoveFileSpecW", w32_PathRemoveFileSpecW),
+//    W32_SYM("shlwapi", "PathRemoveFileSpecA", w32_PathRemoveFileSpecA),
+//    W32_SYM("shlwapi", "PathAddBackslashW", w32_PathAddBackslashW),
+//    W32_SYM("shlwapi", "PathIsRelativeW", w32_PathIsRelativeW),
+//    W32_SYM("shlwapi", "PathIsRelativeA", w32_PathIsRelativeA),
+//    W32_SYM("shlwapi", "PathCanonicalizeW", w32_PathCanonicalizeW),
+//    W32_SYM("shlwapi", "PathCanonicalizeA", w32_PathCanonicalizeA),
+//    W32_SYM("shlwapi", "PathStripPathW", w32_PathStripPathW),
+//    W32_SYM("shlwapi", "PathMatchSpecW", w32_PathMatchSpecW),
+//    W32_SYM("comctl32", "InitCommonControlsEx", w32_InitCommonControlsEx),
+//    W32_SYM("comctl32", "InitCommonControls", w32_InitCommonControls),
+//    W32_SYM("user32", "GetShellWindow", w32_GetShellWindow),
+//    W32_SYM("user32", "RegisterShellHookWindow", w32_RegisterShellHookWindow),
+//    W32_SYM("user32", "DeregisterShellHookWindow", w32_DeregisterShellHookWindow),
+//
+// REPLACE these existing registrations (do not add duplicates):
+//    W32_SYM("kernel32", "CreateEventA", w32_shell_CreateEventA),
+//    W32_SYM("kernel32", "CreateEventW", w32_shell_CreateEventW),
+//    W32_SYM("kernel32", "CreateMutexA", w32_shell_CreateMutexA),
+//    W32_SYM("kernel32", "CreateMutexW", w32_shell_CreateMutexW),
+//    W32_SYM("kernel32", "SetEvent", w32_shell_SetEvent),
+//    W32_SYM("kernel32", "ResetEvent", w32_shell_ResetEvent),
+//    W32_SYM("kernel32", "ReleaseMutex", w32_shell_ReleaseMutex),
+//    W32_SYM("kernel32", "WaitForSingleObject", w32_shell_WaitForSingleObject),
