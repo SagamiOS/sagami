@@ -89,12 +89,21 @@ static int python_file_open(void* ctx, const char* path, int mode) {
 
 static int python_file_read(void* ctx, int handle, char* buffer, int capacity) {
     (void)ctx;
+    // The kernel rejects single reads/writes over 4096 bytes.
+    if (capacity > 2048) capacity = 2048;
     return sagami_read(handle, buffer, capacity);
 }
 
 static int python_file_write(void* ctx, int handle, const char* text, int length) {
     (void)ctx;
-    return sagami_write(handle, text, length);
+    int total = 0;
+    while (total < length) {
+        int chunk = length - total > 2048 ? 2048 : length - total;
+        int written = sagami_write(handle, text + total, chunk);
+        if (written <= 0) return total > 0 ? total : written;
+        total += written;
+    }
+    return total;
 }
 
 static void python_file_close(void* ctx, int handle) {
@@ -325,7 +334,22 @@ static void command_python(const char* args) {
     char path[128];
     resolve_path(script, path, sizeof(path));
     static char source[32768];
-    int length = read_whole_file(path, source, sizeof(source));
+    // Read in chunks: the kernel rejects single reads over 4096 bytes,
+    // which would make a large-capacity read look like an empty file.
+    int length = -1;
+    int fd = sagami_open(path, 0);
+    if (fd >= 0) {
+        length = 0;
+        while (length < (int)sizeof(source) - 1) {
+            int want = (int)sizeof(source) - 1 - length;
+            if (want > 2048) want = 2048;
+            int count = sagami_read(fd, source + length, want);
+            if (count <= 0) break;
+            length += count;
+        }
+        sagami_close(fd);
+        source[length] = '\0';
+    }
     if (length < 0) {
         print("python: can't open file '");
         print(script);
