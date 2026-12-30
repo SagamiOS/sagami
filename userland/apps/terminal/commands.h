@@ -317,3 +317,9 @@ static void command_cal(void) {
     }
     print("\n");
 }
+
+static void command_env(void) {
+    print("USER=root\nHOME=/root\nSHELL=/bin/sh\nPATH=/bin:/usr/bin\nTERM=sagami\nHOSTNAME=sagamios\nPWD=");
+    print(current_directory);
+    print("\n");
+}

@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  env         show environment\n");
     print("  cal         show this month calendar\n");
     print("  hexdump p   dump file as hex\n");
     print("  nproc       show processor count\n");
@@ -1012,6 +1013,8 @@ static void run_command(const char* line) {
         command_hexdump(line + 7);
     } else if (streq(line, "cal")) {
         command_cal();
+    } else if (streq(line, "env")) {
+        command_env();
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {
