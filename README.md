@@ -31,6 +31,14 @@ the kernel.
   (cpuinfo, uptime, mounts, loadavg, interrupts, os-release, ...)
 - Syscalls: mkdir/unlink/rename/getpid/dup/access/getuid/getgid/
   yield/getrandom/umask/lseek/pipe on top of the original set
+- Network stack: ARP, IPv4, ICMP echo/ping, UDP, DHCP client
+  (bound at boot, gateway ping checked), DNS resolver with TTL
+  cache, and a TCP client with retransmission
+- USB: common core with UHCI/OHCI/EHCI/xHCI host controllers,
+  hubs with hot-plug, HID keyboard/mouse/tablet, mass storage
+  (BOT/SCSI), CDC-ACM/FTDI serial, and printer class drivers
+- DOOM: key release/repeat, mouse, sound effects and MUS music
+  through `/dev/dsp`, settings/saves persisted in ramfs
 - Shell commands: touch/mkdir/rm/mv/cp/head/tail/wc/grep/seq/rev/
   basename/dirname/df/id/arch/nproc/hexdump/cal/env/hostname and
   `echo text > /tmp/file` redirection
