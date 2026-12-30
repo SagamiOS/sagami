@@ -82,7 +82,7 @@ static struct PyNode* py_node_new(int kind, int line) {
 
 static void py_node_add(struct PyNode* node, struct PyNode* child) {
     if (node->child_count >= node->child_capacity) {
-        int cap = node->child_capacity > 0 ? node->child_capacity * 2 : 4;
+        int cap = node->child_capacity > 0 ? node->child_capacity * 2 : 2;
         struct PyNode** children =
             (struct PyNode**)py_alloc((int)sizeof(struct PyNode*) * cap);
         for (int i = 0; i < node->child_count; ++i) children[i] = node->children[i];
@@ -94,7 +94,7 @@ static void py_node_add(struct PyNode* node, struct PyNode* child) {
 
 static void py_node_add_aux(struct PyNode* node, struct PyNode* child) {
     if (node->aux_count >= node->aux_capacity) {
-        int cap = node->aux_capacity > 0 ? node->aux_capacity * 2 : 4;
+        int cap = node->aux_capacity > 0 ? node->aux_capacity * 2 : 2;
         struct PyNode** aux = (struct PyNode**)py_alloc((int)sizeof(struct PyNode*) * cap);
         for (int i = 0; i < node->aux_count; ++i) aux[i] = node->aux[i];
         node->aux = aux;
@@ -105,7 +105,7 @@ static void py_node_add_aux(struct PyNode* node, struct PyNode* child) {
 
 static void py_node_add_name(struct PyNode* node, const char* text, int length) {
     if (node->name_count >= node->name_capacity) {
-        int cap = node->name_capacity > 0 ? node->name_capacity * 2 : 4;
+        int cap = node->name_capacity > 0 ? node->name_capacity * 2 : 2;
         struct PyName* names = (struct PyName*)py_alloc((int)sizeof(struct PyName) * cap);
         for (int i = 0; i < node->name_count; ++i) names[i] = node->names[i];
         node->names = names;
@@ -1045,17 +1045,24 @@ static struct PyNode* py_parse_small_statement(struct PyParser* p) {
         struct PyNode* node = py_node_new(PY_NODE_IMPORT, t->line);
         if (py_accept_name(p, "from")) {
             node->extra = 1;
-            // Module name, possibly dotted; keep the first component.
+            // Module name, possibly dotted; keep the full name
+            // (the source slice spans the dots).
             struct PyToken* module = py_peek(p);
             if (module->kind != PY_TOK_NAME) {
                 py_syntax_error(p, "expected module name");
                 return PY_NONE;
             }
             py_advance(p);
-            py_node_add_name(node, module->text, module->length);
+            int module_length = module->length;
             while (py_accept_op(p, ".")) {
-                if (py_peek(p)->kind == PY_TOK_NAME) py_advance(p);
+                if (py_peek(p)->kind == PY_TOK_NAME) {
+                    struct PyToken* part = py_peek(p);
+                    module_length = (int)(part->text + part->length -
+                                          module->text);
+                    py_advance(p);
+                }
             }
+            py_node_add_name(node, module->text, module_length);
             if (!py_accept_name(p, "import")) {
                 py_syntax_error(p, "expected 'import'");
                 return PY_NONE;
@@ -1099,12 +1106,18 @@ static struct PyNode* py_parse_small_statement(struct PyParser* p) {
                 return PY_NONE;
             }
             py_advance(p);
-            py_node_add_name(node, module->text, module->length);
+            int module_length = module->length;
             const char* alias_text = module->text;
             int alias_length = module->length;
             while (py_accept_op(p, ".")) {
-                if (py_peek(p)->kind == PY_TOK_NAME) py_advance(p);
+                if (py_peek(p)->kind == PY_TOK_NAME) {
+                    struct PyToken* part = py_peek(p);
+                    module_length = (int)(part->text + part->length -
+                                          module->text);
+                    py_advance(p);
+                }
             }
+            py_node_add_name(node, module->text, module_length);
             if (py_accept_name(p, "as")) {
                 struct PyToken* alias = py_peek(p);
                 if (alias->kind != PY_TOK_NAME) {

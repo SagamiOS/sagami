@@ -897,6 +897,16 @@ static void py_tk_key_event(struct PyGuiEvent* event, int line) {
 
 static void py_tk_pump(int line) {
     if (py_tk_root == PY_NONE) return;
+    // Advance the timer clock by real elapsed time so timers fire
+    // in any pumping loop (mainloop, modal dialogs, update()).
+    if (py_platform != PY_NONE && py_platform->now_seconds != PY_NONE) {
+        double now = py_platform->now_seconds(py_platform->ctx);
+        if (py_tk_last_now_seconds >= 0 && now > py_tk_last_now_seconds) {
+            py_tk_elapsed_ms +=
+                (int)((now - py_tk_last_now_seconds) * 1000.0);
+        }
+        py_tk_last_now_seconds = now;
+    }
     if (py_tk_root->gui_state & PY_TK_WITHDRAWN) {
         // Root hidden: timers still run, no window to pump.
         py_tk_run_timers(line);
@@ -939,7 +949,6 @@ static void py_tk_mainloop(int line) {
         if (py_platform != PY_NONE && py_platform->sleep_ms != PY_NONE) {
             py_platform->sleep_ms(py_platform->ctx, 16);
         }
-        py_tk_elapsed_ms += 16;
     }
     py_tk_running = 0;
 }
@@ -972,7 +981,6 @@ static PyValue py_tk_dialog(const char* name, PyValue* args, int argc,
         if (py_platform != PY_NONE && py_platform->sleep_ms != PY_NONE) {
             py_platform->sleep_ms(py_platform->ctx, 16);
         }
-        py_tk_elapsed_ms += 16;
     }
     py_tk_dirty = 1;
     if (py_tk_root != PY_NONE) py_tk_redraw();

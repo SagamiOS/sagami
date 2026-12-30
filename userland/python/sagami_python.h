@@ -19,6 +19,7 @@
 #include "py_tk_api.h"
 #include "py_tk_events.h"
 #include "py_call.h"
+#include "py_pyqt.h"
 
 #define SAGAMI_PYTHON_VERSION "3.11.0 (SagamiOS Python subset)"
 
@@ -30,6 +31,7 @@ __attribute__((unused)) static void py_session_begin(struct PyPlatform* platform
     py_class_reset();
     py_repr_depth = 0;
     py_tk_reset();
+    py_qt_reset();
     py_platform = platform;
     py_clear_error();
     py_depth = 0;

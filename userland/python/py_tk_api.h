@@ -1292,6 +1292,33 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
         }
         py_tk_opt_set(obj, "_manager", py_str(name));
         for (int i = 0; i < kw_count; ++i) {
+            // pack/grid/place(in_=other) reparents the widget, as in
+            // tkinter; the PyQt layer relies on this because Qt
+            // layouts reparent widgets added to them.
+            if (py_slice_eq(kw_names[i].text, kw_names[i].length, "in_") &&
+                kw_values[i].type == PY_T_WIDGET &&
+                kw_values[i].o != obj &&
+                kw_values[i].o != obj->gui_parent) {
+                struct PyObj* new_parent = kw_values[i].o;
+                struct PyObj* old_parent = obj->gui_parent;
+                if (old_parent != PY_NONE) {
+                    struct PyObj** link = &old_parent->gui_first_child;
+                    while (*link != PY_NONE && *link != obj) {
+                        link = &(*link)->gui_next;
+                    }
+                    if (*link == obj) *link = obj->gui_next;
+                }
+                obj->gui_next = PY_NONE;
+                obj->gui_parent = new_parent;
+                if (new_parent->gui_first_child == PY_NONE) {
+                    new_parent->gui_first_child = obj;
+                } else {
+                    struct PyObj* tail = new_parent->gui_first_child;
+                    while (tail->gui_next != PY_NONE) tail = tail->gui_next;
+                    tail->gui_next = obj;
+                }
+                continue;
+            }
             char key[40];
             key[0] = '_';
             int n = kw_names[i].length < 38 ? kw_names[i].length : 38;
@@ -1377,7 +1404,6 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
                     py_platform->sleep_ms != PY_NONE) {
                     py_platform->sleep_ms(py_platform->ctx, 16);
                 }
-                py_tk_elapsed_ms += 16;
                 waited += 16;
             }
             return py_none();

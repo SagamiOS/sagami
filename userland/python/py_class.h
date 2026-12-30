@@ -206,6 +206,20 @@ static PyValue py_descriptor_unwrap(PyValue value, PyValue self, int has_self,
         }
         return inner;
     }
+    if (value.type == PY_T_INSTANCE && value.o->cls != PY_NONE) {
+        // Python-defined descriptor (e.g. pyqtSignal): call its
+        // __get__(instance, owner) as CPython does.
+        PyValue getter;
+        if (py_mro_find(value.o->cls, 0, "__get__", 7, &getter) &&
+            getter.type == PY_T_FUNC) {
+            PyValue bound = py_bind_function(getter, value);
+            PyValue args[2];
+            args[0] = has_self ? self : py_none();
+            args[1] = cls_value;
+            return py_call_value(bound, args, 2, PY_NONE, PY_NONE, 0,
+                                 line);
+        }
+    }
     if (py_is_descriptor(value, PY_B_PROPERTY)) {
         if (!has_self) return value;
         PyValue getter = value.o->bound_self != PY_NONE

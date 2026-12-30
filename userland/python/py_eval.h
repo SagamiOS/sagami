@@ -12,6 +12,10 @@ struct PyEnv {
     // Zero-argument super() context of the enclosing method call.
     PyValue* super_self;
     struct PyObj* super_cls;
+    // The module namespace `global` writes to. For user code this
+    // is the session global env; the PyQt shim runs in its own
+    // module env so its globals do not leak into user code.
+    struct PyEnv* global_env;
     struct PyName* global_names;
     int global_count;
     struct PyName* nonlocal_names;
@@ -40,6 +44,8 @@ static PyValue py_make_module(const char* name, int length, int line);
 static PyValue py_iterate(PyValue value, int line);
 static PyValue py_binary(const char* op, PyValue a, PyValue b, int line);
 static int py_tk_star_import(struct PyEnv* env, int line);
+static int py_qt_star_import(const char* module, struct PyEnv* env,
+                             int line);
 static void py_tk_set_option(PyValue widget, PyValue key, PyValue value,
                              int line);
 static PyValue py_tk_get_option(PyValue widget, PyValue key, int line);
@@ -77,6 +83,9 @@ static void py_class_reset(void);
 static struct PyEnv* py_env_new(struct PyEnv* parent, int is_function) {
     struct PyEnv* env = (struct PyEnv*)py_alloc((int)sizeof(struct PyEnv));
     env->parent = parent;
+    env->global_env = parent != PY_NONE && parent->global_env != PY_NONE
+                          ? parent->global_env
+                          : env;
     env->is_function = is_function;
     env->capacity = 16;
     env->names = (struct PyName*)py_alloc((int)sizeof(struct PyName) * 16);
@@ -151,11 +160,13 @@ static int py_env_lookup(struct PyEnv* env, const char* name, int length, PyValu
 
 static void py_env_assign(struct PyEnv* env, const char* name, int length, PyValue value) {
     if (py_name_in_list(env->global_names, env->global_count, name, length)) {
-        py_env_set_local(py_global_env, name, length, value);
+        py_env_set_local(env->global_env != PY_NONE ? env->global_env
+                                                    : py_global_env,
+                         name, length, value);
         return;
     }
     if (py_name_in_list(env->nonlocal_names, env->nonlocal_count, name, length)) {
-        for (struct PyEnv* e = env->parent; e != PY_NONE && e != py_global_env;
+        for (struct PyEnv* e = env->parent; e != PY_NONE && e != env->global_env;
              e = e->parent) {
             if (py_env_find_local(e, name, length) >= 0) {
                 py_env_set_local(e, name, length, value);
@@ -1828,8 +1839,21 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                             py_tk_star_import(env, node->line)) {
                             continue;
                         }
+                        {
+                            char module_name[32];
+                            int n = node->names[0].length < 31
+                                        ? node->names[0].length : 31;
+                            for (int k = 0; k < n; ++k) {
+                                module_name[k] = node->names[0].text[k];
+                            }
+                            module_name[n] = '\0';
+                            if (py_qt_star_import(module_name, env,
+                                                  node->line)) {
+                                continue;
+                            }
+                        }
                         py_set_error("ImportError",
-                                     "star imports are only supported for tkinter",
+                                     "star imports are only supported for tkinter and PyQt",
                                      node->line);
                         return;
                     }
@@ -1843,8 +1867,15 @@ static void py_exec_stmt(struct PyNode* node, struct PyEnv* env) {
                 }
             } else {
                 for (int i = 0; i + 1 < node->name_count; i += 2) {
+                    // `import a.b.c` binds the top package `a`;
+                    // `import a.b.c as x` binds the submodule.
+                    int module_length = node->names[i].length;
+                    if (node->names[i + 1].length < module_length &&
+                        node->names[i].text[node->names[i + 1].length] == '.') {
+                        module_length = node->names[i + 1].length;
+                    }
                     PyValue module = py_make_module(node->names[i].text,
-                                                    node->names[i].length, node->line);
+                                                    module_length, node->line);
                     if (py_error) return;
                     py_env_assign(env, node->names[i + 1].text,
                                   node->names[i + 1].length, module);

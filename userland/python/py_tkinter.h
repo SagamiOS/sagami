@@ -74,6 +74,7 @@ static int py_tk_frame_h;
 static int py_tk_dirty = 1;
 static int py_tk_running;
 static int py_tk_elapsed_ms;
+static double py_tk_last_now_seconds;
 static struct PyObj* py_tk_focus;
 static struct PyObj* py_tk_hover;
 static struct PyObj* py_tk_pressed_widget;
@@ -137,6 +138,7 @@ static void py_tk_reset(void) {
     py_tk_dirty = 1;
     py_tk_running = 0;
     py_tk_elapsed_ms = 0;
+    py_tk_last_now_seconds = -1;
     py_tk_focus = PY_NONE;
     py_tk_hover = PY_NONE;
     py_tk_pressed_widget = PY_NONE;

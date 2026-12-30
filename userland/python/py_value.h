@@ -13,7 +13,9 @@
 
 // 8 MiB: the bundled tkinter apps (5-8 KiB of source each) need
 // most of 1 MiB just for their ASTs in this tree-walking design.
-#define PY_ARENA_SIZE (8 * 1024 * 1024)
+// Sized for the PyQt shim module (a large Python-level library)
+// plus a user program; see py_pyqt.h.
+#define PY_ARENA_SIZE (24 * 1024 * 1024)
 #define PY_MAX_DEPTH 100
 #define PY_NONE ((void*)0)
 

@@ -402,6 +402,10 @@ static PyValue py_tk_call(const char* name, PyValue* args, int argc,
                           int kw_count, int line);
 static int py_tk_get_attr(PyValue value, const char* name, int length,
                           int line, PyValue* out);
+// PyQt5/PyQt6 shim (py_pyqt.h, included later).
+static int py_qt_is_module(const char* name);
+static PyValue py_qt_module_constant(const char* module, const char* name,
+                                     int length, int* found);
 
 static int py_get_attr(PyValue value, const char* name, int length, int line,
                        PyValue* out) {
@@ -541,7 +545,9 @@ static int py_get_attr(PyValue value, const char* name, int length, int line,
 // ---- modules ----
 static const char* const py_known_modules[] = {
     "math", "sys", "os", "os.path", "sys.stdout", "time", "random", "string",
-    "tkinter", "tkinter.ttk", "tkinter.messagebox"
+    "tkinter", "tkinter.ttk", "tkinter.messagebox",
+    "PyQt5", "PyQt6", "PyQt5.QtWidgets", "PyQt6.QtWidgets",
+    "PyQt5.QtCore", "PyQt6.QtCore", "PyQt5.QtGui", "PyQt6.QtGui"
 };
 
 static PyValue py_make_module(const char* name, int length, int line) {
@@ -583,6 +589,8 @@ static PyValue py_module_constant(const char* module, const char* name, int leng
                py_streq(module, "tkinter.ttk") ||
                py_streq(module, "tkinter.messagebox")) {
         return py_tk_module_constant(name, length, found);
+    } else if (py_qt_is_module(module)) {
+        return py_qt_module_constant(module, name, length, found);
     } else if (py_streq(module, "string")) {
         if (py_slice_eq(name, length, "ascii_lowercase")) {
             return py_str("abcdefghijklmnopqrstuvwxyz");

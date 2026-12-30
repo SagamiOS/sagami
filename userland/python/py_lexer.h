@@ -72,7 +72,22 @@ static int py_lex_string(const char* src, int length, int pos, int* line,
     char quote = src[pos];
     int triple = pos + 2 < length && src[pos + 1] == quote && src[pos + 2] == quote;
     int i = pos + (triple ? 3 : 1);
-    char* buffer = (char*)py_alloc(length + 1);
+    // Size the decode buffer by this string alone. Allocating the
+    // whole remaining source per literal made parsing a large module
+    // (the PyQt shim) exhaust the arena quadratically.
+    int scan = i;
+    while (scan < length) {
+        char c = src[scan];
+        if (triple) {
+            if (c == quote && scan + 2 < length &&
+                src[scan + 1] == quote && src[scan + 2] == quote) break;
+        } else {
+            if (c == quote || c == '\n') break;
+        }
+        if (c == '\\' && !raw && scan + 1 < length) scan += 2;
+        else ++scan;
+    }
+    char* buffer = (char*)py_alloc(scan - i + 2);
     int n = 0;
     while (i < length) {
         char c = src[i];
@@ -230,10 +245,13 @@ static const char* const py_operators[] = {
 
 // Tokenize `source`. On success returns 1; tokens end with EOF.
 static int py_lex(const char* source, struct PyLexer* lx) {
-    lx->tokens = PY_NONE;
-    lx->count = 0;
-    lx->capacity = 0;
     int length = py_str_len(source);
+    // Pre-size the token array: bump-arena doubling would otherwise
+    // waste roughly one final array worth of arena on every parse.
+    lx->capacity = length / 6 + 64;
+    lx->tokens = (struct PyToken*)py_alloc(
+        (int)sizeof(struct PyToken) * lx->capacity);
+    lx->count = 0;
     int pos = 0;
     int line = 1;
     int indent_stack[32];
