@@ -17,7 +17,7 @@ bool g_initialized = false;
 bool g_mode_pending = true;
 bool g_page_flip_pending = false;
 uint32_t g_sequence = 0;
-uint32_t g_frontbuffer_address = 0;
+uintptr_t g_frontbuffer_address = 0;
 
 // Client window frame storage, allocated once at the maximum size so
 // the compositor's pointer never moves between submissions.
@@ -275,7 +275,9 @@ void initializeDisplayDevice(const FramebufferInfo& info) {
     }
     g_framebuffer_object.refs = 1;
 
-    const uint32_t framebuffer_address = static_cast<uint32_t>(info.address);
+    // Keep the full 64-bit address: a GOP framebuffer can sit
+    // above 4 GiB on machines with more RAM than that.
+    const uintptr_t framebuffer_address = static_cast<uintptr_t>(info.address);
     setFramebufferIdentityMapping(framebuffer_address, g_mode.framebuffer_size);
     g_frontbuffer_address = framebuffer_address;
     for (uint32_t i = 0; i < g_framebuffer_object.page_count; ++i) {

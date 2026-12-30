@@ -11,7 +11,7 @@ struct MemoryObject {
 
     uint32_t size = 0;
     uint32_t page_count = 0;
-    uint32_t pages[max_pages] {};
+    uintptr_t pages[max_pages] {};
     uint32_t refs = 0;
 };
 

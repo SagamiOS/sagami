@@ -9,7 +9,10 @@ else
 BUILD_STAMP ?= dev
 endif
 GRUB_MKRESCUE ?= grub-mkrescue
-OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE.fd
+# Ubuntu 24.04 ships OVMF_CODE_4M.fd; older releases OVMF_CODE.fd.
+OVMF_CODE ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/x64/OVMF_CODE.fd) /usr/share/OVMF/OVMF_CODE.fd)
+# Set BIOS_ONLY=1 to build an ISO without the UEFI boot entry.
+BIOS_ONLY ?= 0
 USERLAND_BUILD_DIR := build/userland/$(USER_PROGRAM)
 ISO_DIR := $(BUILD_DIR)/iso
 KERNEL := $(BUILD_DIR)/sagami-os.elf
@@ -217,7 +220,13 @@ run-qemu: $(ISO)
 
 run-qemu-uefi: $(ISO)
 	@test -f "$(OVMF_CODE)" || { echo "OVMF firmware not found: $(OVMF_CODE)"; echo "Install ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd"; exit 1; }
-	qemu-system-x86_64 -bios "$(OVMF_CODE)" -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
+	@vars="$$(echo "$(OVMF_CODE)" | sed 's/OVMF_CODE/OVMF_VARS/')"; \
+	if [ -f "$$vars" ]; then \
+		cp "$$vars" build/OVMF_VARS.fd; \
+		qemu-system-x86_64 -drive if=pflash,format=raw,readonly=on,unit=0,file="$(OVMF_CODE)" -drive if=pflash,format=raw,unit=1,file=build/OVMF_VARS.fd -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio; \
+	else \
+		qemu-system-x86_64 -bios "$(OVMF_CODE)" -cdrom $(ISO) -m 1G -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio; \
+	fi
 
 test-qemu:
 	./scripts/test-qemu.sh
@@ -326,9 +335,11 @@ $(KERNEL): $(OBJS)
 $(ISO): $(KERNEL) grub/grub.cfg
 	@command -v $(firstword $(GRUB_MKRESCUE)) >/dev/null 2>&1 || { echo "grub-mkrescue not found. Install: sudo apt install -y grub-pc-bin grub-efi-amd64-bin xorriso"; echo "Or set GRUB_MKRESCUE=/path/to/grub-mkrescue"; exit 1; }
 	@command -v xorriso >/dev/null 2>&1 || { echo "xorriso not found. Install: sudo apt install -y xorriso"; exit 1; }
-	@if [ ! -d "/usr/lib/grub/x86_64-efi" ]; then \
-		echo "Warning: /usr/lib/grub/x86_64-efi not found. UEFI boot will not be supported in the generated ISO."; \
-		echo "To support UEFI, please install grub-efi-amd64-bin: sudo apt install -y grub-efi-amd64-bin"; \
+	@if [ ! -d "/usr/lib/grub/x86_64-efi" ] && [ "$(BIOS_ONLY)" != "1" ]; then \
+		echo "Error: /usr/lib/grub/x86_64-efi not found, so the ISO would not boot on UEFI PCs."; \
+		echo "Install grub-efi-amd64-bin: sudo apt install -y grub-efi-amd64-bin"; \
+		echo "Or build a BIOS-only ISO explicitly with: BIOS_ONLY=1 make iso"; \
+		exit 1; \
 	fi
 	mkdir -p $(ISO_DIR)/boot/grub
 	cp $(KERNEL) $(ISO_DIR)/boot/sagami-os.elf

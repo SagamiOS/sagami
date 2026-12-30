@@ -113,26 +113,29 @@ inline int32_t appendSigned(char* out, int32_t capacity, int32_t index, int32_t 
 }
 
 // "512 B", "12.3 KiB", "1.0 MiB", "2.0 GiB"
-inline void formatBytes(char* out, int32_t capacity, uint32_t bytes) {
+inline void formatBytes(char* out, int32_t capacity, uint64_t bytes) {
     int32_t index = 0;
     if (bytes < 1024) {
-        index = appendNum(out, capacity, index, bytes);
+        index = appendNum(out, capacity, index,
+                          static_cast<uint32_t>(bytes));
         appendText(out, capacity, index, " B");
         return;
     }
     const char* units[3] = {" KiB", " MiB", " GiB"};
-    uint32_t scaled = bytes;
+    uint64_t scaled = bytes;
     int32_t unit = -1;
     while (scaled >= 1024 && unit < 2) {
         scaled /= 1024;
         ++unit;
     }
-    const uint32_t divisor = 1u << (10 * (unit + 1));
-    const uint32_t whole = bytes / divisor;
-    const uint32_t tenth = (bytes % divisor) * 10 / divisor;
-    index = appendNum(out, capacity, index, whole);
+    const uint64_t divisor = 1ull << (10 * (unit + 1));
+    const uint64_t whole = bytes / divisor;
+    const uint64_t tenth = (bytes % divisor) * 10 / divisor;
+    index = appendNum(out, capacity, index,
+                      static_cast<uint32_t>(whole));
     index = appendText(out, capacity, index, ".");
-    index = appendNum(out, capacity, index, tenth);
+    index = appendNum(out, capacity, index,
+                      static_cast<uint32_t>(tenth));
     appendText(out, capacity, index, units[unit]);
 }
 

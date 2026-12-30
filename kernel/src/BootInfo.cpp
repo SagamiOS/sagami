@@ -26,8 +26,14 @@ bool findFramebufferInfo(const Multiboot2Info* info, FramebufferInfo& out) {
                 .red_pos = fb->color_info[0],
                 .green_pos = fb->color_info[2],
                 .blue_pos = fb->color_info[4],
+                .red_mask = fb->color_info[1],
+                .green_mask = fb->color_info[3],
+                .blue_mask = fb->color_info[5],
             };
-            return true;
+            // Only direct-colour modes the desktop can draw into are
+            // reported; an indexed/text/odd-bpp mode falls through to
+            // the caller's fallback instead of being drawn into.
+            return framebufferInfoUsable(out);
         }
         scan += (tag->size + 7u) & ~static_cast<uintptr_t>(7);
     }

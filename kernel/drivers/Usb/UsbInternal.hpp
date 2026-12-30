@@ -168,7 +168,7 @@ struct UsbController {
     uint8_t next_address = 1;
     // Root-port child device index per port, -1 when empty. Sized for
     // the widest root hub we drive (xHCI); unused entries stay -1.
-    int32_t root_child[16] = {};
+    int32_t root_child[32] = {}; // xHCI root hubs can exceed 15 ports
 };
 
 // --- Core (UsbCore.cpp) -------------------------------------------------

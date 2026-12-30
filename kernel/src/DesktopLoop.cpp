@@ -28,8 +28,11 @@
 namespace sagami::kernel {
 namespace {
 
-constexpr uint32_t kBackBufferWidth = 3840;
-constexpr uint32_t kBackBufferHeight = 2160;
+// Firmware GOP modes on real panels can exceed 4K; the draw buffers
+// are allocated to fit, so the cap is a sanity bound (and an
+// allocation-failure fallback), not a 3840x2160 assumption.
+constexpr uint32_t kBackBufferWidth = 7680;
+constexpr uint32_t kBackBufferHeight = 4320;
 constexpr uint32_t kTimerHz = 120;
 
 // Draw buffers sized to the actual framebuffer instead of a static
@@ -115,8 +118,12 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
     setIrqHandler(0, timerIrqHandler);
     setIrqHandler(1, keyboardIrqHandler);
     setIrqHandler(12, mouseIrqHandler);
-    enableIrq(1);
-    enableIrq(12);
+    if (ps2KeyboardAvailable()) {
+        enableIrq(1);
+    }
+    if (ps2MouseAvailable()) {
+        enableIrq(12);
+    }
     if (!startLapicTimer(kTimerHz)) {
         enableIrq(0); // PIT timer fallback
     }
@@ -132,6 +139,13 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
     uint32_t last_bga_watch_tick = last_render_tick;
     bool dirty = false;
     uint32_t last_client_sequence = 0;
+    // Timer liveness watchdog: if neither the LAPIC timer nor the
+    // PIT delivers ticks (firmware without HPET/PIT), hlt would
+    // sleep until a PS/2 IRQ and USB HID polling would stall.
+    // After enough tick-less iterations, busy-poll instead.
+    uint32_t watchdog_tick = last_render_tick;
+    uint32_t watchdog_iterations = 0;
+    bool timer_dead = false;
     DirtyRegion dirty_region;
     dirty_region.reset(framebuffer.width(), framebuffer.height());
     asm volatile("sti");
@@ -363,8 +377,19 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
             last_render_tick = tick;
         }
 
-        if (!desktop.cursorAnimating()) {
+        if (tick != watchdog_tick) {
+            watchdog_tick = tick;
+            watchdog_iterations = 0;
+            timer_dead = false;
+        } else if (!timer_dead && ++watchdog_iterations > 200000) {
+            timer_dead = true;
+            serialWrite("desktop: timer ticks not advancing, "
+                        "busy-polling instead of hlt\n");
+        }
+        if (!desktop.cursorAnimating() && !timer_dead) {
             asm volatile("hlt");
+        } else if (timer_dead) {
+            asm volatile("pause");
         }
     }
     return true;

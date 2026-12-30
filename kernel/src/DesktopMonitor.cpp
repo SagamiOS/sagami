@@ -62,8 +62,8 @@ void Desktop::drawTaskManager(Framebuffer& framebuffer, const WindowModel& windo
     const uint32_t used_kib = physicalMemoryUsedFrames() * 4;
     const uint32_t percent = total_kib > 0 ? used_kib * 100 / total_kib : 0;
     char used_text[24], total_text[24], line[72];
-    formatBytes(used_text, sizeof(used_text), used_kib * 1024u);
-    formatBytes(total_text, sizeof(total_text), total_kib * 1024u);
+    formatBytes(used_text, sizeof(used_text), used_kib * 1024ull);
+    formatBytes(total_text, sizeof(total_text), total_kib * 1024ull);
     index = appendText(line, sizeof(line), 0, "Memory  ");
     index = appendText(line, sizeof(line), index, used_text);
     index = appendText(line, sizeof(line), index, " / ");
@@ -88,7 +88,7 @@ void Desktop::drawTaskManager(Framebuffer& framebuffer, const WindowModel& windo
     font.drawText(framebuffer, layout.summary.x + 10, layout.summary.y + 52, second, pal.muted);
     char free_text[24];
     formatBytes(free_text, sizeof(free_text),
-                (total_kib > used_kib ? total_kib - used_kib : 0) * 1024u);
+                (total_kib > used_kib ? total_kib - used_kib : 0) * 1024ull);
     index = appendText(line, sizeof(line), 0, "Free ");
     appendText(line, sizeof(line), index, free_text);
     font.drawText(framebuffer, layout.summary.x + 10, layout.summary.y + 70, line, pal.muted);
@@ -136,7 +136,7 @@ void Desktop::drawTaskManager(Framebuffer& framebuffer, const WindowModel& windo
             appendNum(text, sizeof(text), 0, snapshot.priority);
             font.drawText(framebuffer, prio_x, y + 4, text, pal.muted);
         }
-        formatBytes(text, sizeof(text), snapshot.memory_kib * 1024u);
+        formatBytes(text, sizeof(text), snapshot.memory_kib * 1024ull);
         font.drawText(framebuffer, mem_x, y + 4, text, pal.muted);
         y += kRowHeight;
     }

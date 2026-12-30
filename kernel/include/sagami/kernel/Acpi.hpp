@@ -31,11 +31,29 @@ struct AcpiMadtInfo {
     AcpiInterruptOverride overrides[16] {};
 };
 
+// IAPC_BOOT_ARCH flags (FADT offset 109). Firmware uses these to say
+// which legacy devices do not exist; probing for them anyway can hang
+// or touch unrelated ports on ACPI-reduced machines.
+constexpr uint16_t kAcpiBootArch8042 = 1u << 1;
+constexpr uint16_t kAcpiBootArchNoVga = 1u << 2;
+constexpr uint16_t kAcpiBootArchNoRtc = 1u << 5;
+
 // Parses the ACPI tables reachable from the Multiboot2 RSDP tags:
 // FADT (power), MADT (APIC topology) and HPET.
 void initializeAcpiPower(const Multiboot2Info* multiboot_info);
+// True when a FADT supplied IAPC_BOOT_ARCH; flags are only meaningful
+// then (absent ACPI must not be read as "no legacy devices").
+[[nodiscard]] bool acpiBootArchKnown();
+[[nodiscard]] uint16_t acpiBootArchFlags();
+// HW_REDUCED_ACPI: no legacy 8042/RTC/VGA/PIT hardware at all.
+// IAPC_BOOT_ARCH alone is not trusted for the 8042 decision: many
+// BIOS FADTs (including QEMU/SeaBIOS) leave it zero while a PS/2
+// controller is present and working.
+[[nodiscard]] bool acpiHwReduced();
 [[nodiscard]] bool acpiPowerReady();
 bool acpiPowerOff();
+// ACPI reset register (FADT RESET_REG), false when not described.
+bool acpiReset();
 const AcpiMadtInfo& acpiMadtInfo();
 uintptr_t acpiHpetAddress();
 

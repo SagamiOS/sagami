@@ -325,15 +325,35 @@ uintptr_t sysReboot(SyscallRegisters&) {
     serialWrite("sys_reboot\n");
     asm volatile("cli");
 
+    acpiReset();
+    for (uint32_t i = 0; i < 100000; ++i) {
+        ioWait();
+    }
+
+    // Intel PCH reset control register.
     out8(0xCF9, 0x02);
     out8(0xCF9, 0x06);
+    for (uint32_t i = 0; i < 100000; ++i) {
+        ioWait();
+    }
 
+    // 8042 reset pulse, where a PS/2 controller exists.
     for (uint32_t i = 0; i < 100000; ++i) {
         if ((in8(0x64) & 0x02) == 0) {
             break;
         }
     }
     out8(0x64, 0xFE);
+    for (uint32_t i = 0; i < 100000; ++i) {
+        ioWait();
+    }
+
+    // Last resort: triple fault through a null IDT.
+    struct {
+        uint16_t limit;
+        uint64_t base;
+    } __attribute__((packed)) null_idt {0, 0};
+    asm volatile("lidt %0; int3" : : "m"(null_idt));
     for (;;) {
         asm volatile("hlt");
     }

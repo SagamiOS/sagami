@@ -107,7 +107,7 @@ void Desktop::drawAbout(Framebuffer& framebuffer, const WindowModel& window) {
         appendNum(value, sizeof(value), 0, onlineCpuCount());
         drawLabelValue(framebuffer, x, y, width, "CPUs online", value, pal);
         y += 24;
-        formatBytes(value, sizeof(value), installedMemoryKib() * 1024u);
+        formatBytes(value, sizeof(value), installedMemoryKib() * 1024ull);
         drawLabelValue(framebuffer, x, y, width, "Installed memory", value, pal);
         y += 24;
         formatBytes(value, sizeof(value), physicalMemoryUsedFrames() * 4096u);

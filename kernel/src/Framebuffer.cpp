@@ -101,7 +101,10 @@ Framebuffer::Framebuffer(const FramebufferInfo& info)
       type_(info.type),
       red_pos_(info.red_pos),
       green_pos_(info.green_pos),
-      blue_pos_(info.blue_pos) {
+      blue_pos_(info.blue_pos),
+      red_mask_(info.red_mask == 0 ? 8 : info.red_mask),
+      green_mask_(info.green_mask == 0 ? 8 : info.green_mask),
+      blue_mask_(info.blue_mask == 0 ? 8 : info.blue_mask) {
 }
 
 void Framebuffer::setDrawBuffer(volatile uint8_t* buffer) {
@@ -429,10 +432,10 @@ void Framebuffer::blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha) {
     }
 
     auto* pixel = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(y) * pitch_ + static_cast<size_t>(x) * 4);
-    const uint32_t existing = *pixel;
-    const uint8_t dst_r = static_cast<uint8_t>((existing >> red_pos_) & 0xFF);
-    const uint8_t dst_g = static_cast<uint8_t>((existing >> green_pos_) & 0xFF);
-    const uint8_t dst_b = static_cast<uint8_t>((existing >> blue_pos_) & 0xFF);
+    const Rgba dst = unpack(*pixel);
+    const uint8_t dst_r = dst.r;
+    const uint8_t dst_g = dst.g;
+    const uint8_t dst_b = dst.b;
     const uint32_t inv_alpha = 255u - alpha;
     const Rgba blended {
         static_cast<uint8_t>((static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u),
@@ -657,10 +660,40 @@ void Framebuffer::putPixel(int32_t x, int32_t y, Rgba color) {
     *pixel = pack(color);
 }
 
+namespace {
+// Scale an 8-bit channel into a mask_bits-wide field and back. The
+// common 8-bit case is exact; wider/narrower firmware channels keep
+// their full range instead of overflowing into the next channel.
+uint32_t scaleChannel(uint32_t value, uint8_t mask_bits) {
+    if (mask_bits == 8) {
+        return value;
+    }
+    const uint32_t max_value = (1u << mask_bits) - 1u;
+    return (value * max_value + 127u) / 255u;
+}
+
+uint8_t unscaleChannel(uint32_t value, uint8_t mask_bits) {
+    if (mask_bits == 8) {
+        return static_cast<uint8_t>(value);
+    }
+    const uint32_t max_value = (1u << mask_bits) - 1u;
+    return static_cast<uint8_t>((value * 255u + max_value / 2u) / max_value);
+}
+} // namespace
+
 uint32_t Framebuffer::pack(Rgba color) const {
-    return (static_cast<uint32_t>(color.r) << red_pos_) |
-           (static_cast<uint32_t>(color.g) << green_pos_) |
-           (static_cast<uint32_t>(color.b) << blue_pos_);
+    return (scaleChannel(color.r, red_mask_) << red_pos_) |
+           (scaleChannel(color.g, green_mask_) << green_pos_) |
+           (scaleChannel(color.b, blue_mask_) << blue_pos_);
+}
+
+Rgba Framebuffer::unpack(uint32_t pixel) const {
+    return {
+        unscaleChannel((pixel >> red_pos_) & ((1u << red_mask_) - 1u), red_mask_),
+        unscaleChannel((pixel >> green_pos_) & ((1u << green_mask_) - 1u), green_mask_),
+        unscaleChannel((pixel >> blue_pos_) & ((1u << blue_mask_) - 1u), blue_mask_),
+        255,
+    };
 }
 
 void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t* glyph, int32_t glyph_width,
@@ -688,15 +721,15 @@ void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t* glyph, int32_t 
                     if (alpha == 255) {
                         row[gx] = target_pixel;
                     } else if (alpha > 0) {
-                        const uint32_t existing = row[gx];
-                        const uint8_t dst_r = static_cast<uint8_t>((existing >> red_pos_) & 0xFF);
-                        const uint8_t dst_g = static_cast<uint8_t>((existing >> green_pos_) & 0xFF);
-                        const uint8_t dst_b = static_cast<uint8_t>((existing >> blue_pos_) & 0xFF);
+                        const Rgba dst = unpack(row[gx]);
+                        const uint8_t dst_r = dst.r;
+                        const uint8_t dst_g = dst.g;
+                        const uint8_t dst_b = dst.b;
                         const uint32_t inv_alpha = 255u - alpha;
                         const uint32_t r = (static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u;
                         const uint32_t g = (static_cast<uint32_t>(color.g) * alpha + static_cast<uint32_t>(dst_g) * inv_alpha) / 255u;
                         const uint32_t b = (static_cast<uint32_t>(color.b) * alpha + static_cast<uint32_t>(dst_b) * inv_alpha) / 255u;
-                        row[gx] = (r << red_pos_) | (g << green_pos_) | (b << blue_pos_);
+                        row[gx] = pack(Rgba {static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b), 255});
                     }
                 }
             }
@@ -728,15 +761,15 @@ void Framebuffer::drawGlyph(int32_t x, int32_t y, const uint8_t* glyph, int32_t 
                     if (alpha == 255) {
                         row[cx] = target_pixel;
                     } else if (alpha > 0) {
-                        const uint32_t existing = row[cx];
-                        const uint8_t dst_r = static_cast<uint8_t>((existing >> red_pos_) & 0xFF);
-                        const uint8_t dst_g = static_cast<uint8_t>((existing >> green_pos_) & 0xFF);
-                        const uint8_t dst_b = static_cast<uint8_t>((existing >> blue_pos_) & 0xFF);
+                        const Rgba dst = unpack(row[cx]);
+                        const uint8_t dst_r = dst.r;
+                        const uint8_t dst_g = dst.g;
+                        const uint8_t dst_b = dst.b;
                         const uint32_t inv_alpha = 255u - alpha;
                         const uint32_t r = (static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u;
                         const uint32_t g = (static_cast<uint32_t>(color.g) * alpha + static_cast<uint32_t>(dst_g) * inv_alpha) / 255u;
                         const uint32_t b = (static_cast<uint32_t>(color.b) * alpha + static_cast<uint32_t>(dst_b) * inv_alpha) / 255u;
-                        row[cx] = (r << red_pos_) | (g << green_pos_) | (b << blue_pos_);
+                        row[cx] = pack(Rgba {static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b), 255});
                     }
                 }
             }

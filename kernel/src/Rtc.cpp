@@ -1,5 +1,6 @@
 #include "sagami/kernel/Rtc.hpp"
 
+#include "sagami/kernel/Acpi.hpp"
 #include "sagami/kernel/Io.hpp"
 
 namespace sagami::kernel {
@@ -32,7 +33,14 @@ uint8_t bcdToBinary(uint8_t value) {
 }
 
 void waitStableRtc() {
-    while (updateInProgress()) {
+    // Bounded: with no RTC (or a floating CMOS port reading 0xFF)
+    // the update-in-progress bit never clears, and an unbounded
+    // wait here would freeze the desktop clock path forever.
+    for (uint32_t spin = 0; spin < 100000; ++spin) {
+        if (!updateInProgress()) {
+            return;
+        }
+        ioWait();
     }
 }
 
@@ -139,9 +147,15 @@ void addHours(DateTime& dt, int hours) {
 } // namespace
 
 DateTime readRtcDateTime() {
+    if (acpiHwReduced() ||
+        (acpiBootArchKnown() &&
+         (acpiBootArchFlags() & kAcpiBootArchNoRtc) != 0)) {
+        return {2026, 1, 1, 0, 0, 0};
+    }
     DateTime first = readRawRtc();
     DateTime second = readRawRtc();
-    while (!sameTime(first, second)) {
+    for (uint32_t tries = 0; tries < 16 && !sameTime(first, second);
+         ++tries) {
         first = second;
         second = readRawRtc();
     }
@@ -164,6 +178,11 @@ DateTime readRtcDateTime() {
         second.hour = static_cast<uint8_t>(second.hour + 12);
     }
 
+    if (second.month < 1 || second.month > 12 || second.day < 1 ||
+        second.day > 31 || second.hour > 23 || second.minute > 59 ||
+        second.second > 60) {
+        return {2026, 1, 1, 0, 0, 0};
+    }
     second.year = static_cast<uint16_t>(2000 + second.year);
     addHours(second, 9); // Convert UTC to JST (UTC+9)
     return second;

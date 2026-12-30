@@ -18,11 +18,11 @@ struct MousePacket {
 
 class Ps2Mouse {
 public:
-    void initialize(Ps2Controller& controller);
+    // Returns false when the device does not ACK (absent port).
+    bool initialize(Ps2Controller& controller);
     MousePacket handleByte(uint8_t data);
 
 private:
-    void writeMouse(Ps2Controller& controller, uint8_t value);
 
     uint8_t packet_[4] {};
     uint8_t index_ = 0;

@@ -1088,14 +1088,10 @@ bool waitStatusClear(Instance& instance, uint32_t mask, uint32_t spins) {
 }
 
 bool initInstance(Instance& instance, const PciDevice& pci) {
-    const uint32_t bar0 = pciReadBar(pci, 0);
-    if ((bar0 & 0x1u) != 0 || (bar0 & ~0xFu) == 0) {
+    const uintptr_t mmio = pciEnsureMemoryBar(pci, 0);
+    if (mmio == 0) {
         usbLog("xhci: BAR0 is not a valid memory BAR\n");
         return false;
-    }
-    uintptr_t mmio = bar0 & ~0xFu;
-    if (((bar0 >> 1) & 0x3u) == 0x2u) { // 64-bit BAR
-        mmio |= static_cast<uintptr_t>(pciReadBar(pci, 1)) << 32;
     }
     instance.mmio = mmio;
     addDeviceIdentityMapping(mmio, 0x10000);
@@ -1122,7 +1118,7 @@ bool initInstance(Instance& instance, const PciDevice& pci) {
     const uint32_t hcc_params1 = readCap(instance, kCapHccParams1);
     instance.context_size = (hcc_params1 & (1u << 2)) != 0 ? 64 : 32;
     if (instance.max_slots == 0 || instance.root_ports == 0 ||
-        instance.root_ports > 15) {
+        instance.root_ports > 31) {
         usbLog("xhci: invalid slot/port counts\n");
         return false;
     }
@@ -1150,6 +1146,11 @@ bool initInstance(Instance& instance, const PciDevice& pci) {
     const uint32_t hcs_params2 = readCap(instance, kCapHcsParams2);
     const uint32_t scratchpads =
         (((hcs_params2 >> 27) & 0x1Fu) << 5) | ((hcs_params2 >> 21) & 0x1Fu);
+    if (scratchpads > 512) {
+        // The scratchpad pointer array is one frame (512 entries).
+        usbLog("xhci: too many scratchpad buffers\n");
+        return false;
+    }
     if (scratchpads > 0) {
         const uintptr_t array = allocateFrames(1);
         if (array == 0) {

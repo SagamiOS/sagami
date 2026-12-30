@@ -1,5 +1,6 @@
 #include "NetInternal.hpp"
 
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/Pit.hpp"
@@ -130,6 +131,18 @@ uint64_t cyclesPerMs() {
         return cached;
     }
     cached = 2000000; // fallback if calibration cannot run
+    // HPET first: PIT channel 2 may not exist on modern chipsets,
+    // and waiting for its output bit there would spin for a very
+    // long time before falling back.
+    if (monotonicMicroseconds() != 0) {
+        const uint64_t start = readTsc();
+        delayMicroseconds(10000);
+        const uint64_t elapsed = readTsc() - start;
+        if (elapsed > 100000) {
+            cached = elapsed / 10;
+        }
+        return cached;
+    }
     const uint8_t port61 = in8(0x61);
     out8(0x61, static_cast<uint8_t>((port61 & 0xFCu) | 0x01u)); // gate on
     out8(0x43, 0xB0); // channel 2, lo/hi byte, mode 0
@@ -138,7 +151,7 @@ uint64_t cyclesPerMs() {
     out8(0x42, static_cast<uint8_t>(kCount >> 8));
     const uint64_t start = readTsc();
     bool finished = false;
-    for (uint32_t i = 0; i < 100000000u; ++i) {
+    for (uint32_t i = 0; i < 5000000u; ++i) {
         if ((in8(0x61) & 0x20u) != 0) {
             finished = true;
             break;

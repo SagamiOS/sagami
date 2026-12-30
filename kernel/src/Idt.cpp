@@ -1,6 +1,7 @@
 #include "sagami/kernel/Idt.hpp"
 
 #include "sagami/kernel/Apic.hpp"
+#include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/Interrupt.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Scheduler.hpp"
@@ -30,6 +31,66 @@ struct IdtPointer {
 
 IdtEntry g_idt[256] {};
 IrqHandler g_irq_handlers[16] {};
+FramebufferInfo g_panic_fb {};
+bool g_panic_fb_set = false;
+
+void appendHex(char* out, uint32_t& index, uint32_t capacity,
+               uint64_t value) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    for (int shift = 60; shift >= 0 && index + 1 < capacity; shift -= 4) {
+        out[index++] = digits[(value >> shift) & 0xFu];
+    }
+    out[index] = '\0';
+}
+
+void appendText(char* out, uint32_t& index, uint32_t capacity,
+                const char* text) {
+    for (uint32_t i = 0; text[i] != '\0' && index + 1 < capacity; ++i) {
+        out[index++] = text[i];
+    }
+    out[index] = '\0';
+}
+
+// Best-effort fatal-exception screen. Runs with interrupts off on
+// a possibly damaged kernel, so it only uses the framebuffer and
+// the baked-in font, and only when the mode was validated usable.
+void drawPanicScreen(uint64_t vector, uint64_t error, uint64_t rip,
+                     uint64_t cr2) {
+    if (!g_panic_fb_set || !framebufferInfoUsable(g_panic_fb)) {
+        return;
+    }
+    Framebuffer fb {g_panic_fb};
+    if (!fb.valid()) {
+        return;
+    }
+    fb.clear(Rgba {96, 16, 16, 255});
+    BitmapFont font;
+    const Rgba white {255, 255, 255, 255};
+    font.drawText(fb, 32, 32, "SagamiOS stopped: kernel exception", white);
+    char line[96] = {};
+    uint32_t index = 0;
+    appendText(line, index, sizeof(line), "vector=0x");
+    appendHex(line, index, sizeof(line), vector);
+    appendText(line, index, sizeof(line), " error=0x");
+    appendHex(line, index, sizeof(line), error);
+    font.drawText(fb, 32, 64, line, white);
+    index = 0;
+    line[0] = '\0';
+    appendText(line, index, sizeof(line), "rip=0x");
+    appendHex(line, index, sizeof(line), rip);
+    font.drawText(fb, 32, 88, line, white);
+    if (vector == 14) {
+        index = 0;
+        line[0] = '\0';
+        appendText(line, index, sizeof(line), "cr2=0x");
+        appendHex(line, index, sizeof(line), cr2);
+        font.drawText(fb, 32, 112, line, white);
+    }
+    font.drawText(fb, 32, 144,
+                  "Please power off. A photo of this screen helps "
+                  "diagnosis.",
+                  white);
+}
 
 extern "C" void idtLoad(IdtPointer* pointer);
 
@@ -118,6 +179,11 @@ void setIrqHandler(uint8_t irq, IrqHandler handler) {
     }
 }
 
+void setPanicFramebuffer(const FramebufferInfo& info) {
+    g_panic_fb = info;
+    g_panic_fb_set = framebufferInfoUsable(info);
+}
+
 extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
     enterKernelGs();
     if (frame->vector == 0x80) {
@@ -172,6 +238,8 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
             }
             return resumeFrame(frame);
         }
+        drawPanicScreen(frame->vector, frame->error, frame->rip,
+                        frame->vector == 14 ? readCr2() : 0);
         for (;;) {
             asm volatile("cli; hlt");
         }

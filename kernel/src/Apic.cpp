@@ -27,6 +27,7 @@ uint32_t g_ioapic_gsi_base = 0;
 uint32_t g_ioapic_entries = 0;
 uintptr_t g_hpet = 0;
 uint64_t g_hpet_period_fs = 0;
+bool g_hpet_counter64 = false;
 bool g_apic_active = false;
 
 volatile uint32_t& lapicReg(uint32_t offset) {
@@ -67,19 +68,57 @@ void maskAllPicIrqs() {
 
 bool initializeHpet() {
     g_hpet = acpiHpetAddress();
-    if (g_hpet == 0) {
+    if (g_hpet == 0 || g_hpet >= (64ull << 30)) {
+        g_hpet = 0;
         return false;
     }
     addDeviceIdentityMapping(g_hpet, 1024);
     const uint64_t capabilities = *reinterpret_cast<volatile uint64_t*>(g_hpet);
     g_hpet_period_fs = capabilities >> 32;
-    if (g_hpet_period_fs == 0) {
+    // Period is in femtoseconds; real HPETs tick at roughly
+    // 10-100 MHz. Anything outside that is a misread table, and
+    // trusting it would make every calibrated delay wrong.
+    if (g_hpet_period_fs < 1000000ull ||
+        g_hpet_period_fs > 1000000000ull) {
         g_hpet = 0;
+        g_hpet_period_fs = 0;
         return false;
     }
+    g_hpet_counter64 = (capabilities & (1ull << 13)) != 0;
     auto& config = *reinterpret_cast<volatile uint64_t*>(g_hpet + 0x10);
     config |= 1; // enable main counter
     return true;
+}
+
+// Elapsed HPET ticks since start, correct across a 32-bit counter
+// wrap on HPETs without a 64-bit main counter.
+uint64_t hpetElapsed(uint64_t start) {
+    const uint64_t now = hpetCounter();
+    if (g_hpet_counter64) {
+        return now - start;
+    }
+    return static_cast<uint32_t>(now) - static_cast<uint32_t>(start);
+}
+
+uint64_t readTsc() {
+    uint32_t low, high;
+    asm volatile("rdtsc" : "=a"(low), "=d"(high));
+    return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+// Puts the local APIC into xAPIC (MMIO) mode. UEFI firmware on
+// modern Intel platforms often leaves x2APIC mode enabled, in which
+// the MMIO register interface this driver uses is unavailable.
+// The architected transition is x2APIC -> disabled -> xAPIC.
+void enableXapicMode() {
+    uint64_t apic_base = readMsr(0x1B);
+    if ((apic_base & (1ull << 10)) != 0) {
+        writeMsr(0x1B, apic_base & ~((1ull << 11) | (1ull << 10)));
+        apic_base = readMsr(0x1B);
+        serialWrite("apic: switched x2APIC to xAPIC mode\n");
+    }
+    writeMsr(0x1B, (apic_base & ~0xFFFFF000ull) |
+                       (g_lapic & 0xFFFFF000ull) | (1ull << 11));
 }
 
 } // namespace
@@ -89,8 +128,10 @@ bool initializeInterruptController() {
     const AcpiMadtInfo& madt = acpiMadtInfo();
     initializeHpet();
 
-    if (!madt.present || madt.lapic_address == 0 || madt.ioapic_address == 0 ||
-        !cpuHasApic()) {
+    if (!madt.present || madt.lapic_address == 0 ||
+        madt.ioapic_address == 0 ||
+        madt.lapic_address >= (64ull << 30) ||
+        madt.ioapic_address >= (64ull << 30) || !cpuHasApic()) {
         serialWrite("apic: unavailable, using PIC\n");
         return false;
     }
@@ -101,9 +142,7 @@ bool initializeInterruptController() {
     addDeviceIdentityMapping(g_lapic, 4096);
     addDeviceIdentityMapping(g_ioapic, 4096);
 
-    const uint64_t apic_base = readMsr(0x1B);
-    writeMsr(0x1B, (apic_base & ~0xFFFFF000ull) | (g_lapic & 0xFFFFF000ull) |
-                       (1ull << 11)); // global enable
+    enableXapicMode();
 
     lapicReg(kLapicSpurious) = 0x100 | kSpuriousVector;
     lapicReg(0x80) = 0; // task priority: accept all
@@ -111,6 +150,14 @@ bool initializeInterruptController() {
 
     const uint32_t version = ioapicRead(1);
     g_ioapic_entries = ((version >> 16) & 0xFF) + 1;
+    if (version == 0 || version == 0xFFFFFFFFu ||
+        g_ioapic_entries > 64) {
+        // No usable I/O APIC at the MADT address; keep the PIC path
+        // (it has not been masked yet) instead of programming a
+        // phantom controller and losing every legacy IRQ.
+        serialWrite("apic: I/O APIC not responding, using PIC\n");
+        return false;
+    }
     for (uint32_t i = 0; i < g_ioapic_entries; ++i) {
         ioapicWrite(0x10 + i * 2, 0x10000); // masked
         ioapicWrite(0x10 + i * 2 + 1, 0);
@@ -180,7 +227,9 @@ uint64_t hpetCounter() {
     if (g_hpet == 0) {
         return 0;
     }
-    return *reinterpret_cast<volatile uint64_t*>(g_hpet + 0xF0);
+    const uint64_t value =
+        *reinterpret_cast<volatile uint64_t*>(g_hpet + 0xF0);
+    return g_hpet_counter64 ? value : (value & 0xFFFFFFFFull);
 }
 
 bool startLapicTimer(uint32_t frequency_hz) {
@@ -195,12 +244,16 @@ bool startLapicTimer(uint32_t frequency_hz) {
     // Calibrate over 10 ms of HPET time.
     const uint64_t ticks_10ms = 10000000000000ull / g_hpet_period_fs;
     const uint64_t start = hpetCounter();
-    uint64_t spins = 0;
-    while (hpetCounter() - start < ticks_10ms) {
-        if (++spins > 200000000ull) {
+    const uint64_t tsc_start = readTsc();
+    while (hpetElapsed(start) < ticks_10ms) {
+        // TSC bound: a stuck HPET counter must not spin here for
+        // minutes. 200M cycles is far beyond 10 ms on any CPU that
+        // can run this kernel.
+        if (readTsc() - tsc_start > 200000000ull) {
             serialWrite("apic: HPET calibration timed out\n");
             return false;
         }
+        asm volatile("pause");
     }
     const uint32_t elapsed = 0xFFFFFFFFu - lapicReg(kLapicTimerCurrent);
     if (elapsed == 0) {
@@ -272,9 +325,7 @@ void enableLocalApicOnCurrentCpu() {
     if (!g_apic_active) {
         return;
     }
-    const uint64_t apic_base = readMsr(0x1B);
-    writeMsr(0x1B, (apic_base & ~0xFFFFF000ull) | (g_lapic & 0xFFFFF000ull) |
-                       (1ull << 11)); // global enable
+    enableXapicMode();
 
     lapicReg(kLapicSpurious) = 0x100 | kSpuriousVector;
     lapicReg(0x80) = 0; // task priority: accept all
@@ -293,10 +344,30 @@ bool delayMicroseconds(uint32_t microseconds) {
     const uint64_t ticks =
         (static_cast<uint64_t>(microseconds) * 1000000000ull) / g_hpet_period_fs;
     const uint64_t start = hpetCounter();
-    while (hpetCounter() - start < ticks) {
+    const uint64_t tsc_start = readTsc();
+    // TSC liveness bound (about 20 GHz worth of cycles): if the
+    // HPET counter is stuck, return instead of hanging the boot.
+    const uint64_t tsc_bound =
+        static_cast<uint64_t>(microseconds) * 20000ull + 1000000ull;
+    while (hpetElapsed(start) < ticks) {
+        if (readTsc() - tsc_start > tsc_bound) {
+            return true;
+        }
         asm volatile("pause");
     }
     return true;
+}
+
+uint64_t monotonicMicroseconds() {
+    if (g_hpet == 0 || g_hpet_period_fs == 0) {
+        return 0;
+    }
+    const uint64_t ticks = hpetCounter();
+    // ticks * period_fs / 1e9, split to avoid 64-bit overflow.
+    const uint64_t whole = ticks / 1000000000ull;
+    const uint64_t rest = ticks % 1000000000ull;
+    return whole * g_hpet_period_fs +
+           rest * g_hpet_period_fs / 1000000000ull;
 }
 
 } // namespace sagami::kernel

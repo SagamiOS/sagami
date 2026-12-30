@@ -1,5 +1,6 @@
 #include "sagami/kernel/Ahci.hpp"
 
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Memory.hpp"
 #include "sagami/kernel/Paging.hpp"
@@ -117,10 +118,14 @@ void logDecimal(uint64_t value) {
     serialWrite(text);
 }
 
-// Approximate delays: one port-0x80 write is about a microsecond on real
-// hardware. No calibrated timer is running this early, so timeouts are
-// iteration counts.
+// HPET-calibrated delays when available (interrupt-controller init
+// runs before AHCI init); port-0x80 iteration counts are only the
+// fallback, as their duration varies between chipsets and a too
+// short COMRESET pulse can fail to reset a real PHY.
 void delayMs(uint32_t milliseconds) {
+    if (delayMicroseconds(milliseconds * 1000)) {
+        return;
+    }
     for (uint32_t i = 0; i < milliseconds * 1000; ++i) {
         ioWait();
     }
@@ -151,28 +156,36 @@ void writePort(uint32_t port, uint32_t offset, uint32_t value) {
 }
 
 bool waitPortBitsClear(uint32_t port, uint32_t offset, uint32_t mask,
-                       uint32_t spins) {
-    for (uint32_t spin = 0; spin < spins; ++spin) {
+                       uint32_t timeout_ms) {
+    const uint64_t deadline = monotonicMicroseconds() +
+                              static_cast<uint64_t>(timeout_ms) * 1000ull;
+    for (uint32_t spin = 0;; ++spin) {
         if ((readPort(port, offset) & mask) == 0) {
             return true;
         }
+        if (monotonicMicroseconds() != 0) {
+            if (monotonicMicroseconds() >= deadline) {
+                return false;
+            }
+        } else if (spin >= timeout_ms * 1000u) {
+            return false;
+        }
         ioWait();
     }
-    return false;
 }
 
 bool stopPort(uint32_t port) {
     uint32_t command = readPort(port, kPortCmd);
     command &= ~kPortCmdStart;
     writePort(port, kPortCmd, command);
-    if (!waitPortBitsClear(port, kPortCmd, kPortCmdCommandListRunning, 500000)) {
+    if (!waitPortBitsClear(port, kPortCmd, kPortCmdCommandListRunning, 500)) {
         serialWrite("ahci: port command list did not stop\n");
         return false;
     }
     command = readPort(port, kPortCmd);
     command &= ~kPortCmdFisReceiveEnable;
     writePort(port, kPortCmd, command);
-    if (!waitPortBitsClear(port, kPortCmd, kPortCmdFisReceiveRunning, 500000)) {
+    if (!waitPortBitsClear(port, kPortCmd, kPortCmdFisReceiveRunning, 500)) {
         serialWrite("ahci: port FIS receive did not stop\n");
         return false;
     }
@@ -194,15 +207,20 @@ bool resetPortPhy(uint32_t port) {
     writePort(port, kPortSctl, (sctl & ~0xFu) | 1u);
     delayMs(1);
     writePort(port, kPortSctl, sctl & ~0xFu);
-    for (uint32_t spin = 0; spin < 500000; ++spin) {
+    const uint64_t deadline = monotonicMicroseconds() + 1000000ull;
+    for (uint32_t spin = 0;; ++spin) {
         if ((readPort(port, kPortSsts) & 0xFu) == 3) {
             writePort(port, kPortSerr, 0xFFFFFFFFu);
             writePort(port, kPortIs, 0xFFFFFFFFu);
             return true;
         }
+        if (monotonicMicroseconds() != 0
+                ? monotonicMicroseconds() >= deadline
+                : spin >= 1000000u) {
+            return false;
+        }
         ioWait();
     }
-    return false;
 }
 
 // Best-effort recovery after a failed or timed-out command: stop the
@@ -213,7 +231,7 @@ void recoverPort(uint32_t port) {
     writePort(port, kPortSerr, 0xFFFFFFFFu);
     writePort(port, kPortIs, 0xFFFFFFFFu);
     startPort(port);
-    waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 500000);
+    waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 1000);
 }
 
 // Issue one command in slot 0. fis is a 20-byte Register Host-to-Device
@@ -225,7 +243,7 @@ bool issueCommand(uint32_t port, const uint8_t fis[20], bool write_to_device,
     if (state.dma_frame == 0 || byte_count > kBounceBytes) {
         return false;
     }
-    if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 500000)) {
+    if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 1000)) {
         serialWrite("ahci: port stuck busy before command\n");
         return false;
     }
@@ -259,7 +277,8 @@ bool issueCommand(uint32_t port, const uint8_t fis[20], bool write_to_device,
     barrier();
     writePort(port, kPortCi, 1u); // issue slot 0
 
-    for (uint32_t spin = 0; spin < 2000000; ++spin) {
+    const uint64_t deadline = monotonicMicroseconds() + 5000000ull;
+    for (uint32_t spin = 0;; ++spin) {
         const uint32_t interrupt_status = readPort(port, kPortIs);
         if ((interrupt_status & kPortIsTaskFileError) != 0) {
             serialWrite("ahci: task file error, TFD=");
@@ -277,6 +296,11 @@ bool issueCommand(uint32_t port, const uint8_t fis[20], bool write_to_device,
                 return false;
             }
             return true;
+        }
+        if (monotonicMicroseconds() != 0
+                ? monotonicMicroseconds() >= deadline
+                : spin >= 5000000u) {
+            break;
         }
         ioWait();
     }
@@ -364,6 +388,15 @@ bool initializePort(uint32_t port) {
     state = {};
     state.info.port = static_cast<uint8_t>(port);
 
+    // Staggered spin-up: when CAP.SSS is set the HBA will not spin
+    // the device up until PxCMD.SUD is written, and DET can stay at
+    // 1 forever on a disk firmware left powered down.
+    if ((readReg(kRegCap) & (1u << 27)) != 0) {
+        writePort(port, kPortCmd,
+                  readPort(port, kPortCmd) | (1u << 1)); // SUD
+        delayMs(10);
+    }
+
     uint32_t detect = readPort(port, kPortSsts) & 0xFu;
     if (detect == 1) { // device present, PHY not established
         resetPortPhy(port);
@@ -395,7 +428,7 @@ bool initializePort(uint32_t port) {
     writePort(port, kPortIe, 0); // polling only
     startPort(port);
 
-    if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 1000000)) {
+    if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 2000)) {
         // One COMRESET retry for a device left busy by firmware.
         serialWrite("ahci: port busy after start, trying COMRESET\n");
         if (!stopPort(port) || !resetPortPhy(port)) {
@@ -404,7 +437,7 @@ bool initializePort(uint32_t port) {
         writePort(port, kPortSerr, 0xFFFFFFFFu);
         writePort(port, kPortIs, 0xFFFFFFFFu);
         startPort(port);
-        if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 1000000)) {
+        if (!waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 2000)) {
             serialWrite("ahci: port still busy, giving up on it\n");
             return false;
         }
@@ -419,7 +452,7 @@ bool initializePort(uint32_t port) {
             writePort(port, kPortSerr, 0xFFFFFFFFu);
             writePort(port, kPortIs, 0xFFFFFFFFu);
             startPort(port);
-            waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 1000000);
+            waitPortBitsClear(port, kPortTfd, kTfdBusy | kTfdDrq, 2000);
             signature = readPort(port, kPortSig);
         }
     }
@@ -537,12 +570,11 @@ bool initializeAhci() {
     }
 
     // ABAR is BAR5, a 32-bit memory BAR.
-    const uint32_t bar5 = pciReadBar(scan.device, 5);
-    if ((bar5 & 0x1u) != 0 || (bar5 & ~0xFu) == 0) {
+    const uintptr_t abar = pciEnsureMemoryBar(scan.device, 5);
+    if (abar == 0) {
         serialWrite("ahci: BAR5 is not a valid memory BAR\n");
         return false;
     }
-    const uintptr_t abar = bar5 & ~0xFu;
     addDeviceIdentityMapping(abar, 0x2000);
     g_abar = reinterpret_cast<volatile uint32_t*>(abar);
 

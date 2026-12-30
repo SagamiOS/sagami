@@ -59,4 +59,24 @@ uint8_t Ps2Controller::readData() {
     return in8(kDataPort);
 }
 
+bool Ps2Controller::tryReadData(uint8_t& value) {
+    for (uint32_t i = 0; i < 100000; ++i) {
+        if ((in8(kStatusPort) & kStatusOutputFull) != 0) {
+            value = in8(kDataPort);
+            return true;
+        }
+        ioWait();
+    }
+    return false;
+}
+
+void Ps2Controller::flushOutput() {
+    for (uint32_t i = 0; i < 64; ++i) {
+        if ((in8(kStatusPort) & kStatusOutputFull) == 0) {
+            return;
+        }
+        (void)in8(kDataPort);
+    }
+}
+
 } // namespace sagami::kernel

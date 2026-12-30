@@ -28,6 +28,9 @@ struct VideoMode {
     uint8_t red_pos = 16;
     uint8_t green_pos = 8;
     uint8_t blue_pos = 0;
+    uint8_t red_mask = 8;
+    uint8_t green_mask = 8;
+    uint8_t blue_mask = 8;
 };
 
 void initializeVideoDriver(const Multiboot2Info* multiboot_info);

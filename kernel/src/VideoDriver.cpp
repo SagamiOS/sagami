@@ -66,7 +66,7 @@ void detectVideoPciDevice(const PciDevice& device, void*) {
         if (isMemoryBar(bar0) && isMemoryBar(bar2)) {
             g_qemu_framebuffer = memoryBarAddress(bar0);
             g_qemu_mmio = memoryBarAddress(bar2);
-            addDeviceIdentityMapping(static_cast<uint32_t>(g_qemu_mmio), 0x1000);
+            addDeviceIdentityMapping(g_qemu_mmio, 0x1000);
             g_qemu_mmio_available = true;
         }
     } else if (device.vendor_id == 0x80EE && device.device_id == 0xBEEF) {
@@ -181,8 +181,13 @@ void initializeVideoDriver(const Multiboot2Info* multiboot_info) {
                 .red_pos = framebuffer->color_info[0],
                 .green_pos = framebuffer->color_info[2],
                 .blue_pos = framebuffer->color_info[4],
+                .red_mask = framebuffer->color_info[1],
+                .green_mask = framebuffer->color_info[3],
+                .blue_mask = framebuffer->color_info[5],
             };
-            g_ready = true;
+            g_ready = framebufferInfoUsable(currentFramebufferInfo());
+            serialWrite(g_ready ? "video: framebuffer mode usable\n"
+                                : "video: framebuffer mode not usable (bpp/type/geometry)\n");
         }
 
         scan += (tag->size + 7u) & ~static_cast<uintptr_t>(7u);
@@ -268,6 +273,9 @@ FramebufferInfo currentFramebufferInfo() {
         .red_pos = g_current_mode.red_pos,
         .green_pos = g_current_mode.green_pos,
         .blue_pos = g_current_mode.blue_pos,
+        .red_mask = g_current_mode.red_mask,
+        .green_mask = g_current_mode.green_mask,
+        .blue_mask = g_current_mode.blue_mask,
     };
 }
 
@@ -338,6 +346,14 @@ bool setVideoMode(uint32_t width, uint32_t height, uint32_t bpp) {
         }
     }
     g_current_mode.type = 1;
+    // BGA/VMware modes are plain 8/8/8 direct colour.
+    g_current_mode.red_pos = 16;
+    g_current_mode.green_pos = 8;
+    g_current_mode.blue_pos = 0;
+    g_current_mode.red_mask = 8;
+    g_current_mode.green_mask = 8;
+    g_current_mode.blue_mask = 8;
+    g_ready = framebufferInfoUsable(currentFramebufferInfo());
     serialWrite("video: mode set\n");
     return true;
 }

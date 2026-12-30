@@ -95,11 +95,18 @@ ap_pm_entry:
     mov  AP_DATA + 0x00, %eax
     mov  %eax, %cr3
 
-    /* EFER: SCE | LME | NXE, matching boot.S. */
+    /* EFER: SCE | LME, plus NXE only when the CPU supports NX
+     * (CPUID 0x80000001 EDX bit 20), matching boot.S. */
+    mov  $0x80000001, %eax
+    cpuid
+    mov  %edx, %ebx
     mov  $0xC0000080, %ecx
     rdmsr
-    or   $((1 << 0) | (1 << 8) | (1 << 11)), %eax
-    wrmsr
+    or   $((1 << 0) | (1 << 8)), %eax
+    test $(1 << 20), %ebx
+    jz   1f
+    or   $(1 << 11), %eax
+1:  wrmsr
 
     /* CR0: MP set, EM clear (SSE), WP set, PG set -> long mode active
      * once CS is a 64-bit descriptor. */

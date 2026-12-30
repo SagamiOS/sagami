@@ -39,13 +39,54 @@ struct FramebufferInfo {
     uint8_t red_pos = 16;
     uint8_t green_pos = 8;
     uint8_t blue_pos = 0;
+    // Channel widths from the Multiboot2 colour info. Firmware GOP
+    // modes are normally 8/8/8, but a 10-bit-per-channel mode must be
+    // scaled rather than shifted into the neighbouring channel.
+    uint8_t red_mask = 8;
+    uint8_t green_mask = 8;
+    uint8_t blue_mask = 8;
 };
+
+// True when the mode is one the desktop can draw into directly:
+// 32 bpp direct colour with a sane geometry and channel layout.
+// Anything else (indexed, EGA text, 16/24 bpp, a pitch narrower than
+// the row, overlapping channels) is rejected instead of corrupting
+// memory outside the framebuffer.
+[[nodiscard]] inline bool framebufferInfoUsable(const FramebufferInfo& info) {
+    // The kernel identity map covers the first 64 GiB; a
+    // framebuffer above that could not be written safely.
+    if (info.address == 0 || info.address >= 0x1000000000ull ||
+        info.bpp != 32 || info.type != 1 ||
+        info.width == 0 || info.height == 0 || info.width > 16384 ||
+        info.height > 16384 ||
+        static_cast<uint64_t>(info.pitch) < static_cast<uint64_t>(info.width) * 4u) {
+        return false;
+    }
+    const uint8_t pos[3] = {info.red_pos, info.green_pos, info.blue_pos};
+    const uint8_t mask[3] = {info.red_mask, info.green_mask, info.blue_mask};
+    for (int i = 0; i < 3; ++i) {
+        if (mask[i] == 0 || mask[i] > 16 ||
+            static_cast<uint32_t>(pos[i]) + mask[i] > 32) {
+            return false;
+        }
+        for (int j = i + 1; j < 3; ++j) {
+            if (pos[i] < pos[j] + mask[j] && pos[j] < pos[i] + mask[i]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 class Framebuffer {
 public:
     explicit Framebuffer(const FramebufferInfo& info);
 
-    [[nodiscard]] bool valid() const { return buffer_ != nullptr && bpp_ == 32 && type_ == 1; }
+    [[nodiscard]] bool valid() const {
+        return buffer_ != nullptr && bpp_ == 32 && type_ == 1 &&
+               width_ > 0 && height_ > 0 &&
+               static_cast<uint64_t>(pitch_) >= static_cast<uint64_t>(width_) * 4u;
+    }
     [[nodiscard]] uint32_t width() const { return width_; }
     [[nodiscard]] uint32_t height() const { return height_; }
     [[nodiscard]] size_t byteSize() const { return static_cast<size_t>(pitch_) * height_; }
@@ -81,6 +122,7 @@ private:
     void putPixel(int32_t x, int32_t y, Rgba color);
     void fillRoundedRect(Rect rect, int32_t radius, Rgba color, uint8_t alpha);
     [[nodiscard]] uint32_t pack(Rgba color) const;
+    [[nodiscard]] Rgba unpack(uint32_t pixel) const;
 
     volatile uint8_t* buffer_ = nullptr;
     volatile uint8_t* front_buffer_ = nullptr;
@@ -92,6 +134,9 @@ private:
     uint8_t red_pos_ = 16;
     uint8_t green_pos_ = 8;
     uint8_t blue_pos_ = 0;
+    uint8_t red_mask_ = 8;
+    uint8_t green_mask_ = 8;
+    uint8_t blue_mask_ = 8;
     Rect clip_ {0, 0, 16384, 16384};
 };
 

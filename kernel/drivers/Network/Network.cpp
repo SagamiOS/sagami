@@ -265,17 +265,12 @@ void initializeTx() {
 }
 
 bool initializeE1000(const PciDevice& device) {
-    const uint32_t bar0 = pciReadBar(device, 0);
-    if ((bar0 & 0x1u) != 0) {
-        serialWrite("net: e1000 I/O BAR is not supported yet\n");
-        return false;
-    }
-
     g_net = {};
     g_net.pci = device;
     g_net.e1000 = true;
-    g_net.mmio_base = bar0 & ~0xFu;
+    g_net.mmio_base = pciEnsureMemoryBar(device, 0);
     if (g_net.mmio_base == 0) {
+        serialWrite("net: e1000 BAR0 is not a usable memory BAR\n");
         return false;
     }
     addDeviceIdentityMapping(g_net.mmio_base, kE1000MmioSize);

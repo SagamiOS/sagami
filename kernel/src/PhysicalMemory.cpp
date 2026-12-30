@@ -111,6 +111,7 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
 
     bool saw_memory_map = false;
     uint64_t highest_available_end = 0;
+    uint64_t available_kib = 0;
     uint32_t basic_memory_kib = 0;
 
     forEachTag(info, [&](uintptr_t scan, const Multiboot2Tag* tag) {
@@ -134,9 +135,13 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
                     continue;
                 }
                 const uint64_t entry_end = entry->base_addr + entry->length;
+                if (entry_end <= entry->base_addr) {
+                    continue;
+                }
                 if (entry_end > highest_available_end) {
                     highest_available_end = entry_end;
                 }
+                available_kib += entry->length / 1024u;
                 markAvailable(entry->base_addr, entry_end);
             }
         }
@@ -148,6 +153,37 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
         markAvailable(0x100000, static_cast<uint64_t>(basic_memory_kib) * 1024u);
         highest_available_end = static_cast<uint64_t>(basic_memory_kib) * 1024u;
     }
+
+    // Firmware memory maps can contain overlapping entries. A second
+    // pass removes every non-available range (reserved, ACPI NVS /
+    // reclaimable, bad memory, EFI runtime) so reserved wins over
+    // available wherever they overlap; allocating a frame the
+    // firmware still uses would corrupt ACPI/runtime state.
+    forEachTag(info, [](uintptr_t scan, const Multiboot2Tag* tag) {
+        if (tag->type != kMultiboot2TagTypeMemoryMap ||
+            tag->size < sizeof(Multiboot2MemoryMapTag)) {
+            return;
+        }
+        const auto* map = reinterpret_cast<const Multiboot2MemoryMapTag*>(tag);
+        if (map->entry_size < sizeof(Multiboot2MemoryMapEntry)) {
+            return;
+        }
+        const uintptr_t entries_end = scan + tag->size;
+        for (uintptr_t entry_addr = scan + sizeof(Multiboot2MemoryMapTag);
+             entry_addr + sizeof(Multiboot2MemoryMapEntry) <= entries_end;
+             entry_addr += map->entry_size) {
+            const auto* entry =
+                reinterpret_cast<const Multiboot2MemoryMapEntry*>(entry_addr);
+            if (entry->type == kMultiboot2MemoryAvailable ||
+                entry->length == 0) {
+                continue;
+            }
+            const uint64_t entry_end = entry->base_addr + entry->length;
+            if (entry_end > entry->base_addr) {
+                markReserved(entry->base_addr, entry_end);
+            }
+        }
+    });
 
     // Reserved ranges, removed after the available ranges are known so
     // they win even where the firmware reports the memory as available.
@@ -179,7 +215,14 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
         }
     });
 
-    if (highest_available_end > 0) {
+    if (available_kib > 0) {
+        // Sum of available ranges, not the highest address: the
+        // MMIO hole below 4 GiB would otherwise inflate the total
+        // (an 8 GiB PC reporting 10 GiB).
+        g_installed_kib = available_kib > 0xFFFFFFFFull
+                              ? 0xFFFFFFFFu
+                              : static_cast<uint32_t>(available_kib);
+    } else if (highest_available_end > 0) {
         const uint64_t total_kib = highest_available_end / 1024u;
         g_installed_kib = total_kib > 0xFFFFFFFFull ? 0xFFFFFFFFu
                                                     : static_cast<uint32_t>(total_kib);

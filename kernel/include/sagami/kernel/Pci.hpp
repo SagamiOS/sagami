@@ -24,5 +24,15 @@ void pciWriteConfig32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offse
 uint16_t pciReadConfig16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset);
 void pciScan(PciScanCallback callback, void* context);
 uint32_t pciReadBar(const PciDevice& device, uint8_t bar_index);
+// Returns the base of a memory BAR, assigning an address first when
+// firmware left it unassigned. UEFI firmware commonly assigns BARs
+// only to devices it uses itself (boot disk, display, keyboard),
+// so an xHCI/HDA controller can arrive with BAR0 == 0; BIOS usually
+// assigns everything. Assignment is limited to root-bus devices,
+// whose decode does not depend on a bridge window. Returns 0 when
+// the BAR is not a memory BAR or no window could be found.
+uintptr_t pciEnsureMemoryBar(const PciDevice& device, uint8_t bar_index);
+// Same for an I/O BAR (UHCI). Returns 0 on failure.
+uint16_t pciEnsureIoBar(const PciDevice& device, uint8_t bar_index);
 
 } // namespace sagami::kernel

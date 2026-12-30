@@ -1,5 +1,7 @@
 #include "sagami/kernel/Ata.hpp"
 #include "sagami/kernel/Io.hpp"
+#include "sagami/kernel/Pci.hpp"
+#include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Memory.hpp"
 
 namespace sagami::kernel {
@@ -83,10 +85,10 @@ void populateVirtualDisk() {
 }
 
 bool ataWaitBusy() {
-    uint32_t timeout = 100000;
+    uint32_t timeout = 1000000;
     while (timeout-- > 0) {
         uint8_t status = in8(0x1F7);
-        if (!(status & 0x80)) {
+        if (!(status & 0x80)) { // BSY clear
             return true;
         }
     }
@@ -94,33 +96,85 @@ bool ataWaitBusy() {
 }
 
 bool ataWaitReady() {
-    uint32_t timeout = 100000;
+    uint32_t timeout = 1000000;
     while (timeout-- > 0) {
         uint8_t status = in8(0x1F7);
-        if ((status & 0x08)) {
+        if (status & 0x21) { // ERR or DF: command failed
+            return false;
+        }
+        if (!(status & 0x80) && (status & 0x08)) { // BSY clear, DRQ set
             return true;
         }
     }
     return false;
 }
 
+// 400 ns delay after drive select / command issue: four reads of
+// the alternate status register.
+void ataDelay400ns() {
+    for (int i = 0; i < 4; ++i) {
+        (void)in8(0x3F6);
+    }
+}
+
+struct IdeScan {
+    bool legacy_primary = false;
+};
+
+void ideScanCallback(const PciDevice& device, void* context) {
+    // IDE controller (class 01, subclass 01) whose primary channel
+    // is in legacy compatibility mode (prog-if bit 0 clear), which
+    // is the only mode where ports 0x1F0-0x1F7 decode to it.
+    if (device.class_code == 0x01 && device.subclass == 0x01 &&
+        (device.prog_if & 0x01u) == 0) {
+        static_cast<IdeScan*>(context)->legacy_primary = true;
+    }
+}
+
 } // namespace
 
 void initializeAta() {
     populateVirtualDisk();
+    g_has_real_ata = false;
 
-    out8(0x1F6, 0xA0);
+    // Only probe the legacy ports when a PCI IDE controller actually
+    // decodes them. On AHCI/NVMe-only machines the ports float, and
+    // a floating 0xFF status used to be misread as a real disk.
+    IdeScan scan {};
+    pciScan(ideScanCallback, &scan);
+    if (!scan.legacy_primary) {
+        serialWrite("ata: no legacy IDE controller, virtual disk\n");
+        return;
+    }
+
+    out8(0x1F6, 0xA0); // primary master
+    ataDelay400ns();
     out8(0x1F2, 0);
     out8(0x1F3, 0);
     out8(0x1F4, 0);
     out8(0x1F5, 0);
-    out8(0x1F7, 0xEC);
-    ioWait();
+    out8(0x1F7, 0xEC); // IDENTIFY DEVICE
+    ataDelay400ns();
 
-    uint8_t status = in8(0x1F7);
-    if (status != 0 && ataWaitBusy()) {
-        g_has_real_ata = true;
+    const uint8_t status = in8(0x1F7);
+    if (status == 0 || status == 0xFF || !ataWaitBusy()) {
+        return; // no device, or it never became ready
     }
+    // ATAPI devices abort IDENTIFY and leave a signature in the LBA
+    // mid/high registers; they need PACKET commands, not READ SECTORS.
+    if (in8(0x1F4) != 0 || in8(0x1F5) != 0) {
+        serialWrite("ata: ATAPI device on primary master, not driven\n");
+        return;
+    }
+    if (!ataWaitReady()) {
+        return;
+    }
+    // Drain the IDENTIFY data so the device is idle for real commands.
+    for (int i = 0; i < 256; ++i) {
+        (void)in16(0x1F0);
+    }
+    g_has_real_ata = true;
+    serialWrite("ata: legacy IDE disk on primary master\n");
 }
 
 bool ataReadSector(uint32_t lba, uint8_t* buffer) {
@@ -136,6 +190,7 @@ bool ataReadSector(uint32_t lba, uint8_t* buffer) {
     }
 
     out8(0x1F6, static_cast<uint8_t>(0xE0 | ((lba >> 24) & 0x0F)));
+    ataDelay400ns();
     out8(0x1F1, 0x00);
     out8(0x1F2, 1);
     out8(0x1F3, static_cast<uint8_t>(lba & 0xFF));
@@ -167,6 +222,7 @@ bool ataWriteSector(uint32_t lba, const uint8_t* buffer) {
     }
 
     out8(0x1F6, static_cast<uint8_t>(0xE0 | ((lba >> 24) & 0x0F)));
+    ataDelay400ns();
     out8(0x1F1, 0x00);
     out8(0x1F2, 1);
     out8(0x1F3, static_cast<uint8_t>(lba & 0xFF));

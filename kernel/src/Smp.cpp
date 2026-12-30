@@ -136,11 +136,17 @@ extern "C" [[noreturn]] void apEntry(uint32_t ap_index) {
     asm volatile("cli");
 
     // Match the BSP's PAT setup (Paging.cpp initializePat) so memory
-    // types agree once this CPU does real work.
-    uint32_t pat_low, pat_high;
-    asm volatile("rdmsr" : "=a"(pat_low), "=d"(pat_high) : "c"(0x277));
-    pat_low = (pat_low & 0xFFFF00FFu) | 0x0100u;
-    asm volatile("wrmsr" : : "a"(pat_low), "d"(pat_high), "c"(0x277));
+    // types agree once this CPU does real work. Skipped when the
+    // CPU has no PAT MSR (CPUID leaf 1 EDX bit 16).
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                 : "a"(1));
+    if ((edx & (1u << 16)) != 0) {
+        uint32_t pat_low, pat_high;
+        asm volatile("rdmsr" : "=a"(pat_low), "=d"(pat_high) : "c"(0x277));
+        pat_low = (pat_low & 0xFFFF00FFu) | 0x0100u;
+        asm volatile("wrmsr" : : "a"(pat_low), "d"(pat_high), "c"(0x277));
+    }
 
     enableLocalApicOnCurrentCpu();
 

@@ -34,5 +34,10 @@ void enableLocalApicOnCurrentCpu();
 // waiting) when no HPET is available; the caller then falls back to an
 // approximate spin.
 bool delayMicroseconds(uint32_t microseconds);
+// HPET-based monotonic microseconds since the counter was enabled,
+// or 0 when no HPET is available. For calibrated driver delays and
+// timeouts instead of port-0x80 iteration counts, whose duration
+// varies widely between chipsets.
+[[nodiscard]] uint64_t monotonicMicroseconds();
 
 } // namespace sagami::kernel

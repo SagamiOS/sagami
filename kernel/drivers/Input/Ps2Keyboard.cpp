@@ -21,18 +21,28 @@ bool isJapaneseImeKey(uint8_t code) {
 
 } // namespace
 
-void Ps2Keyboard::initialize(Ps2Controller& controller) {
-    controller.writeCommand(0xAE);
+bool Ps2Keyboard::initialize(Ps2Controller& controller) {
+    controller.writeCommand(0xAE); // enable first port
+    controller.flushOutput();
 
-    controller.writeCommand(0x20);
-    uint8_t status = controller.readData();
-    status |= 0x01;
-    status &= static_cast<uint8_t>(~0x10);
-    controller.writeCommand(0x60);
+    controller.writeCommand(0x20); // read controller configuration
+    uint8_t status = 0;
+    if (!controller.tryReadData(status)) {
+        return false;
+    }
+    status |= 0x01; // IRQ1 enable
+    status &= static_cast<uint8_t>(~0x10); // first-port clock enable
+    // Translation on: the handler decodes scancode set 1, which is
+    // what the controller produces by translating set 2. Firmware
+    // may leave translation off, which would scramble every key.
+    status |= 0x40;
+    controller.writeCommand(0x60); // write configuration
     controller.writeData(status);
 
-    controller.writeData(0xF4);
-    controller.readData();
+    controller.flushOutput();
+    controller.writeData(0xF4); // enable scanning
+    uint8_t ack = 0;
+    return controller.tryReadData(ack) && ack == 0xFA;
 }
 
 Key Ps2Keyboard::handleByte(uint8_t scancode) {

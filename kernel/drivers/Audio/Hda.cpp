@@ -1,5 +1,6 @@
 #include "sagami/kernel/Hda.hpp"
 
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Memory.hpp"
 #include "sagami/kernel/Paging.hpp"
@@ -145,10 +146,12 @@ void logDecimal(uint32_t value) {
     serialWrite(text);
 }
 
-// Approximate delays: one port-0x80 write is about a microsecond on real
-// hardware. No calibrated timer is running this early, so timeouts are
-// iteration counts.
+// HPET-calibrated delays when available; port-0x80 iteration
+// counts are only the fallback (their duration varies by chipset).
 void delayMs(uint32_t milliseconds) {
+    if (delayMicroseconds(milliseconds * 1000)) {
+        return;
+    }
     for (uint32_t i = 0; i < milliseconds * 1000; ++i) {
         ioWait();
     }
@@ -643,14 +646,10 @@ bool initializeHda() {
     }
 
     // BAR0 is a memory BAR, 32- or 64-bit.
-    const uint32_t bar0 = pciReadBar(scan.device, 0);
-    if ((bar0 & 0x1u) != 0 || (bar0 & ~0xFu) == 0) {
+    const uintptr_t mmio = pciEnsureMemoryBar(scan.device, 0);
+    if (mmio == 0) {
         serialWrite("hda: BAR0 is not a valid memory BAR\n");
         return false;
-    }
-    uintptr_t mmio = bar0 & ~0xFu;
-    if (((bar0 >> 1) & 0x3u) == 2) { // 64-bit BAR: BAR1 is the high half
-        mmio |= static_cast<uintptr_t>(pciReadBar(scan.device, 1)) << 32;
     }
     addDeviceIdentityMapping(mmio, 0x4000);
     g_mmio = mmio;

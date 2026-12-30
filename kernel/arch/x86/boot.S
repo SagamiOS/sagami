@@ -39,10 +39,13 @@ multiboot2_header:
     .short 0
     .long  8
 
-/* Framebuffer tag (type 5) */
+/* Framebuffer tag (type 5). Flags bit 0 marks the request optional:
+ * on real hardware the preferred mode may not exist in the firmware
+ * GOP/VBE mode list, and a required tag can make GRUB refuse to boot
+ * instead of handing over the native mode it already selected. */
 .align 8
     .short 5
-    .short 0
+    .short 1
     .long  20
     .long  SAGAMI_BOOT_WIDTH
     .long  SAGAMI_BOOT_HEIGHT
@@ -59,6 +62,7 @@ multiboot2_header_end:
 .align 4
 multiboot_magic_save: .long 0
 multiboot_info_save:  .long 0
+nx_supported:         .long 0
 
 /* ============================================================
  * 32-bit entry — still in protected mode here
@@ -68,6 +72,11 @@ multiboot_info_save:  .long 0
 .global _start
 .type   _start, @function
 _start:
+    /* Do not rely on the bootloader's flag state: no IDT exists yet,
+     * so a stray timer/keyboard IRQ here would triple-fault, and the
+     * string instructions in the kernel assume DF = 0. */
+    cli
+    cld
     /* Save Multiboot2 registers to memory safely */
     movl %eax, multiboot_magic_save
     movl %ebx, multiboot_info_save
@@ -82,6 +91,21 @@ _start:
     mov  $0x80000001, %eax
     cpuid
     test $(1 << 29), %edx
+    jz   no_long_mode
+    /* NX (EDX bit 20) is optional: EFER.NXE must not be written on a
+     * CPU without it, and Paging.cpp strips NX PTE bits to match. */
+    test $(1 << 20), %edx
+    jz   1f
+    movl $1, nx_supported
+1:
+    /* ---- Verify PAE, FXSR and SSE (leaf 1 EDX bits 6, 24, 25) ---- */
+    mov  $1, %eax
+    cpuid
+    test $(1 << 6), %edx
+    jz   no_long_mode
+    test $(1 << 24), %edx
+    jz   no_long_mode
+    test $(1 << 25), %edx
     jz   no_long_mode
 
     /* ---- Build 4-level page tables ---- */
@@ -131,11 +155,14 @@ _start:
     or   $0x00000002, %eax
     mov  %eax, %cr0
 
-    /* ---- Set EFER.SCE, EFER.LME (Long Mode) and EFER.NXE (No-Execute) ---- */
+    /* ---- Set EFER.SCE and EFER.LME, plus EFER.NXE when supported ---- */
     mov  $0xC0000080, %ecx
     rdmsr
-    or   $((1 << 0) | (1 << 8) | (1 << 11)), %eax
-    wrmsr
+    or   $((1 << 0) | (1 << 8)), %eax
+    cmpl $0, nx_supported
+    je   1f
+    or   $(1 << 11), %eax
+1:  wrmsr
 
     /* ---- Enable paging → activates Long Mode ---- */
     mov  %cr0, %eax

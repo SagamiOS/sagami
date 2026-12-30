@@ -1,5 +1,6 @@
 #include "UsbInternal.hpp"
 
+#include "sagami/kernel/Apic.hpp"
 #include "sagami/kernel/Io.hpp"
 #include "sagami/kernel/Memory.hpp"
 #include "sagami/kernel/Serial.hpp"
@@ -310,9 +311,14 @@ void usbLogDevice(const UsbDevice& device, const char* text) {
 }
 
 void usbDelayUs(uint32_t microseconds) {
-    // One port-0x80 write is about a microsecond on real hardware.
-    // There is no calibrated timer this early, so delays and transfer
-    // timeouts across the stack are iteration counts.
+    // HPET-calibrated when available (interrupt-controller init runs
+    // before USB init). Port-0x80 writes are only roughly a
+    // microsecond and can be several times faster on modern PCHs,
+    // which would shorten reset-recovery delays below what real
+    // devices need; they remain the fallback without an HPET.
+    if (delayMicroseconds(microseconds)) {
+        return;
+    }
     for (uint32_t i = 0; i < microseconds; ++i) {
         ioWait();
     }

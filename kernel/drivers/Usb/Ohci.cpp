@@ -618,14 +618,10 @@ void scanCallback(const PciDevice& device, void* context) {
 }
 
 bool initInstance(Instance& instance, const PciDevice& pci) {
-    const uint32_t bar0 = pciReadBar(pci, 0);
-    if ((bar0 & 0x1u) != 0 || (bar0 & ~0xFu) == 0) {
+    const uintptr_t mmio = pciEnsureMemoryBar(pci, 0);
+    if (mmio == 0) {
         usbLog("ohci: BAR0 is not a valid memory BAR\n");
         return false;
-    }
-    uintptr_t mmio = bar0 & ~0xFu;
-    if (((bar0 >> 1) & 0x3u) == 0x2u) { // 64-bit BAR
-        mmio |= static_cast<uintptr_t>(pciReadBar(pci, 1)) << 32;
     }
     instance.mmio = mmio;
     addDeviceIdentityMapping(mmio, 0x1000);
@@ -685,7 +681,7 @@ bool initInstance(Instance& instance, const PciDevice& pci) {
 
     const uint32_t rh_descriptor_a = readReg(instance, kRegRhDescriptorA);
     instance.root_ports = rh_descriptor_a & 0xFFu;
-    if (instance.root_ports == 0 || instance.root_ports > 15) {
+    if (instance.root_ports == 0 || instance.root_ports > 31) {
         usbLog("ohci: invalid root port count\n");
         return false;
     }

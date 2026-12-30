@@ -649,12 +649,11 @@ void scanCallback(const PciDevice& device, void* context) {
 }
 
 bool initInstance(Instance& instance, const PciDevice& pci) {
-    const uint32_t bar4 = pciReadBar(pci, 4);
-    if ((bar4 & 0x1u) == 0 || (bar4 & ~0x3u) == 0) {
+    instance.io_base = pciEnsureIoBar(pci, 4);
+    if (instance.io_base == 0) {
         usbLog("uhci: BAR4 is not a valid I/O BAR\n");
         return false;
     }
-    instance.io_base = static_cast<uint16_t>(bar4 & ~0x3u);
     instance.frame_list = allocateFrames(1);
     instance.pool = allocateFrames(1);
     instance.buffers = allocateFrames(1);

@@ -145,7 +145,7 @@ void Desktop::drawSettings(Framebuffer& framebuffer, const WindowModel& window) 
     } else {
         char value[40];
         int32_t y = layout.body_y + 52;
-        formatBytes(value, sizeof(value), installedMemoryKib() * 1024u);
+        formatBytes(value, sizeof(value), installedMemoryKib() * 1024ull);
         drawLabelValue(framebuffer, layout.main_x, y, layout.main_w,
                        "Installed memory", value, pal);
         y += 26;

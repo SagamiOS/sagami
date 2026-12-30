@@ -30,6 +30,9 @@ alignas(4096) uint64_t g_user_stack_page_table[512];
 uintptr_t g_framebuffer_physical_address = 0;
 uintptr_t g_framebuffer_size = 0;
 bool g_paging_enabled = false;
+// False when EFER.NXE is off (CPU without NX): bit 63 in a PTE is
+// reserved then and would fault, so NX bits are stripped instead.
+bool g_nx_enabled = true;
 
 struct DeviceMapping {
     uintptr_t physical_address = 0;
@@ -74,7 +77,9 @@ void installIdentityRange(uintptr_t physical_address, uintptr_t size, uint64_t e
         }
         uint64_t& entry = g_identity_pds[gb][pd_idx];
         if ((entry & kPageHuge) != 0) {
-            entry |= extra_flags | PageNoExecute;
+            entry |= extra_flags |
+                     (g_nx_enabled ? static_cast<uint64_t>(PageNoExecute)
+                                   : 0);
             entry &= ~PageUser;
             invalidate(addr);
         }
@@ -95,6 +100,15 @@ void installDeviceIdentityMappings() {
 }
 
 void initializePat() {
+    // PAT MSR exists only when CPUID leaf 1 EDX bit 16 is set;
+    // touching it otherwise faults. Without PAT the framebuffer
+    // mapping stays write-through, which is slower but correct.
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                 : "a"(1));
+    if ((edx & (1u << 16)) == 0) {
+        return;
+    }
     uint32_t low, high;
     asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x277));
     low = (low & 0xFFFF00FFu) | 0x0100u;
@@ -147,6 +161,11 @@ void addDeviceIdentityMapping(uintptr_t physical_address, uint32_t size) {
 
 void initializePaging() {
     initializePat();
+    {
+        uint32_t low, high;
+        asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000080));
+        g_nx_enabled = (low & (1u << 11)) != 0;
+    }
 
     for (uint32_t i = 0; i < 512; ++i) {
         g_pml4[i] = 0;
@@ -195,6 +214,19 @@ void initializePaging() {
     }
     g_identity_pds[2][511] = reinterpret_cast<uintptr_t>(g_user_stack_page_table) |
                              PagePresent | PageWritable | PageUser;
+
+    if (!g_nx_enabled) {
+        for (auto& pd : g_identity_pds) {
+            for (uint64_t& entry : pd) {
+                entry &= ~static_cast<uint64_t>(PageNoExecute);
+            }
+        }
+        for (auto& pt : g_kernel_pts) {
+            for (uint64_t& entry : pt) {
+                entry &= ~static_cast<uint64_t>(PageNoExecute);
+            }
+        }
+    }
 
     installFramebufferIdentityMapping();
     installDeviceIdentityMappings();
@@ -254,8 +286,11 @@ bool mapUserPage(uintptr_t virtual_address, uintptr_t physical_address, uint64_t
     uint64_t entry = (physical_address & kAddressMask) | PagePresent | PageUser |
                      (flags & (PageWritable | PageWriteThrough | PageCacheDisable |
                                PageNoExecute));
-    if ((entry & PageWritable) != 0) {
+    if ((entry & PageWritable) != 0 && g_nx_enabled) {
         entry |= PageNoExecute; // W^X for user pages
+    }
+    if (!g_nx_enabled) {
+        entry &= ~static_cast<uint64_t>(PageNoExecute);
     }
     table[pt_idx] = entry;
     invalidate(virtual_address);
@@ -300,8 +335,11 @@ bool setUserPageFlags(uintptr_t virtual_address, uint64_t flags) {
     entry = (entry & kAddressMask) | PagePresent | PageUser |
             (flags & (PageWritable | PageWriteThrough | PageCacheDisable |
                       PageNoExecute));
-    if ((entry & PageWritable) != 0) {
+    if ((entry & PageWritable) != 0 && g_nx_enabled) {
         entry |= PageNoExecute; // W^X for user pages
+    }
+    if (!g_nx_enabled) {
+        entry &= ~static_cast<uint64_t>(PageNoExecute);
     }
     invalidate(virtual_address);
     return true;

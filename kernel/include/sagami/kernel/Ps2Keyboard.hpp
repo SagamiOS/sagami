@@ -22,7 +22,8 @@ enum class Key {
 
 class Ps2Keyboard {
 public:
-    void initialize(Ps2Controller& controller);
+    // Returns false when the device does not ACK (absent port).
+    bool initialize(Ps2Controller& controller);
     Key handleByte(uint8_t scancode);
 
 private:

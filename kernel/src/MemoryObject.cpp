@@ -55,7 +55,7 @@ uint32_t alignUp(uint32_t value) {
     return (value + kPageSize - 1) & ~(kPageSize - 1);
 }
 
-void clearPage(uint32_t page) {
+void clearPage(uintptr_t page) {
     auto* bytes = reinterpret_cast<uint8_t*>(page);
     for (uint32_t i = 0; i < kPageSize; ++i) {
         bytes[i] = 0;

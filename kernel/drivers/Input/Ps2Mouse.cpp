@@ -12,49 +12,56 @@ int32_t signExtendMouse(uint8_t value, bool sign) {
 
 } // namespace
 
-void Ps2Mouse::initialize(Ps2Controller& controller) {
-    controller.writeCommand(0xA8);
+bool Ps2Mouse::initialize(Ps2Controller& controller) {
+    controller.writeCommand(0xA8); // enable second port
+    controller.flushOutput();
 
-    controller.writeCommand(0x20);
-    uint8_t status = controller.readData();
-    status |= 0x02;
-    status &= static_cast<uint8_t>(~0x20);
-
-    controller.writeCommand(0x60);
+    controller.writeCommand(0x20); // read controller configuration
+    uint8_t status = 0;
+    if (!controller.tryReadData(status)) {
+        return false;
+    }
+    status |= 0x02; // IRQ12 enable
+    status &= static_cast<uint8_t>(~0x20); // second-port clock enable
+    controller.writeCommand(0x60); // write configuration
     controller.writeData(status);
 
-    writeMouse(controller, 0xF6);
-    controller.readData();
+    // Every command below is ACKed (0xFA) by a present mouse. The
+    // first missing ACK means no PS/2 mouse (common when the
+    // touchpad is I2C and the mouse is USB): stop instead of
+    // timing out on each of a dozen commands.
+    const auto command = [&controller](uint8_t value) {
+        controller.writeCommand(0xD4); // write to second port
+        controller.writeData(value);
+        uint8_t ack = 0;
+        return controller.tryReadData(ack) && ack == 0xFA;
+    };
 
-    writeMouse(controller, 0xF3);
-    controller.readData();
-    writeMouse(controller, 200);
-    controller.readData();
-    writeMouse(controller, 0xF3);
-    controller.readData();
-    writeMouse(controller, 100);
-    controller.readData();
-    writeMouse(controller, 0xF3);
-    controller.readData();
-    writeMouse(controller, 80);
-    controller.readData();
-    writeMouse(controller, 0xF2);
-    controller.readData();
-    const uint8_t mouse_id = controller.readData();
+    controller.flushOutput();
+    if (!command(0xF6)) { // set defaults
+        controller.writeCommand(0xA7); // disable second port again
+        return false;
+    }
+    // IntelliMouse wheel detection: sample-rate sequence 200/100/80,
+    // then read the device ID (3/4 = wheel mouse).
+    if (!command(0xF3) || !command(200) || !command(0xF3) ||
+        !command(100) || !command(0xF3) || !command(80) ||
+        !command(0xF2)) {
+        return false;
+    }
+    uint8_t mouse_id = 0;
+    if (!controller.tryReadData(mouse_id)) {
+        return false;
+    }
     has_wheel_ = mouse_id == 3 || mouse_id == 4;
 
-    writeMouse(controller, 0xE6);
-    controller.readData();
-    writeMouse(controller, 0xE8);
-    controller.readData();
-    writeMouse(controller, 0x03);
-    controller.readData();
-    writeMouse(controller, 0xF3);
-    controller.readData();
-    writeMouse(controller, 200);
-    controller.readData();
-    writeMouse(controller, 0xF4);
-    controller.readData();
+    if (!command(0xE6) || // scaling 1:1
+        !command(0xE8) || !command(0x03) || // resolution 8 counts/mm
+        !command(0xF3) || !command(200) || // sample rate 200/s
+        !command(0xF4)) { // enable data reporting
+        return false;
+    }
+    return true;
 }
 
 MousePacket Ps2Mouse::handleByte(uint8_t data) {
@@ -85,9 +92,5 @@ MousePacket Ps2Mouse::handleByte(uint8_t data) {
     return packet;
 }
 
-void Ps2Mouse::writeMouse(Ps2Controller& controller, uint8_t value) {
-    controller.writeCommand(0xD4);
-    controller.writeData(value);
-}
 
 } // namespace sagami::kernel

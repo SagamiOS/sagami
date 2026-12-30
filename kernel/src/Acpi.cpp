@@ -56,6 +56,18 @@ uint16_t g_pm1a_control_block = 0;
 uint16_t g_pm1b_control_block = 0;
 uint16_t g_sleep_type_a = 0;
 uint16_t g_sleep_type_b = 0;
+uint8_t g_sleep_type_a_raw = 0;
+bool g_sleep_type_valid = false;
+uint32_t g_smi_cmd = 0;
+uint8_t g_acpi_enable = 0;
+bool g_reduced_hardware = false;
+uintptr_t g_sleep_control_address = 0;
+uintptr_t g_reset_address = 0;
+uint8_t g_reset_space = 0xFF;
+uint8_t g_reset_value = 0;
+uint8_t g_sleep_control_space = 0xFF; // GAS address space: 0 memory, 1 I/O
+uint16_t g_boot_arch_flags = 0;
+bool g_boot_arch_known = false;
 bool g_power_ready = false;
 AcpiMadtInfo g_madt;
 uintptr_t g_hpet_address = 0;
@@ -78,10 +90,31 @@ bool checksumOk(const uint8_t* bytes, uint32_t length) {
 }
 
 bool validSdt(const SdtHeader* header, const char* signature) {
-    return header != nullptr &&
-        header->length >= sizeof(SdtHeader) &&
+    // Length and address sanity before the checksum walk: a corrupt
+    // or misread table must not send the walk across unmapped/MMIO
+    // space. Real tables are far below these bounds.
+    if (header == nullptr ||
+        reinterpret_cast<uintptr_t>(header) >= (64ull << 30)) {
+        return false;
+    }
+    return header->length >= sizeof(SdtHeader) &&
+        header->length <= 16u * 1024u * 1024u &&
         signatureEquals(header->signature, signature, 4) &&
         checksumOk(reinterpret_cast<const uint8_t*>(header), header->length);
+}
+
+// Generic Address Structure at a FADT offset: address-space byte,
+// then a 64-bit address at +4. Returns 0 when out of range.
+uintptr_t gasAddress(const uint8_t* fadt, uint32_t fadt_length,
+                     uint32_t offset, uint8_t& space_out) {
+    space_out = 0xFF;
+    if (offset + 12 > fadt_length) {
+        return 0;
+    }
+    space_out = fadt[offset];
+    const uint64_t address =
+        *reinterpret_cast<const uint64_t*>(fadt + offset + 4);
+    return address < (64ull << 30) ? static_cast<uintptr_t>(address) : 0;
 }
 
 uint8_t amlByte(const uint8_t*& cursor, const uint8_t* end) {
@@ -174,21 +207,85 @@ bool parseS5Package(const SdtHeader* dsdt, uint16_t& sleep_type_a, uint16_t& sle
 }
 
 bool setupFromFadt(const Fadt* fadt) {
-    if (!validSdt(&fadt->header, "FACP") || fadt->pm1a_cnt_blk == 0 || fadt->dsdt == 0) {
+    // Fields through PM1b_CNT_BLK end at offset 72.
+    if (!validSdt(&fadt->header, "FACP") || fadt->header.length < 72) {
         return false;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(fadt);
+    const uint32_t length = fadt->header.length;
+
+    if (length >= 111) {
+        g_boot_arch_flags =
+            *reinterpret_cast<const uint16_t*>(bytes + 109);
+        g_boot_arch_known = true;
+    }
+    if (length >= 116) {
+        const uint32_t flags =
+            *reinterpret_cast<const uint32_t*>(bytes + 112);
+        g_reduced_hardware = (flags & (1u << 20)) != 0;
+    }
+    g_smi_cmd = fadt->smi_cmd;
+    g_acpi_enable = fadt->acpi_enable;
+
+    // DSDT: 32-bit field, or X_DSDT (offset 140) when that is zero,
+    // as on firmware that places the DSDT above 4 GiB.
+    uintptr_t dsdt = fadt->dsdt;
+    if (dsdt == 0 && length >= 148) {
+        const uint64_t x_dsdt =
+            *reinterpret_cast<const uint64_t*>(bytes + 140);
+        if (x_dsdt < (64ull << 30)) {
+            dsdt = static_cast<uintptr_t>(x_dsdt);
+        }
     }
 
     uint16_t sleep_type_a = 0;
     uint16_t sleep_type_b = 0;
-    parseS5Package(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(fadt->dsdt)), sleep_type_a, sleep_type_b);
-
-    g_pm1a_control_block = static_cast<uint16_t>(fadt->pm1a_cnt_blk);
-    g_pm1b_control_block = static_cast<uint16_t>(fadt->pm1b_cnt_blk);
+    g_sleep_type_valid = dsdt != 0 &&
+        parseS5Package(reinterpret_cast<const SdtHeader*>(dsdt),
+                       sleep_type_a, sleep_type_b);
     g_sleep_type_a = sleep_type_a;
     g_sleep_type_b = sleep_type_b;
-    g_power_ready = true;
-    serialWrite("acpi: power control ready\n");
-    return true;
+    g_sleep_type_a_raw = static_cast<uint8_t>(sleep_type_a >> 10);
+
+    // PM1 control blocks: 32-bit fields, or the X_ GAS forms
+    // (offsets 172/184) when those are zero.
+    g_pm1a_control_block = static_cast<uint16_t>(fadt->pm1a_cnt_blk);
+    g_pm1b_control_block = static_cast<uint16_t>(fadt->pm1b_cnt_blk);
+    if (g_pm1a_control_block == 0) {
+        uint8_t space = 0xFF;
+        const uintptr_t address = gasAddress(bytes, length, 172, space);
+        if (space == 1 && address != 0 && address <= 0xFFFFu) {
+            g_pm1a_control_block = static_cast<uint16_t>(address);
+        }
+    }
+    if (g_pm1b_control_block == 0) {
+        uint8_t space = 0xFF;
+        const uintptr_t address = gasAddress(bytes, length, 184, space);
+        if (space == 1 && address != 0 && address <= 0xFFFFu) {
+            g_pm1b_control_block = static_cast<uint16_t>(address);
+        }
+    }
+
+    // Reset register GAS (offset 116) and value (offset 128),
+    // valid when the FADT flags RESET_REG_SUP bit (10) is set.
+    if (length >= 129 &&
+        (*reinterpret_cast<const uint32_t*>(bytes + 112) & (1u << 10)) != 0) {
+        g_reset_address = gasAddress(bytes, length, 116, g_reset_space);
+        g_reset_value = bytes[128];
+    }
+
+    // ACPI-reduced hardware has no PM1 blocks; power-off goes
+    // through the Sleep Control register (GAS at offset 244).
+    g_sleep_control_address =
+        gasAddress(bytes, length, 244, g_sleep_control_space);
+
+    g_power_ready = g_sleep_type_valid &&
+        (g_pm1a_control_block != 0 ||
+         (g_reduced_hardware && g_sleep_control_address != 0 &&
+          g_sleep_control_space <= 1));
+    serialWrite(g_power_ready ? "acpi: power control ready\n"
+                              : "acpi: power control incomplete\n");
+    return g_power_ready;
 }
 
 void recordLapicId(uint32_t apic_id) {
@@ -330,7 +427,8 @@ bool setupFromRsdp(const Rsdp* rsdp) {
         return false;
     }
 
-    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0) {
+    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0 &&
+        rsdp->length >= 36 && rsdp->length <= 4096) {
         if (checksumOk(reinterpret_cast<const uint8_t*>(rsdp), rsdp->length)) {
             if (setupFromXsdt(reinterpret_cast<const SdtHeader*>(static_cast<uintptr_t>(rsdp->xsdt_address)))) {
                 return true;
@@ -349,6 +447,10 @@ bool setupFromRsdp(const Rsdp* rsdp) {
 
 void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
     g_power_ready = false;
+    g_sleep_type_valid = false;
+    g_boot_arch_known = false;
+    g_boot_arch_flags = 0;
+    g_reduced_hardware = false;
     g_madt = {};
     g_hpet_address = 0;
     if (multiboot_info == nullptr) {
@@ -357,9 +459,10 @@ void initializeAcpiPower(const Multiboot2Info* multiboot_info) {
 
     const uintptr_t start = reinterpret_cast<uintptr_t>(multiboot_info) + sizeof(Multiboot2Info);
     const uintptr_t end = reinterpret_cast<uintptr_t>(multiboot_info) + multiboot_info->total_size;
-    for (uintptr_t scan = start; scan < end;) {
+    for (uintptr_t scan = start; scan + sizeof(Multiboot2Tag) <= end;) {
         const auto* tag = reinterpret_cast<const Multiboot2Tag*>(scan);
-        if (tag->type == kMultiboot2TagTypeEnd) {
+        if (tag->type == kMultiboot2TagTypeEnd ||
+            tag->size < sizeof(Multiboot2Tag)) {
             break;
         }
         if ((tag->type == kMultiboot2TagTypeAcpiOld || tag->type == kMultiboot2TagTypeAcpiNew) && tag->size > sizeof(Multiboot2Tag)) {
@@ -386,9 +489,71 @@ bool acpiPowerReady() {
     return g_power_ready;
 }
 
-bool acpiPowerOff() {
-    if (!g_power_ready || g_pm1a_control_block == 0) {
+bool acpiBootArchKnown() {
+    return g_boot_arch_known;
+}
+
+uint16_t acpiBootArchFlags() {
+    return g_boot_arch_flags;
+}
+
+bool acpiHwReduced() {
+    return g_reduced_hardware;
+}
+
+bool acpiReset() {
+    if (g_reset_address == 0) {
         return false;
+    }
+    if (g_reset_space == 0) {
+        *reinterpret_cast<volatile uint8_t*>(g_reset_address) =
+            g_reset_value;
+        return true;
+    }
+    if (g_reset_space == 1 && g_reset_address <= 0xFFFFu) {
+        out8(static_cast<uint16_t>(g_reset_address), g_reset_value);
+        return true;
+    }
+    return false;
+}
+
+bool acpiPowerOff() {
+    if (!g_power_ready) {
+        return false;
+    }
+
+    if (g_reduced_hardware && g_pm1a_control_block == 0) {
+        // Sleep Control register: SLP_TYP in bits 4:2, SLP_EN bit 5.
+        const uint8_t value = static_cast<uint8_t>(
+            ((g_sleep_type_a_raw & 0x7u) << 2) | (1u << 5));
+        if (g_sleep_control_space == 0) {
+            *reinterpret_cast<volatile uint8_t*>(g_sleep_control_address) =
+                value;
+            return true;
+        }
+        if (g_sleep_control_space == 1 &&
+            g_sleep_control_address <= 0xFFFFu) {
+            out8(static_cast<uint16_t>(g_sleep_control_address), value);
+            return true;
+        }
+        return false;
+    }
+    if (g_pm1a_control_block == 0) {
+        return false;
+    }
+
+    // Firmware may leave the machine in legacy mode (SCI_EN clear),
+    // in which case SLP_EN is ignored. Ask for ACPI mode through
+    // SMI_CMD and wait, bounded, for SCI_EN.
+    if ((in16(g_pm1a_control_block) & 1u) == 0 &&
+        g_smi_cmd != 0 && g_smi_cmd <= 0xFFFFu && g_acpi_enable != 0) {
+        out8(static_cast<uint16_t>(g_smi_cmd), g_acpi_enable);
+        for (uint32_t spin = 0; spin < 100000; ++spin) {
+            if ((in16(g_pm1a_control_block) & 1u) != 0) {
+                break;
+            }
+            ioWait();
+        }
     }
 
     out16(g_pm1a_control_block, g_sleep_type_a | kAcpiSleepEnable);

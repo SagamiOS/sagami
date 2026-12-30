@@ -1,6 +1,7 @@
 #include "sagami/kernel/Pci.hpp"
 
 #include "sagami/kernel/Io.hpp"
+#include "sagami/kernel/Serial.hpp"
 
 namespace sagami::kernel {
 namespace {
@@ -81,6 +82,190 @@ uint32_t pciReadBar(const PciDevice& device, uint8_t bar_index) {
         return 0;
     }
     return pciReadConfig32(device.bus, device.slot, device.function, static_cast<uint8_t>(0x10 + bar_index * 4));
+}
+
+namespace {
+
+// Bump allocators for firmware-unassigned BARs. The memory window
+// stays below the local/IO APIC and HPET addresses; candidates are
+// checked against every BAR firmware did assign.
+uintptr_t g_mmio_next = 0xD0000000u;
+constexpr uintptr_t kMmioWindowEnd = 0xFEC00000u;
+uint32_t g_io_next = 0xC000u;
+constexpr uint32_t kIoWindowEnd = 0xF000u;
+
+uint64_t barSize(uint32_t mask, bool io) {
+    const uint32_t address_mask = io ? (mask & ~0x3u) : (mask & ~0xFu);
+    if (address_mask == 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(~address_mask) + 1u;
+}
+
+// True when [base, base+size) overlaps any assigned BAR of any
+// device other than the one being assigned.
+bool rangeOverlapsAssignedBar(const PciDevice& self, bool io,
+                              uint64_t base, uint64_t size) {
+    struct Context {
+        const PciDevice* self;
+        bool io;
+        uint64_t base;
+        uint64_t size;
+        bool overlap;
+    } context {&self, io, base, size, false};
+    pciScan([](const PciDevice& device, void* raw) {
+        auto* ctx = static_cast<Context*>(raw);
+        if (ctx->overlap ||
+            (device.bus == ctx->self->bus &&
+             device.slot == ctx->self->slot &&
+             device.function == ctx->self->function)) {
+            return;
+        }
+        if ((device.header_type & 0x7Fu) != 0) {
+            return; // bridge BARs are windows, not device registers
+        }
+        for (uint8_t i = 0; i < 6; ++i) {
+            const uint32_t bar = pciReadBar(device, i);
+            const bool bar_io = (bar & 0x1u) != 0;
+            if (bar_io != ctx->io) {
+                if (!bar_io && ((bar >> 1) & 0x3u) == 0x2u) {
+                    ++i; // skip 64-bit high half
+                }
+                continue;
+            }
+            uint64_t other_base = bar & (bar_io ? ~0x3u : ~0xFu);
+            if (!bar_io && ((bar >> 1) & 0x3u) == 0x2u) {
+                other_base |= static_cast<uint64_t>(pciReadBar(device, i + 1)) << 32;
+                ++i;
+            }
+            if (other_base == 0) {
+                continue;
+            }
+            // Assume at most 256 MiB per BAR for overlap purposes;
+            // probing every size would need decode toggling.
+            constexpr uint64_t kAssumedBarSize = 0x10000000ull;
+            if (ctx->base < other_base + kAssumedBarSize &&
+                other_base < ctx->base + ctx->size) {
+                ctx->overlap = true;
+                return;
+            }
+        }
+    }, &context);
+    return context.overlap;
+}
+
+uint32_t probeBarMask(const PciDevice& device, uint8_t bar_index,
+                      uint32_t original) {
+    // Disable I/O + memory decode while sizing so the all-ones
+    // value is never decoded as an address.
+    const uint32_t command =
+        pciReadConfig32(device.bus, device.slot, device.function, 0x04);
+    pciWriteConfig32(device.bus, device.slot, device.function, 0x04,
+                     command & ~0x3u);
+    const uint8_t offset = static_cast<uint8_t>(0x10 + bar_index * 4);
+    pciWriteConfig32(device.bus, device.slot, device.function, offset,
+                     0xFFFFFFFFu);
+    const uint32_t mask =
+        pciReadConfig32(device.bus, device.slot, device.function, offset);
+    pciWriteConfig32(device.bus, device.slot, device.function, offset,
+                     original);
+    pciWriteConfig32(device.bus, device.slot, device.function, 0x04,
+                     command);
+    return mask;
+}
+
+} // namespace
+
+uintptr_t pciEnsureMemoryBar(const PciDevice& device, uint8_t bar_index) {
+    if (bar_index >= 6) {
+        return 0;
+    }
+    const uint32_t bar = pciReadBar(device, bar_index);
+    if ((bar & 0x1u) != 0) {
+        return 0; // I/O BAR
+    }
+    const bool is64 = ((bar >> 1) & 0x3u) == 0x2u;
+    uintptr_t base = bar & ~0xFu;
+    if (is64 && bar_index + 1 < 6) {
+        base |= static_cast<uintptr_t>(pciReadBar(device, bar_index + 1)) << 32;
+    }
+    // The kernel identity map covers the first 64 GiB. UEFI
+    // firmware with Above-4G decoding often places 64-bit BARs far
+    // above that (OVMF puts xHCI at 0xC000000000); touching such a
+    // BAR would fault, so relocate it into the low window instead.
+    if (base != 0 && base < 0x1000000000ull) {
+        return base;
+    }
+    if (device.bus != 0) {
+        return 0; // behind a bridge: window coverage unknown
+    }
+    const uint64_t size = barSize(probeBarMask(device, bar_index, bar), false);
+    if (size == 0 || size > 0x10000000ull) {
+        return 0;
+    }
+    uintptr_t candidate = g_mmio_next;
+    const uintptr_t alignment = static_cast<uintptr_t>(size);
+    candidate = (candidate + alignment - 1) & ~(alignment - 1);
+    while (candidate + size <= kMmioWindowEnd &&
+           rangeOverlapsAssignedBar(device, false, candidate, size)) {
+        candidate += 0x10000000u;
+        candidate = (candidate + alignment - 1) & ~(alignment - 1);
+    }
+    if (candidate + size > kMmioWindowEnd) {
+        return 0;
+    }
+    const uint8_t offset = static_cast<uint8_t>(0x10 + bar_index * 4);
+    pciWriteConfig32(device.bus, device.slot, device.function, offset,
+                     static_cast<uint32_t>(candidate) | (bar & 0xFu));
+    if (is64 && bar_index + 1 < 6) {
+        pciWriteConfig32(device.bus, device.slot, device.function,
+                         static_cast<uint8_t>(offset + 4), 0);
+    }
+    g_mmio_next = candidate + static_cast<uintptr_t>(size);
+    serialWrite("pci: assigned memory BAR at ");
+    serialWriteHex(candidate);
+    serialWrite("\n");
+    return candidate;
+}
+
+uint16_t pciEnsureIoBar(const PciDevice& device, uint8_t bar_index) {
+    if (bar_index >= 6) {
+        return 0;
+    }
+    const uint32_t bar = pciReadBar(device, bar_index);
+    if ((bar & 0x1u) == 0) {
+        return 0; // memory BAR
+    }
+    const uint32_t base = bar & ~0x3u;
+    if (base != 0) {
+        return static_cast<uint16_t>(base);
+    }
+    if (device.bus != 0) {
+        return 0;
+    }
+    const uint64_t size = barSize(probeBarMask(device, bar_index, bar), true);
+    if (size == 0 || size > 0x1000u) {
+        return 0;
+    }
+    uint32_t candidate = g_io_next;
+    const uint32_t alignment = static_cast<uint32_t>(size);
+    candidate = (candidate + alignment - 1) & ~(alignment - 1);
+    while (candidate + size <= kIoWindowEnd &&
+           rangeOverlapsAssignedBar(device, true, candidate, size)) {
+        candidate += 0x1000u;
+        candidate = (candidate + alignment - 1) & ~(alignment - 1);
+    }
+    if (candidate + size > kIoWindowEnd) {
+        return 0;
+    }
+    pciWriteConfig32(device.bus, device.slot, device.function,
+                     static_cast<uint8_t>(0x10 + bar_index * 4),
+                     candidate | 0x1u);
+    g_io_next = candidate + static_cast<uint32_t>(size);
+    serialWrite("pci: assigned I/O BAR at ");
+    serialWriteHex(candidate);
+    serialWrite("\n");
+    return static_cast<uint16_t>(candidate);
 }
 
 } // namespace sagami::kernel
