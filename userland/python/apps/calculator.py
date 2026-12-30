@@ -19,8 +19,10 @@ class Calculator(tk.Tk):
         self.expr = tk.StringVar(value="")
         self.status = tk.StringVar(value="Ready")
 
-        tk.Entry(self, textvariable=self.expr, width=34).pack(
-            fill="x", padx=10, pady=10)
+        entry = tk.Entry(self, textvariable=self.expr, width=34)
+        entry.pack(fill="x", padx=10, pady=10)
+        entry.bind("<Return>", lambda event: self.evaluate())
+        entry.focus_set()
         keys = [
             ["C", "(", ")", "/"],
             ["7", "8", "9", "*"],

@@ -24,6 +24,7 @@ class Todo(tk.Tk):
         entry = tk.Entry(bar, textvariable=self.entry_text, width=34)
         entry.pack(side="left", padx=4)
         entry.bind("<Return>", self.add_from_event)
+        entry.focus_set()
         tk.Button(bar, text="Add", command=self.add_task).pack(
             side="left", padx=3)
 
