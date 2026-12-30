@@ -330,3 +330,34 @@ static void command_true(void) {
 static void command_false(void) {
     print("false\n");
 }
+
+static void command_sort(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: sort path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("sort: no such file\n"); return; }
+    const char* lines[128]; int lens[128]; int count = 0;
+    int start = 0;
+    for (int i = 0; i <= length && count < 128; ++i) {
+        if (i == length || buffer[i] == '\n') {
+            if (i > start || i < length) { lines[count] = buffer + start; lens[count] = i - start; ++count; }
+            start = i + 1;
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        for (int j = i + 1; j < count; ++j) {
+            int cmp = 0;
+            int min = lens[i] < lens[j] ? lens[i] : lens[j];
+            for (int k = 0; k < min && cmp == 0; ++k) cmp = lines[i][k] - lines[j][k];
+            if (cmp == 0) cmp = lens[i] - lens[j];
+            if (cmp > 0) {
+                const char* tmp = lines[i]; lines[i] = lines[j]; lines[j] = tmp;
+                int t = lens[i]; lens[i] = lens[j]; lens[j] = t;
+            }
+        }
+    }
+    for (int i = 0; i < count; ++i) { printn(lines[i], lens[i]); print("\n"); }
+}

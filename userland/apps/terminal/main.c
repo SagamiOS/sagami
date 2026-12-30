@@ -493,6 +493,7 @@ static void command_help(void) {
     print("  shutdown    power off the system\n");
     print("  whoami      show current user\n");
     print("  hostname    show host name\n");
+    print("  sort path   sort lines of a file\n");
     print("  env         show environment\n");
     print("  cal         show this month calendar\n");
     print("  hexdump p   dump file as hex\n");
@@ -1019,6 +1020,8 @@ static void run_command(const char* line) {
         command_true();
     } else if (streq(line, "false")) {
         command_false();
+    } else if (streq(line, "sort") || starts_with(line, "sort ")) {
+        command_sort(line + 4);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {
