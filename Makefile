@@ -20,6 +20,14 @@ INIT_ELF_OBJ := $(BUILD_DIR)/init_elf.o
 FONTGEN := build/fontgen
 CURSORGEN := build/cursorgen
 WALLPAPERGEN := build/wallpapergen
+APPGEN := build/appgen
+# Bundled tkinter apps: .py sources in userland/python/apps/ are
+# embedded into the terminal shell by tools/appgen.cpp and run with
+# `python --app <name>` (also from the desktop icons).
+PYTHON_APP_NAMES := notepad calculator todo clock files
+PYTHON_APP_LABELS := Notepad Calculator Todo Clock PyFiles
+PYTHON_APP_SOURCES := $(addprefix userland/python/apps/,$(addsuffix .py,$(PYTHON_APP_NAMES)))
+GENERATED_PYTHON_APPS_HPP := build/generated/sagami/python_apps.h
 # UI font: M PLUS 1 Medium. Console font: Cascadia Mono (closest open
 # face to the Consolas font Windows cmd uses). Both are SIL OFL and are
 # stored base64-encoded so the repository stays text-only.
@@ -56,7 +64,8 @@ USER_LINKER_SCRIPT := userland/init/linker.ld
 endif
 
 USER_MAIN_DEPS := $(USER_MAIN_SOURCE) userland/lib/sagami_syscalls.h userland/apps/terminal/commands.h \
-	userland/apps/terminal/python_command.h $(wildcard userland/python/*.h)
+	userland/apps/terminal/python_command.h $(wildcard userland/python/*.h) \
+	$(GENERATED_PYTHON_APPS_HPP)
 ifneq ($(filter $(USER_PROGRAM),terminal swm),)
 USER_MAIN_DEPS += userland/apps/terminal/main.c
 endif
@@ -230,6 +239,19 @@ $(WALLPAPERGEN): tools/wallpapergen.cpp
 	mkdir -p build
 	g++ -std=c++17 tools/wallpapergen.cpp -o $@
 
+$(APPGEN): tools/appgen.cpp
+	mkdir -p build
+	g++ -std=c++17 -Wall -Wextra -Werror tools/appgen.cpp -o $@
+
+build/generated/sagami:
+	mkdir -p build/generated/sagami
+
+$(GENERATED_PYTHON_APPS_HPP): $(APPGEN) $(PYTHON_APP_SOURCES) | build/generated/sagami
+	@names="$(PYTHON_APP_NAMES)"; labels="$(PYTHON_APP_LABELS)"; \
+	set -- $$labels; args=""; \
+	for name in $$names; do args="$$args $$name $$1 userland/python/apps/$$name.py"; shift; done; \
+	$(APPGEN) $@ $$args
+
 $(UI_FONT_FILE): $(UI_FONT_B64)
 	mkdir -p build/fonts
 	base64 -d $(UI_FONT_B64) > $@
@@ -318,5 +340,5 @@ $(ISO): $(KERNEL) grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(ISO) $(ISO_DIR)
 
 clean:
-	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/generated build/fonts
+	rm -rf build/kernel build/userland build/sagami-os.iso build/fontgen build/cursorgen build/wallpapergen build/appgen build/generated build/fonts
 -include $(OBJS:.o=.d)

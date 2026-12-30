@@ -479,6 +479,11 @@ static void command_help(void) {
     print("  cat path    show known virtual files\n");
     print("  sh path     run shell script\n");
     print("  python      Python REPL / python file.py / python -c code\n");
+    print("  notepad     bundled tkinter Notepad (python --app notepad)\n");
+    print("  calc        bundled tkinter Calculator\n");
+    print("  todo        bundled tkinter Todo\n");
+    print("  clock       bundled tkinter Clock / stopwatch / timer\n");
+    print("  pyfiles     bundled tkinter file manager\n");
     print("  cat /proc/audio show audio mixer status\n");
     print("  cat /proc/net show network/e1000 status\n");
     print("  stat path   show file metadata\n");
@@ -1032,6 +1037,16 @@ static void run_command(const char* line) {
         command_tr(line + 2);
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
+    } else if (streq(line, "notepad")) {
+        command_python("--app notepad");
+    } else if (streq(line, "calc") || streq(line, "calculator")) {
+        command_python("--app calculator");
+    } else if (streq(line, "todo")) {
+        command_python("--app todo");
+    } else if (streq(line, "clock")) {
+        command_python("--app clock");
+    } else if (streq(line, "pyfiles")) {
+        command_python("--app files");
     } else if (streq(line, "python") || starts_with(line, "python ") ||
                streq(line, "python3") || starts_with(line, "python3 ")) {
         command_python(line + (starts_with(line, "python3") ? 7 : 6));
@@ -1104,6 +1119,17 @@ int main(void) {
                 run_command(input);
                 input_len = 0;
                 print("$ ");
+            } else if (c == 3 || c == 21) {
+                // Ctrl-C / Ctrl-U abandons the current input line.
+                // Desktop icon launches rely on this to start from a
+                // clean prompt.
+                while (input_len > 0) {
+                    input_len--;
+                    print("\b \b");
+                }
+                if (c == 3) {
+                    print("^C\n$ ");
+                }
             } else if (c == '\b') {
                 if (input_len > 0) {
                     input_len--;

@@ -6,6 +6,7 @@
 
 #include "../../lib/sagami_window.h"
 #include "../../python/sagami_python.h"
+#include "sagami/python_apps.h"
 
 // Characters consumed while polling for Ctrl-C are replayed to the
 // next read_line call instead of being lost.
@@ -417,6 +418,9 @@ static void command_python_usage(void) {
     print("       python -c \"code\"      run a one-liner\n");
     print("       python --demo         run the built-in demo\n");
     print("       python --gui-demo     run the tkinter GUI demo\n");
+    print("       python --apps         list bundled tkinter apps\n");
+    print("       python --app NAME     run a bundled app (notepad,\n");
+    print("                             calculator, todo, clock, files)\n");
     print("       python --version      show version\n");
 }
 
@@ -440,6 +444,32 @@ static void command_python(const char* args) {
     if (streq(args, "--gui-demo")) {
         python_run_job(1, python_gui_demo_source, "<gui-demo>",
                        (const char* const*)0, 0);
+        return;
+    }
+    if (streq(args, "--apps")) {
+        print("bundled tkinter apps (python --app NAME):\n");
+        for (int i = 0; i < sagami_python_app_count; ++i) {
+            print("  ");
+            print(sagami_python_apps[i].name);
+            print("  ");
+            print(sagami_python_apps[i].label);
+            print("\n");
+        }
+        return;
+    }
+    if (starts_with(args, "--app ") || streq(args, "--app")) {
+        const char* name = skip_spaces(args + 5);
+        for (int i = 0; i < sagami_python_app_count; ++i) {
+            if (streq(name, sagami_python_apps[i].name)) {
+                python_run_job(1, sagami_python_apps[i].source,
+                               sagami_python_apps[i].name,
+                               (const char* const*)0, 0);
+                return;
+            }
+        }
+        print("python: unknown app '");
+        print(name);
+        print("' (try python --apps)\n");
         return;
     }
     if (streq(args, "--demo")) {
