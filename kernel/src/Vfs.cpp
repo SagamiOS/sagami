@@ -648,7 +648,7 @@ File* vfsOpen(const char* path, uint32_t flags) {
         return createStaticVirtualFile("set timeout=0\nset default=0\n\nmenuentry \"SagamiOS\" {\n    multiboot2 /boot/sagami-os.elf\n    boot\n}\n");
     }
     if (stringEquals(path, "/iso/boot/sagami-os.elf")) {
-        return createStaticVirtualFile("ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked\n");
+        return createStaticVirtualFile("ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked\n");
     }
 
     if (stringEquals(path, "/tmp") || startsWith(path, "/tmp/")) {
