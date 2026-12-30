@@ -591,7 +591,7 @@ int32_t usbEnumerate(int32_t controller_index, int32_t parent, uint8_t port,
         claimed = usbHubClaim(device);
         break;
     case UsbClaim::MassStorage:
-        usbLogDevice(device, "mass storage enumerated; BOT driver is not implemented yet\n");
+        claimed = usbStorageClaim(device);
         break;
     case UsbClaim::CdcAcm:
         usbLogDevice(device, "CDC-ACM enumerated; serial driver is not implemented yet\n");
