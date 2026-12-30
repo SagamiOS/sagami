@@ -65,6 +65,8 @@ struct W32GdiObject {
     int style;        // pen style / font weight
     w32_u32* pixels;  // bitmap storage
     int stock;        // stock object: DeleteObject is a no-op
+    int x, y;         // region origin (width/height hold the size)
+    int shape;        // region shape: 0 rect, 1 ellipse
 };
 #define W32_MAX_GDI 128
 static struct W32GdiObject w32_gdi[W32_MAX_GDI];
@@ -109,6 +111,9 @@ static int w32_gdi_new(int kind) {
             o->style = 0;
             o->pixels = (w32_u32*)0;
             o->stock = 0;
+            o->x = 0;
+            o->y = 0;
+            o->shape = 0;
             return i;
         }
     }
@@ -177,6 +182,14 @@ static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
             c->clip_x1 = dc->origin_x + cw;
             c->clip_y1 = dc->origin_y + ch;
         }
+        if (dc->origin_x + dc->clip_x0 > c->clip_x0)
+            c->clip_x0 = dc->origin_x + dc->clip_x0;
+        if (dc->origin_y + dc->clip_y0 > c->clip_y0)
+            c->clip_y0 = dc->origin_y + dc->clip_y0;
+        if (dc->origin_x + dc->clip_x1 < c->clip_x1)
+            c->clip_x1 = dc->origin_x + dc->clip_x1;
+        if (dc->origin_y + dc->clip_y1 < c->clip_y1)
+            c->clip_y1 = dc->origin_y + dc->clip_y1;
         return 1;
     }
     if (dc->bitmap < 0) return 0;
@@ -192,6 +205,14 @@ static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
     c->clip_y0 = 0;
     c->clip_x1 = bmp->width;
     c->clip_y1 = bmp->height;
+    if (dc->origin_x + dc->clip_x0 > c->clip_x0)
+        c->clip_x0 = dc->origin_x + dc->clip_x0;
+    if (dc->origin_y + dc->clip_y0 > c->clip_y0)
+        c->clip_y0 = dc->origin_y + dc->clip_y0;
+    if (dc->origin_x + dc->clip_x1 < c->clip_x1)
+        c->clip_x1 = dc->origin_x + dc->clip_x1;
+    if (dc->origin_y + dc->clip_y1 < c->clip_y1)
+        c->clip_y1 = dc->origin_y + dc->clip_y1;
     return 1;
 }
 static w32_u32 w32_dc_brush_color(struct W32DC* dc) {
@@ -780,14 +801,32 @@ static W32_API void* w32_CreateRectRgn(int left, int top, int right,
                                        int bottom) {
     int i = w32_gdi_new(W32_GDI_REGION);
     if (i < 0) return (void*)0;
+    w32_gdi[i].x = left;
+    w32_gdi[i].y = top;
     w32_gdi[i].width = right - left;
     w32_gdi[i].height = bottom - top;
-    (void)left; (void)top;
+    w32_gdi[i].shape = 0;
     return w32_gdi_handle(W32_GDI_REGION, i);
 }
 static W32_API int w32_SelectClipRgn(void* hdc, void* region) {
-    (void)hdc; (void)region;
-    return 1; // SIMPLEREGION; clipping is the client area already
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0; // ERROR
+    if (!region) {
+        dc->clip_x0 = -10000;
+        dc->clip_y0 = -10000;
+        dc->clip_x1 = 10000;
+        dc->clip_y1 = 10000;
+        return 1; // SIMPLEREGION
+    }
+    int i = w32_gdi_index(region, W32_GDI_REGION);
+    if (i < 0) return 0;
+    // Elliptical regions clip by their bounding box in the canvas;
+    // PtInRegion still tests the ellipse itself.
+    dc->clip_x0 = w32_gdi[i].x;
+    dc->clip_y0 = w32_gdi[i].y;
+    dc->clip_x1 = w32_gdi[i].x + w32_gdi[i].width;
+    dc->clip_y1 = w32_gdi[i].y + w32_gdi[i].height;
+    return 1; // SIMPLEREGION
 }
 struct W32TextMetricA {
     int height, ascent, descent, internal_leading, external_leading;
