@@ -48,6 +48,25 @@ File g_dev_console {
     .ops = &g_console_ops,
 };
 
+int32_t nullRead(File&, char*, uint32_t) { return 0; }
+int32_t nullWrite(File&, const char*, uint32_t length) {
+    return static_cast<int32_t>(length);
+}
+const FileOps g_null_ops {.read = nullRead, .write = nullWrite, .close = consoleClose};
+File g_dev_null {.ops = &g_null_ops};
+
+int32_t zeroRead(File&, char* buffer, uint32_t length) {
+    for (uint32_t i = 0; i < length; ++i) buffer[i] = '\0';
+    return static_cast<int32_t>(length);
+}
+const FileOps g_zero_ops {.read = zeroRead, .write = nullWrite, .close = consoleClose};
+File g_dev_zero {.ops = &g_zero_ops};
+
+int32_t fullWrite(File&, const char*, uint32_t) { return -28; } // ENOSPC
+const FileOps g_full_ops {.read = zeroRead, .write = fullWrite, .close = consoleClose};
+File g_dev_full {.ops = &g_full_ops};
+
+
 struct RegisteredDevice {
     const char* path = nullptr;
     File* file = nullptr;
@@ -343,6 +362,7 @@ void initializeVfs() {
     initializeAudio();
     initializeFat32();
     registerDevice("/dev/console", &g_dev_console);
+    registerDevice("/dev/null", &g_dev_null);
     registerDevice("/dev/display0", displayDeviceFile());
     registerDevice("/dev/input/event0", inputDeviceFile());
     registerDevice("/dev/mixer", audioMixerFile());
@@ -533,7 +553,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     }
 
     const char* root_names[] = {"dev", "etc", "home", "iso", "proc", "doom.wad"};
-    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0"};
+    const char* dev_names[] = {"audio", "console", "display0", "dsp", "input", "mixer", "net0", "null"};
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd"};
     const char* home_names[] = {"local", "guest"};
