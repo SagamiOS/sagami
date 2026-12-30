@@ -799,6 +799,19 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     if (stringEquals(path, "/tmp") || startsWith(path, "/tmp/")) {
         return ramfsReadDir(path, index, out);
     }
+    if (stringEquals(path, "/disk") || startsWith(path, "/disk/")) {
+        const char* subpath = path + 5;
+        if (subpath[0] == '\0') subpath = "/";
+        char name[32] {};
+        bool is_dir = false;
+        uint32_t size = 0;
+        if (!fat32ReadDir(subpath, index, name, is_dir, size)) return false;
+        out = {};
+        copyString(out.name, sizeof(out.name), name);
+        out.type = is_dir ? VfsNodeType::Directory : VfsNodeType::File;
+        out.size = size;
+        return true;
+    }
     const char** names = nullptr;
     uint32_t count = 0;
     VfsNodeType default_type = VfsNodeType::File;
