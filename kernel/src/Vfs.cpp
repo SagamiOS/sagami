@@ -637,9 +637,17 @@ bool vfsStat(const char* path, VfsStat& out) {
         out.mode = 0444;
         return true;
     }
-    if (stringEquals(path, "/proc/version") || stringEquals(path, "/proc/acpi") || stringEquals(path, "/proc/meminfo") ||
-        stringEquals(path, "/proc/processes") || stringEquals(path, "/proc/devices") || stringEquals(path, "/proc/audio") ||
-        stringEquals(path, "/proc/net")) {
+    if (startsWith(path, "/proc/") || startsWith(path, "/etc/")) {
+        // Only report files that vfsReadDir lists, so stat and ls agree.
+        const char* dir = startsWith(path, "/proc/") ? "/proc" : "/etc";
+        const char* base = path + (startsWith(path, "/proc/") ? 6 : 5);
+        bool listed = false;
+        for (uint32_t i = 0; i < 64; ++i) {
+            VfsDirEntry entry;
+            if (!vfsReadDir(dir, i, entry)) break;
+            if (stringEquals(base, entry.name)) { listed = true; break; }
+        }
+        if (!listed) return false;
         out.type = VfsNodeType::File;
         out.mode = 0444;
         return true;
