@@ -92,9 +92,11 @@ foundation added for it, and the phase plan.
 
 ## Foundation added: `win32_shell.h`
 
-`userland/apps/terminal/win32_shell.h` is new and **not yet
-connected** (the connection points are listed at the bottom of
-the header and summarised below). It reuses the existing types,
+`userland/apps/terminal/win32_shell.h` is connected: it is
+included from `win32_command.h`, reset from `w32_reset_runtime()`,
+and its APIs are registered in `win32_symbols.h` (verified by
+`tools/pe-imports.py` on `shell_test.exe`: 50 imports, all
+implemented, none missing). It reuses the existing types,
 bump heap, string helpers and the kernel32 path mapping, so
 known folders, PIDLs and file APIs all agree on where
 `C:\Users\user\Desktop` lives. Implemented, with Windows return
@@ -219,25 +221,114 @@ PROCESS_INFORMATION 24, INITCOMMONCONTROLSEX 8.
 - Text drawing is ASCII-glyph only; W APIs round-trip Unicode
   correctly, but non-ASCII labels draw as `?` for now.
 
-### Connecting it
+### Import analysis tooling
 
-1. `win32_command.h`: `#include "win32_shell.h"` after
-   `win32_kernel.h`, before `win32_misc.h`.
-2. `win32_pe.h` `w32_reset_runtime()`: call `w32_shell_reset()`.
-3. `win32_symbols.h`: paste the registration block from the
-   bottom of `win32_shell.h`; replace (do not duplicate) the
-   `CreateEventA/W`, `CreateMutexA/W`, `SetEvent`, `ResetEvent`,
-   `ReleaseMutex`, `WaitForSingleObject` registrations with the
-   `w32_shell_*` versions. Behaviour change to note: an
-   unsignalled wait now times out instead of succeeding — that
-   is the Windows behaviour.
-4. Optionally teach `w32_GetModuleHandleA` the same tags
-   `w32_LoadLibraryA` uses for advapi32/shell32/comctl32/ole32/
-   shlwapi.
-5. Test-program import libraries: `userland/win32/ole32.def`,
-   `shell32.def`, `advapi32.def`, `shlwapi.def`, `comctl32.def`
-   are new; `kernel32.def`/`user32.def` additions are listed at
-   the bottom of `win32_shell.h`.
+`tools/pe-imports.py` now parses the whole dependency picture,
+not just the normal import table:
+
+- normal imports (named, ordinal, hint),
+- delay-load imports in both RVA-based (attributes bit 0) and
+  legacy VA-based descriptor form,
+- bound imports,
+- the export table (named, ordinal-only and forwarded exports),
+- recursive DLL dependency analysis with `--dll-dir DIR`
+  (case-insensitive lookup, cycle detection; a DLL that is not
+  present locally is reported as a system DLL to reimplement),
+- `--summary` (per-DLL implemented/planned/missing counts) and
+  `--markdown` (per-DLL table plus the missing-API work list),
+- `api-ms-win-*` / `ext-ms-win-*` normalised onto kernel32, the
+  same rule the loader uses.
+
+`tools/test_pe_imports.py` covers all of that with synthetic
+PE32+ files built byte by byte (no Microsoft binaries):
+normal/ordinal/hint imports, both delay-load forms, bound
+imports, exports including forwards, classification, api-set
+normalisation, and recursive `--dll-dir` analysis with cycles.
+
+Resolving every import still does not mean a shell binary runs:
+COM, the registry, window management, the shell namespace, GDI
+and process management all have to behave, not just link. The
+goal is a Windows-compatible desktop shell, not merely a
+process that starts.
+
+### Explorer bring-up API batch
+
+`win32_explorer_kernel.h` and `win32_explorer_user.h` add the
+next layer a shell binary imports first (172 registrations):
+
+- **Modules**: `GetModuleHandleExA/W` (including
+  `FROM_ADDRESS`), `LoadLibraryExA/W`, and real wide
+  `LoadLibraryW` / `GetModuleFileNameW` / `GetFileAttributesW` /
+  `LoadCursorW` / `LoadIconW` (these previously aliased the ANSI
+  implementation and misread UTF-16 strings).
+- **System/memory**: `GetSystemInfo`, `GetNativeSystemInfo`,
+  `IsWow64Process`, `VirtualQuery`, `HeapCreate`/`Destroy`/
+  `Validate`, `EncodePointer`/`DecodePointer`, `MulDiv`,
+  interlocked operations (32/64-bit), SRW locks,
+  `InitOnceExecuteOnce`, FLS.
+- **Environment/files (wide)**: `GetEnvironmentVariableW`,
+  `ExpandEnvironmentStringsW` (real `%NAME%` expansion),
+  environment block, current directory, `CreateDirectoryW`,
+  `RemoveDirectoryW`, `DeleteFileW`, `MoveFileW`, `CopyFileW`,
+  `GetFileSizeEx`, `SetFilePointerEx`, `FindFirstFileW` /
+  `FindNextFileW`, `GetFullPathNameA/W`, temp/Windows/system
+  directories, computer name.
+- **File mapping**: `CreateFileMappingA/W`, `MapViewOfFile`,
+  `UnmapViewOfFile`, `FlushViewOfFile`. Anonymous mappings are
+  heap buffers; file-backed mappings load the file and write
+  back on flush/unmap when writable. Named-mapping sharing
+  between processes does not exist yet (one process).
+- **Process/thread**: `OpenProcess` (self only),
+  thread priority, `SuspendThread`/`ResumeThread` (count kept;
+  the single thread is not actually stopped), `GetExitCodeThread`,
+  `ExitThread` (ends the process), `RaiseException` (no SEH:
+  unhandled, process exits with the exception code),
+  `DebugBreak` (reported, continues).
+- **Windows**: `FindWindowW`, `FindWindowExA/W`, `EnumWindows`,
+  `EnumChildWindows`, `GetWindowThreadProcessId`, `GetAncestor`,
+  `SetParent`, `UnregisterClassW`, `GetClassInfoExA/W`,
+  class long pointers, `CallWindowProcA/W`,
+  `RegisterWindowMessageA/W`, `RegisterClipboardFormatA/W`
+  (same atom space as Windows), message pos/time,
+  `PostThreadMessageA/W`, `SendNotifyMessageA/W`,
+  `MsgWaitForMultipleObjects`, `AttachThreadInput` (self only),
+  `GetKeyboardState`, `MapWindowPoints`, `SetCursorPos`,
+  scroll info/pos/range, `RedrawWindow`, `ScrollWindowEx`
+  (invalidates instead of shifting pixels).
+- **Resources**: `LoadStringA/W`, `LoadBitmapA/W` and named
+  cursor/icon loads fail honestly with
+  `ERROR_RESOURCE_NAME_NOT_FOUND` until `.rsrc` is parsed;
+  predefined `MAKEINTRESOURCE` cursors/icons work.
+- **GDI**: `CreateDIBSection`, `GetDIBits`, `SetDIBits`
+  (32bpp), `InvertRect`, `DrawFocusRect`, `CreatePatternBrush`
+  (top-left pixel colour; tiling not yet), `SetROP2`/`GetROP2`
+  (mode stored per DC; raster-op application pending),
+  `IntersectClipRect`, `ExcludeClipRect` (edge-shrink
+  approximation), `GetClipRgn`, `CreateEllipticRgn`,
+  `PtInRegion` (rectangle and ellipse), `GetRgnBox`,
+  `CombineRgn` (copy exact; and/or/xor/diff are bounding-box
+  approximations), `GetObjectW`. `SelectClipRgn` now really
+  clips (bounding box on the canvas; ellipse shape is honoured
+  by `PtInRegion`), and `CreateRectRgn` keeps its origin.
+- **Shell/OLE/shlwapi/advapi/comctl**: `SHAlloc`/`SHFree`,
+  `SHGetMalloc` (Alloc/Realloc/Free connected; the rest of the
+  vtable is NULL), `SHGetNameFromIDList`, `ILCloneFull`,
+  `CoLockObjectExternal` (no external lock table yet),
+  `GetUserNameA/W`, `StrCpy/Cat/Cmp/CmpI/Str/Chr/ToInt`,
+  `PathAppendA/W`, `StrFormatByteSizeA/W`, and an ImageList
+  (`Create`/`Add`/`GetImageCount`/`Remove`/`Destroy`/`Draw`;
+  mask transparency not yet). Clipboard format queries report
+  an empty clipboard because there is no clipboard data path.
+
+Loader/link environment fixes in the same batch: delay-load
+descriptors in legacy VA form are resolved, a PE with only
+delay-load imports is no longer skipped, the logging-stub cap
+rose from 256 to 1024 (a shell binary misses hundreds of APIs),
+and `ext-ms-win-*` names resolve like `api-ms-win-*`.
+
+`userland/win32/tests/explorer_api_test.c` self-checks this
+batch (70 imports, all implemented per `pe-imports.py`); checks
+are written to also pass on real Windows.
 
 ## Test program
 
@@ -268,9 +359,8 @@ lld-link /subsystem:windows /entry:WinMain /nodefaultlib \
 ```
 
 Then copy it into the filesystem and run `win32 /tmp/shell_test.exe`
-in the Terminal (after the connection step above; before that,
-the ole32/shell32/advapi32/shlwapi imports hit the logging stub,
-which `tools/pe-imports.py` shows as "planned").
+in the Terminal. `explorer_api_test.exe` is built the same way
+(`userland/win32/tests/build-tests.sh` builds all 30 tests).
 
 ## Getting Explorer.exe for local testing
 
@@ -284,13 +374,15 @@ tools/pe-imports.py /tmp/sagami-explorer/explorer.exe
 tools/pe-imports.py --missing-only /tmp/sagami-explorer/explorer.exe
 ```
 
-`tools/pe-imports.py` parses the PE import and delay-load tables
-(read-only) and diffs them against the runtime symbol table,
-using the same name-matching rules as the loader. It also
-reports machine, subsystem, sections, and whether `.rsrc`, TLS
-or .NET are present. That missing list — not guesswork — decides
-what each phase implements next. The same tool works on any PE
-program, including the test programs in `userland/win32/tests/`.
+`tools/pe-imports.py` parses the PE import, delay-load, bound
+import and export tables (read-only) and diffs them against the
+runtime symbol table, using the same name-matching rules as the
+loader. With `--dll-dir` it follows dependencies into locally
+extracted DLLs recursively. It also reports machine, subsystem,
+sections, and whether `.rsrc`, TLS or .NET are present. That
+missing list — not guesswork — decides what each phase
+implements next. The same tool works on any PE program,
+including the test programs in `userland/win32/tests/`.
 
 Extracting `explorer.exe` alone does not make it runnable: its
 real DLLs, MUI resources, registry hives and services are not
@@ -305,8 +397,11 @@ the work list.
    shell namespace basics (desktop folder, PIDLs, known
    folders), registry, sync objects, honest process/execute
    failure, import-table tooling, shell test program.
-2. **Import-driven API fill**: run `pe-imports.py` on the
-   locally extracted binary; implement the missing
+2. **Import-driven API fill (in progress)**: the analysis tool
+   is complete and the first bring-up batch above is in. Run
+   `pe-imports.py --missing-only --markdown` (and `--dll-dir`
+   for dependencies) on the locally extracted binary; implement
+   the missing
    kernel32/user32/gdi32/advapi32/shell32/ole32/shlwapi calls in
    dependency order, keeping return values and message order
    exact. Add `.rsrc` parsing (menus, dialogs, strings, icons)
