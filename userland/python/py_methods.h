@@ -103,7 +103,7 @@ static PyValue py_str_method(PyValue self, const char* name, PyValue* args, int 
         int sep_len = args[0].o->length;
         if (py_streq(name, "rsplit") && maxsplit >= 0) {
             // Collect split points from the right.
-            int points[256];
+            int* points = (int*)py_alloc(sizeof(int) * 256);
             int point_count = 0;
             int i = length - sep_len;
             while (i >= 0 && point_count < maxsplit && point_count < 256) {

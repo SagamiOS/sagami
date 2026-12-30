@@ -188,6 +188,65 @@ static const char* const python_demo_source =
     "    if n % 2 == 0:\n"
     "        print(n, 'is even')\n";
 
+// The user stack is only a few pages, far too small for a recursive
+// tree-walking interpreter, so Python runs on its own static stack.
+// The job description travels through globals because the trampoline
+// calls a plain void function.
+static unsigned char python_stack[512 * 1024] __attribute__((aligned(16)));
+static int python_job_kind; // 0 REPL, 1 run source
+static const char* python_job_source;
+static const char* python_job_argv0;
+static const char* const* python_job_extra_argv;
+static int python_job_extra_argc;
+
+static void python_job_run(void) {
+    py_session_begin(&python_platform, python_job_argv0,
+                     python_job_extra_argv, python_job_extra_argc);
+    if (python_job_kind == 0) {
+        py_run_repl(&python_platform);
+    } else {
+        py_run_source(python_job_source, 0);
+    }
+}
+
+__attribute__((naked)) static void python_switch_stack(
+    void (*fn)(void) __attribute__((unused)),
+    void* stack_top __attribute__((unused))) {
+    __asm__ volatile(
+        "push %rbp\n"
+        "push %rbx\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "push %r15\n"
+        "mov %rsp, %rax\n"
+        "mov %rsi, %rsp\n"
+        "push %rax\n"
+        "sub $8, %rsp\n"
+        "call *%rdi\n"
+        "add $8, %rsp\n"
+        "pop %rax\n"
+        "mov %rax, %rsp\n"
+        "pop %r15\n"
+        "pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "pop %rbx\n"
+        "pop %rbp\n"
+        "ret\n");
+}
+
+static void python_run_job(int kind, const char* source, const char* argv0,
+                           const char* const* extra_argv, int extra_argc) {
+    python_job_kind = kind;
+    python_job_source = source;
+    python_job_argv0 = argv0;
+    python_job_extra_argv = extra_argv;
+    python_job_extra_argc = extra_argc;
+    python_switch_stack(python_job_run,
+                        python_stack + sizeof(python_stack));
+}
+
 static void command_python_usage(void) {
     print("usage: python                interactive REPL (exit() to leave)\n");
     print("       python script.py      run a script (e.g. /tmp/hello.py)\n");
@@ -202,8 +261,7 @@ static void command_python(const char* args) {
     args = skip_spaces(args);
 
     if (*args == '\0') {
-        py_session_begin(&python_platform, "", (const char* const*)0, 0);
-        py_run_repl(&python_platform);
+        python_run_job(0, (const char*)0, "", (const char* const*)0, 0);
         return;
     }
     if (streq(args, "--version") || streq(args, "-V")) {
@@ -215,8 +273,8 @@ static void command_python(const char* args) {
         return;
     }
     if (streq(args, "--demo")) {
-        py_session_begin(&python_platform, "<demo>", (const char* const*)0, 0);
-        py_run_source(python_demo_source, 0);
+        python_run_job(1, python_demo_source, "<demo>",
+                       (const char* const*)0, 0);
         return;
     }
     if (starts_with(args, "-c ") || streq(args, "-c")) {
@@ -228,11 +286,9 @@ static void command_python(const char* args) {
             ((code_buffer[0] == '"' && code_buffer[length - 1] == '"') ||
              (code_buffer[0] == '\'' && code_buffer[length - 1] == '\''))) {
             code_buffer[length - 1] = '\0';
-            py_session_begin(&python_platform, "", (const char* const*)0, 0);
-            py_run_source(code_buffer + 1, 0);
+            python_run_job(1, code_buffer + 1, "", (const char* const*)0, 0);
         } else {
-            py_session_begin(&python_platform, "", (const char* const*)0, 0);
-            py_run_source(code_buffer, 0);
+            python_run_job(1, code_buffer, "", (const char* const*)0, 0);
         }
         return;
     }
@@ -276,6 +332,5 @@ static void command_python(const char* args) {
         print("': No such file or directory\n");
         return;
     }
-    py_session_begin(&python_platform, script, extra_argv, extra_argc);
-    py_run_source(source, 0);
+    python_run_job(1, source, script, extra_argv, extra_argc);
 }

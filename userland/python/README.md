@@ -35,14 +35,17 @@ Scripts live on the writable ramfs. Create one from the shell:
 
 ```text
 echo print('hello from a script') > /tmp/hello.py
-echo for i in range(3): >> /tmp/hello.py
-echo "    print(i, i * i)" >> /tmp/hello.py
+echo total = sum(range(101)) >> /tmp/hello.py
+echo for i in range(3): print(i, i * i) >> /tmp/hello.py
+echo print('total', total) >> /tmp/hello.py
 python /tmp/hello.py
 ```
 
-Note that `echo` redirection writes its arguments literally, so
-indentation inside the quotes above is preserved. See
-`examples/hello.py` for a fuller sample script.
+Note that `echo` redirection writes its arguments literally and the
+shell strips leading spaces, so indented block bodies cannot be
+created line-by-line this way; use one-line suites as above, write
+the file from Python itself (`open('/tmp/x.py', 'w')`), or use the
+REPL. See `examples/hello.py` for a fuller sample script.
 
 ## Supported
 
@@ -114,7 +117,9 @@ indentation inside the quotes above is preserved. See
   garbage collection. It resets when the `python` command exits;
   programs that allocate without bound end with `MemoryError`
   instead of taking the shell down. Script files are read up to
-  32 KiB.
+  32 KiB. The interpreter runs on its own 512 KiB stack (the user
+  stack is only a few pages); function recursion is capped at
+  depth 100 with `RecursionError`.
 
 ## Layout
 

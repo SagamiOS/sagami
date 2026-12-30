@@ -378,7 +378,7 @@ static PyValue py_str_percent_format(PyValue format, PyValue values, int line) {
         }
         PyValue value = values.type == PY_T_TUPLE ? args.o->items[arg_index++] : values;
         if (values.type != PY_T_TUPLE) arg_index++;
-        char piece[1024];
+        static char piece[1024];
         int piece_len = 0;
         piece[0] = '\0';
         if (spec == 'd' || spec == 'i') {
@@ -1286,11 +1286,22 @@ static PyValue py_eval(struct PyNode* node, struct PyEnv* env) {
             return out;
         }
         case PY_NODE_CALL: {
+            // Argument arrays live in depth-indexed static pools: the
+            // user stack is only a few pages, so they cannot be locals.
+            static PyValue args_pool[48][48];
+            static struct PyName kw_names_pool[48][16];
+            static PyValue kw_values_pool[48][16];
+            static int call_slot;
+            if (call_slot >= 48) {
+                py_set_error("RecursionError", "call nesting too deep", node->line);
+                return py_none();
+            }
+            int slot = call_slot++;
+            PyValue* args = args_pool[slot];
+            struct PyName* kw_names = kw_names_pool[slot];
+            PyValue* kw_values = kw_values_pool[slot];
             PyValue func = py_eval(node->children[0], env);
-            if (py_error) return py_none();
-            PyValue args[64];
-            struct PyName kw_names[32];
-            PyValue kw_values[32];
+            if (py_error) { call_slot--; return py_none(); }
             int argc = 0;
             int kw_count = 0;
             for (int i = 1; i < node->child_count; ++i) {
@@ -1299,24 +1310,26 @@ static PyValue py_eval(struct PyNode* node, struct PyEnv* env) {
                 if (child->kind == PY_NODE_UNARY && py_streq(child->op, "*")) {
                     PyValue items = py_iterate(py_eval(child->children[0], env),
                                                node->line);
-                    if (py_error) return py_none();
-                    for (int k = 0; k < items.o->count && argc < 64; ++k) {
+                    if (py_error) { call_slot--; return py_none(); }
+                    for (int k = 0; k < items.o->count && argc < 48; ++k) {
                         args[argc++] = items.o->items[k];
                     }
                     continue;
                 }
                 if (child->kind == PY_NODE_UNARY && py_streq(child->op, "**")) {
                     PyValue dict = py_eval(child->children[0], env);
-                    if (py_error) return py_none();
+                    if (py_error) { call_slot--; return py_none(); }
                     if (dict.type != PY_T_DICT) {
                         py_set_error("TypeError", "argument after ** must be a mapping",
                                      node->line);
+                        call_slot--;
                         return py_none();
                     }
-                    for (int k = 0; k < dict.o->count && kw_count < 32; ++k) {
+                    for (int k = 0; k < dict.o->count && kw_count < 16; ++k) {
                         if (dict.o->items[k].type != PY_T_STR) {
                             py_set_error("TypeError", "keywords must be strings",
                                          node->line);
+                            call_slot--;
                             return py_none();
                         }
                         kw_names[kw_count].text = dict.o->items[k].o->text;
@@ -1327,18 +1340,20 @@ static PyValue py_eval(struct PyNode* node, struct PyEnv* env) {
                     continue;
                 }
                 PyValue value = py_eval(child, env);
-                if (py_error) return py_none();
+                if (py_error) { call_slot--; return py_none(); }
                 if (name.length > 0) {
-                    if (kw_count < 32) {
+                    if (kw_count < 16) {
                         kw_names[kw_count] = name;
                         kw_values[kw_count++] = value;
                     }
-                } else if (argc < 64) {
+                } else if (argc < 48) {
                     args[argc++] = value;
                 }
             }
-            return py_call_value(func, args, argc, kw_names, kw_values, kw_count,
-                                 node->line);
+            PyValue call_result = py_call_value(func, args, argc, kw_names,
+                                                kw_values, kw_count, node->line);
+            call_slot--;
+            return call_result;
         }
         case PY_NODE_COMP:
         case PY_NODE_DICTCOMP: {

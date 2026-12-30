@@ -148,7 +148,7 @@ static PyValue py_call_builtin(int id, PyValue* bound_self, const char* name,
         }
         case PY_B_ZIP: {
             if (argc == 0) return py_new_seq(PY_T_LIST, 0);
-            PyValue lists[16];
+            PyValue* lists = (PyValue*)py_alloc(sizeof(PyValue) * 16);
             int count = argc < 16 ? argc : 16;
             int shortest = -1;
             for (int i = 0; i < count; ++i) {

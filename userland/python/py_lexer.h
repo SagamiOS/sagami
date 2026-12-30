@@ -236,7 +236,7 @@ static int py_lex(const char* source, struct PyLexer* lx) {
     int length = py_str_len(source);
     int pos = 0;
     int line = 1;
-    int indent_stack[64];
+    int indent_stack[32];
     int indent_depth = 0;
     indent_stack[0] = 0;
     int bracket_depth = 0;
@@ -263,7 +263,7 @@ static int py_lex(const char* source, struct PyLexer* lx) {
                 continue;
             }
             if (indent > indent_stack[indent_depth]) {
-                if (indent_depth >= 63) {
+                if (indent_depth >= 31) {
                     py_set_error("IndentationError", "too many indentation levels", line);
                     return 0;
                 }

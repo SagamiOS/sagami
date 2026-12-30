@@ -12,7 +12,7 @@
 #pragma once
 
 #define PY_ARENA_SIZE (1024 * 1024)
-#define PY_MAX_DEPTH 160
+#define PY_MAX_DEPTH 100
 #define PY_NONE ((void*)0)
 
 typedef long long py_i64;
