@@ -323,3 +323,6 @@ static void command_env(void) {
     print(current_directory);
     print("\n");
 }
+
+static void command_true(void) {
+}

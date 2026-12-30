@@ -1015,6 +1015,8 @@ static void run_command(const char* line) {
         command_cal();
     } else if (streq(line, "env")) {
         command_env();
+    } else if (streq(line, "true")) {
+        command_true();
     } else if (streq(line, "sh") || starts_with(line, "sh ")) {
         command_sh(line + 2);
     } else {
