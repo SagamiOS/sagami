@@ -95,27 +95,6 @@ static void py_tk_set_var_text(struct PyObj* var, const char* text,
     }
 }
 
-static double py_tk_parse_double(const char* text, int length) {
-    double value = 0;
-    double sign = 1;
-    int i = 0;
-    if (i < length && text[i] == '-') { sign = -1; ++i; }
-    if (i < length && text[i] == '+') ++i;
-    while (i < length && text[i] >= '0' && text[i] <= '9') {
-        value = value * 10 + (text[i] - '0');
-        ++i;
-    }
-    if (i < length && text[i] == '.') {
-        double place = 0.1;
-        ++i;
-        while (i < length && text[i] >= '0' && text[i] <= '9') {
-            value += (text[i] - '0') * place;
-            place /= 10;
-            ++i;
-        }
-    }
-    return sign * value;
-}
 
 static void py_tk_format_double(double value, char* buffer, int capacity) {
     if (value == (double)(py_i64)value) {
@@ -165,6 +144,11 @@ static const char* const py_tk_known_options[] = {
     "inactiveselectbackground", "insertwidth", "insertborderwidth",
     "selectborderwidth", "activestyle", "listvariable", "confine",
     "closeenough", "scrollregion", "xscrollincrement", "yscrollincrement",
+    "menu", "tearoff", "data", "file", "format", "maskdata", "maskfile",
+    "gamma", "bitmap", "accelerator", "postcommand", "jump",
+    "activeborderwidth", "borderwidth", "elementborderwidth",
+    "activerelief", "offrelief", "indicatoron", "selectcolor",
+    "selectimage", "tristateimage", "tristatevalue", "height",
 };
 
 static int py_tk_known_option(const char* name, int length) {
@@ -202,6 +186,39 @@ static void py_tk_apply_options(struct PyObj* obj, struct PyName* kw_names,
             for (int k = 0; k < n; ++k) key[k] = name[k];
             key[n] = '\0';
             py_tk_opt_set(obj, key, value);
+            if (py_slice_eq(name, length, "xscrollcommand")) {
+                py_tk_opt_set(obj, "_notified_x_first", py_float(-1));
+            }
+            if (py_slice_eq(name, length, "yscrollcommand")) {
+                py_tk_opt_set(obj, "_notified_y_first", py_float(-1));
+            }
+        }
+    }
+    // Recolour a bitmap when foreground/background change after load.
+    if (obj->gui_kind == PY_TK_IMAGE && py_tk_image_w(obj) > 0) {
+        unsigned int old_fg =
+            (unsigned int)py_tk_opt_int(obj, "_bitmap_fg", 0);
+        unsigned int old_bg =
+            (unsigned int)py_tk_opt_int(obj, "_bitmap_bg", 0);
+        unsigned int new_fg = py_tk_color(
+            py_tk_opt_get(obj, "foreground"), old_fg);
+        PyValue bg_value = py_tk_opt_get(obj, "background");
+        unsigned int new_bg =
+            bg_value.type == PY_T_NONE ? old_bg
+                                       : py_tk_color(bg_value, old_bg);
+        if (new_fg != old_fg || new_bg != old_bg) {
+            for (int y = 0; y < py_tk_image_h(obj); ++y) {
+                for (int x = 0; x < py_tk_image_w(obj); ++x) {
+                    unsigned int pixel = py_tk_image_pixel(obj, x, y);
+                    if (pixel == old_fg) {
+                        py_tk_image_set_pixel(obj, x, y, new_fg);
+                    } else if (pixel == old_bg) {
+                        py_tk_image_set_pixel(obj, x, y, new_bg);
+                    }
+                }
+            }
+            py_tk_opt_set(obj, "_bitmap_fg", py_int((py_i64)new_fg));
+            py_tk_opt_set(obj, "_bitmap_bg", py_int((py_i64)new_bg));
         }
     }
     py_tk_dirty = 1;
@@ -216,7 +233,8 @@ static PyValue py_tk_new_widget(int kind, PyValue* args, int argc,
         parent = args[0].o;
         first_option_arg = 1;
     }
-    if (kind != PY_TK_ROOT && kind != PY_TK_VAR && parent == PY_NONE) {
+    if (kind != PY_TK_ROOT && kind != PY_TK_VAR && kind != PY_TK_IMAGE &&
+        parent == PY_NONE) {
         parent = py_tk_root;
     }
     if (kind == PY_TK_ROOT) {
@@ -226,6 +244,16 @@ static PyValue py_tk_new_widget(int kind, PyValue* args, int argc,
                          "only one root window is supported", line);
             return py_none();
         }
+    }
+    if (kind == PY_TK_TOPLEVEL && py_tk_root == PY_NONE) {
+        py_set_error("TclError", "Toplevel needs a root window first",
+                     line);
+        return py_none();
+    }
+    // A widget created inside a toplevel/menu belongs to that window;
+    // a menu created with another menu as master is its submenu.
+    if (parent != PY_NONE && parent->gui_kind == PY_TK_IMAGE) {
+        parent = py_tk_root;
     }
     struct PyObj* obj = py_new_obj(PY_T_WIDGET);
     obj->gui_kind = kind;
@@ -238,20 +266,41 @@ static PyValue py_tk_new_widget(int kind, PyValue* args, int argc,
     obj->gui_cursor = kind == PY_TK_LISTBOX ? -1 : 0;
     if (kind == PY_TK_ROOT) {
         py_tk_root = obj;
+        py_tk_active_window = obj;
         obj->gui_state |= PY_TK_MAPPED;
         const char* title = "tk";
         for (int i = 0; title[i] != '\0'; ++i) obj->gui_title[i] = title[i];
     } else if (parent != PY_NONE && kind != PY_TK_VAR) {
         obj->gui_parent = parent;
-        if (parent->gui_first_child == PY_NONE) {
-            parent->gui_first_child = obj;
-        } else {
-            struct PyObj* tail = parent->gui_first_child;
-            while (tail->gui_next != PY_NONE) tail = tail->gui_next;
-            tail->gui_next = obj;
+        // Images remember their master but are not child widgets.
+        if (kind != PY_TK_IMAGE) {
+            if (parent->gui_first_child == PY_NONE) {
+                parent->gui_first_child = obj;
+            } else {
+                struct PyObj* tail = parent->gui_first_child;
+                while (tail->gui_next != PY_NONE) tail = tail->gui_next;
+                tail->gui_next = obj;
+            }
         }
     }
-    if (kind == PY_TK_LISTBOX || kind == PY_TK_CANVAS) {
+    if (kind == PY_TK_TOPLEVEL) {
+        // Visible immediately, cascaded from the previous toplevel.
+        obj->gui_state |= PY_TK_MAPPED;
+        const char* title = "tk";
+        for (int i = 0; title[i] != '\0'; ++i) obj->gui_title[i] = title[i];
+        struct PyObj* windows[PY_TK_MAX_TOPLEVELS];
+        int count = py_tk_collect_toplevels(windows);
+        int slot = count > 0 ? count - 1 : 0;
+        py_tk_opt_set(obj, "_geo_x", py_int(48 + (slot % 6) * 28));
+        py_tk_opt_set(obj, "_geo_y", py_int(48 + (slot % 6) * 28));
+        py_tk_raise_window(obj);
+    }
+    if (kind == PY_TK_SCROLLBAR) {
+        py_tk_opt_set(obj, "_first", py_float(0));
+        py_tk_opt_set(obj, "_last", py_float(1));
+    }
+    if (kind == PY_TK_LISTBOX || kind == PY_TK_CANVAS ||
+        kind == PY_TK_MENU) {
         PyValue* items = (PyValue*)py_alloc((int)sizeof(PyValue));
         *items = py_new_seq(PY_T_LIST, 8);
         obj->gui_items = items;
@@ -293,6 +342,8 @@ static PyValue py_tk_new_var(const char* vartype, PyValue* args, int argc,
     }
     return value;
 }
+
+#include "py_tk_image.h"
 
 // ---- module surface ----
 static const char* const py_tk_constructors[] = {
@@ -412,16 +463,24 @@ static PyValue py_tk_call(const char* name, PyValue* args, int argc,
                                 kw_count, line);
     }
     if (py_streq(name, "Toplevel")) {
-        py_set_error("TclError",
-                     "Toplevel is not supported (one window at a time)",
-                     line);
-        return py_none();
+        return py_tk_new_widget(PY_TK_TOPLEVEL, args, argc, kw_names,
+                                kw_values, kw_count, line);
     }
-    if (py_streq(name, "PhotoImage") || py_streq(name, "BitmapImage") ||
-        py_streq(name, "Menu") || py_streq(name, "Scrollbar")) {
-        py_name_error("TclError", "", name, py_str_len(name),
-                      " is not supported yet", line);
-        return py_none();
+    if (py_streq(name, "Menu")) {
+        return py_tk_new_widget(PY_TK_MENU, args, argc, kw_names, kw_values,
+                                kw_count, line);
+    }
+    if (py_streq(name, "Scrollbar")) {
+        return py_tk_new_widget(PY_TK_SCROLLBAR, args, argc, kw_names,
+                                kw_values, kw_count, line);
+    }
+    if (py_streq(name, "PhotoImage")) {
+        return py_tk_new_image(0, args, argc, kw_names, kw_values, kw_count,
+                               line);
+    }
+    if (py_streq(name, "BitmapImage")) {
+        return py_tk_new_image(1, args, argc, kw_names, kw_values, kw_count,
+                               line);
     }
     if (py_streq(name, "StringVar")) {
         return py_tk_new_var("str", args, argc, kw_names, kw_values, kw_count,
@@ -493,14 +552,58 @@ static PyValue py_tk_get_option(PyValue widget, PyValue key, int line) {
 
 // ---- widget methods ----
 static void py_tk_destroy_widget(struct PyObj* obj, int line) {
+    if (obj == PY_NONE || (obj->gui_state & PY_TK_DESTROYED)) return;
+    // Transient windows die with their master.
+    struct PyObj* windows[PY_TK_MAX_TOPLEVELS];
+    int count = py_tk_collect_toplevels(windows);
+    for (int i = 0; i < count; ++i) {
+        PyValue transient = py_tk_opt_get(windows[i], "_transient");
+        if (transient.type == PY_T_WIDGET && transient.o == obj &&
+            windows[i] != obj && !py_tk_is_descendant(windows[i], obj)) {
+            py_tk_destroy_widget(windows[i], line);
+        }
+    }
     for (struct PyObj* child = obj->gui_first_child; child != PY_NONE;
          child = child->gui_next) {
         py_tk_destroy_widget(child, line);
     }
     obj->gui_state |= PY_TK_DESTROYED;
     obj->gui_state &= ~PY_TK_MAPPED;
-    if (py_tk_focus == obj) py_tk_focus = PY_NONE;
+    if (py_tk_focus != PY_NONE && py_tk_is_descendant(py_tk_focus, obj)) {
+        py_tk_focus = PY_NONE;
+    }
+    if (py_tk_hover != PY_NONE && py_tk_is_descendant(py_tk_hover, obj)) {
+        py_tk_hover = PY_NONE;
+    }
+    if (py_tk_pressed_widget != PY_NONE &&
+        py_tk_is_descendant(py_tk_pressed_widget, obj)) {
+        py_tk_pressed_widget = PY_NONE;
+    }
+    if (py_tk_grab_widget != PY_NONE &&
+        py_tk_is_descendant(py_tk_grab_widget, obj)) {
+        py_tk_grab_widget = PY_NONE;
+    }
+    if (py_tk_drag_widget != PY_NONE &&
+        py_tk_is_descendant(py_tk_drag_widget, obj)) {
+        py_tk_drag_widget = PY_NONE;
+        py_tk_drag_mode = 0;
+    }
+    if (py_tk_active_window != PY_NONE &&
+        py_tk_is_descendant(py_tk_active_window, obj)) {
+        py_tk_active_window = py_tk_root != obj ? py_tk_root : PY_NONE;
+    }
+    for (int i = 0; i < py_tk_open_menu_count; ++i) {
+        if (py_tk_is_descendant(py_tk_open_menus[i].menu, obj) ||
+            (py_tk_open_menus[i].window != PY_NONE &&
+             py_tk_is_descendant(py_tk_open_menus[i].window, obj))) {
+            py_tk_close_menus(i);
+            break;
+        }
+    }
     if (obj == py_tk_root) {
+        py_tk_close_menus(0);
+        py_tk_grab_widget = PY_NONE;
+        py_tk_active_window = PY_NONE;
         py_tk_running = 0;
         if (py_platform != PY_NONE && py_platform->gui_close != PY_NONE &&
             py_tk_pixels != PY_NONE) {
@@ -528,10 +631,11 @@ static void py_tk_entry_set_text(struct PyObj* obj, const char* text,
     py_tk_dirty = 1;
 }
 
-static void py_tk_after(int delay_ms, PyValue callback, PyValue* args,
-                        int argc) {
+static int py_tk_after(int delay_ms, PyValue callback, PyValue* args,
+                       int argc) {
     struct PyTkTimer* timer =
         (struct PyTkTimer*)py_alloc((int)sizeof(struct PyTkTimer));
+    timer->id = py_tk_timer_next_id++;
     timer->due_ms = py_tk_elapsed_ms + (delay_ms > 0 ? delay_ms : 0);
     timer->callback = callback;
     PyValue tuple = py_new_seq(PY_T_TUPLE, argc > 0 ? argc : 1);
@@ -539,6 +643,55 @@ static void py_tk_after(int delay_ms, PyValue callback, PyValue* args,
     timer->args = tuple;
     timer->next = py_tk_timers;
     py_tk_timers = timer;
+    return timer->id;
+}
+
+static PyValue py_tk_timer_id_value(int id) {
+    char buffer[32];
+    char digits[16];
+    int pos = 0;
+    const char* prefix = "after#";
+    while (prefix[pos] != '\0') {
+        buffer[pos] = prefix[pos];
+        ++pos;
+    }
+    py_format_int(id, digits, (int)sizeof(digits));
+    for (int i = 0; digits[i] != '\0'; ++i) buffer[pos++] = digits[i];
+    buffer[pos] = '\0';
+    return py_str(buffer);
+}
+
+// Cancel one timer by the id after()/after_idle() returned.
+// Returns 1 when a pending timer was removed.
+static int py_tk_after_cancel(PyValue id_value) {
+    int id = -1;
+    if (py_is_number(id_value)) {
+        id = (int)id_value.i;
+    } else if (id_value.type == PY_T_STR) {
+        const char* text = id_value.o->text;
+        int i = 0;
+        if (id_value.o->length > 6 && text[0] == 'a' && text[5] == '#') {
+            i = 6;
+        }
+        int value = 0;
+        int any = 0;
+        while (i < id_value.o->length && text[i] >= '0' && text[i] <= '9') {
+            value = value * 10 + (text[i] - '0');
+            ++i;
+            any = 1;
+        }
+        if (any && i == id_value.o->length) id = value;
+    }
+    if (id < 0) return 0;
+    struct PyTkTimer** link = &py_tk_timers;
+    while (*link != PY_NONE) {
+        if ((*link)->id == id) {
+            *link = (*link)->next;
+            return 1;
+        }
+        link = &(*link)->next;
+    }
+    return 0;
 }
 
 static void py_tk_run_timers(int line) {
@@ -557,6 +710,279 @@ static void py_tk_run_timers(int line) {
             link = &timer->next;
         }
     }
+}
+
+
+// Shared xview/yview implementation. Forms: () -> (first, last),
+// ("moveto", fraction), ("scroll", n, "units"|"pages"), and the
+// xview_moveto/yview_scroll style single-purpose variants.
+static PyValue py_tk_view_method(struct PyObj* obj, int axis,
+                                 const char* form, PyValue* args, int argc,
+                                 int line) {
+    int total = 1;
+    int visible = 1;
+    int offset = 0;
+    py_tk_view_metrics(obj, axis, &total, &visible, &offset);
+    const char* action = form;
+    int arg_index = 0;
+    if (action == PY_NONE) {
+        if (argc == 0) {
+            double first = 0;
+            double last = 1;
+            py_tk_view_fractions(obj, axis, &first, &last);
+            PyValue out = py_new_seq(PY_T_TUPLE, 2);
+            py_seq_push(out, py_float(first));
+            py_seq_push(out, py_float(last));
+            return out;
+        }
+        if (args[0].type == PY_T_STR) {
+            action = args[0].o->text;
+            arg_index = 1;
+        } else if (py_is_number(args[0])) {
+            // Canvas/Text also accept a bare fraction in some code.
+            action = "moveto";
+        }
+    }
+    if (action != PY_NONE && py_streq(action, "moveto")) {
+        double fraction = argc > arg_index
+                              ? py_tk_arg_double(args[arg_index], 0) : 0;
+        int target = (int)(fraction * (double)total + 0.5);
+        py_tk_set_view_offset(obj, axis, target, line);
+        return py_none();
+    }
+    if (action != PY_NONE && py_streq(action, "scroll")) {
+        int amount = argc > arg_index
+                         ? (int)py_tk_arg_double(args[arg_index], 0) : 0;
+        const char* unit = argc > arg_index + 1 &&
+                                   args[arg_index + 1].type == PY_T_STR
+                               ? args[arg_index + 1].o->text : "units";
+        int step = amount;
+        if (py_streq(unit, "pages")) {
+            step = amount * (visible > 1 ? visible - 1 : 1);
+        } else if (obj->gui_kind == PY_TK_CANVAS) {
+            int increment = py_tk_opt_int(
+                obj, axis == 1 ? "yscrollincrement" : "xscrollincrement", 0);
+            if (increment > 0) step = amount * increment;
+        }
+        py_tk_set_view_offset(obj, axis, offset + step, line);
+        return py_none();
+    }
+    py_set_error("TclError", "bad view action", line);
+    return py_none();
+}
+
+// Ask a scrollbar's command to move, or move its thumb directly when
+// it has no command (standalone scrollbar).
+static void py_tk_scrollbar_command(struct PyObj* obj, const char* action,
+                                    double amount, const char* unit,
+                                    int line) {
+    if (obj->gui_command != PY_NONE &&
+        (obj->gui_command->type == PY_T_FUNC ||
+         obj->gui_command->type == PY_T_BUILTIN)) {
+        char amount_text[32];
+        if (py_streq(action, "moveto")) {
+            py_tk_format_fraction(amount, amount_text,
+                                  (int)sizeof(amount_text));
+            PyValue args[2] = {py_str("moveto"), py_str(amount_text)};
+            py_tk_invoke(*obj->gui_command, args, 2, line);
+        } else {
+            py_format_int((py_i64)amount, amount_text,
+                          (int)sizeof(amount_text));
+            PyValue args[3] = {py_str("scroll"), py_str(amount_text),
+                               py_str(unit)};
+            py_tk_invoke(*obj->gui_command, args, 3, line);
+        }
+        return;
+    }
+    double first = py_tk_opt_double(obj, "_first", 0);
+    double last = py_tk_opt_double(obj, "_last", 1);
+    double size = last - first;
+    if (py_streq(action, "moveto")) {
+        first = amount;
+    } else if (py_streq(unit, "pages")) {
+        first += amount * (size > 0.05 ? size : 0.1);
+    } else {
+        first += amount * 0.05;
+    }
+    if (first < 0) first = 0;
+    if (first > 1.0 - size) first = 1.0 - size;
+    if (first < 0) first = 0;
+    py_tk_opt_set(obj, "_first", py_float(first));
+    py_tk_opt_set(obj, "_last", py_float(first + size));
+    py_tk_dirty = 1;
+}
+
+// ---- menu entries ----
+static PyValue py_tk_menu_make_item(const char* type,
+                                    struct PyName* kw_names,
+                                    PyValue* kw_values, int kw_count) {
+    PyValue item = py_new_seq(PY_T_LIST, 8);
+    PyValue label = py_str("");
+    PyValue command = py_none();
+    PyValue submenu = py_none();
+    PyValue state = py_str("normal");
+    PyValue accelerator = py_str("");
+    PyValue variable = py_none();
+    PyValue value = py_none();
+    py_kw_find(kw_names, kw_values, kw_count, "label", &label);
+    py_kw_find(kw_names, kw_values, kw_count, "command", &command);
+    py_kw_find(kw_names, kw_values, kw_count, "menu", &submenu);
+    py_kw_find(kw_names, kw_values, kw_count, "state", &state);
+    py_kw_find(kw_names, kw_values, kw_count, "accelerator", &accelerator);
+    py_kw_find(kw_names, kw_values, kw_count, "variable", &variable);
+    if (!py_kw_find(kw_names, kw_values, kw_count, "value", &value)) {
+        py_kw_find(kw_names, kw_values, kw_count, "onvalue", &value);
+    }
+    py_seq_push(item, py_str(type));
+    py_seq_push(item, label.type == PY_T_STR ? label : py_to_str(label));
+    py_seq_push(item, command);
+    py_seq_push(item, submenu);
+    py_seq_push(item, state);
+    py_seq_push(item, accelerator.type == PY_T_STR ? accelerator
+                                                  : py_str(""));
+    py_seq_push(item, variable);
+    py_seq_push(item, value);
+    return item;
+}
+
+static void py_tk_menu_add(struct PyObj* menu, const char* type, int at,
+                           struct PyName* kw_names, PyValue* kw_values,
+                           int kw_count) {
+    PyValue item = py_tk_menu_make_item(type, kw_names, kw_values, kw_count);
+    PyValue items = *menu->gui_items;
+    if (at < 0 || at >= items.o->count) {
+        py_seq_push(items, item);
+    } else {
+        PyValue out = py_new_seq(PY_T_LIST, items.o->count + 1);
+        for (int i = 0; i < at; ++i) py_seq_push(out, items.o->items[i]);
+        py_seq_push(out, item);
+        for (int i = at; i < items.o->count; ++i) {
+            py_seq_push(out, items.o->items[i]);
+        }
+        items.o->items = out.o->items;
+        items.o->count = out.o->count;
+        items.o->capacity = out.o->capacity;
+    }
+    py_tk_dirty = 1;
+}
+
+// Resolve a menu index argument (int, "end", "last", label text).
+static int py_tk_menu_index(struct PyObj* menu, PyValue value) {
+    int count = py_tk_menu_count(menu);
+    if (py_is_number(value)) {
+        int index = (int)value.i;
+        return index >= 0 && index < count ? index : -1;
+    }
+    if (value.type == PY_T_STR) {
+        if (py_streq(value.o->text, "end") ||
+            py_streq(value.o->text, "last")) {
+            return count - 1;
+        }
+        if (py_streq(value.o->text, "none")) return -1;
+        for (int i = 0; i < count; ++i) {
+            int label_len = 0;
+            const char* label =
+                py_tk_menu_item_label(py_tk_menu_item(menu, i), &label_len);
+            if (label_len == value.o->length &&
+                py_slice_eq(label, label_len, value.o->text)) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static int py_tk_menu_item_disabled(PyValue item) {
+    return item.type == PY_T_LIST && item.o->count > 4 &&
+           item.o->items[4].type == PY_T_STR &&
+           py_streq(item.o->items[4].o->text, "disabled");
+}
+
+// Run one menu entry (command/checkbutton/radiobutton). Cascades and
+// separators do nothing here; opening cascades is event handling.
+static void py_tk_menu_invoke_item(struct PyObj* menu, int index, int line) {
+    if (index < 0 || index >= py_tk_menu_count(menu)) return;
+    PyValue item = py_tk_menu_item(menu, index);
+    const char* type = py_tk_menu_item_type(item);
+    if (py_tk_menu_item_disabled(item)) return;
+    if (py_streq(type, "checkbutton") && item.o->count > 6 &&
+        item.o->items[6].type == PY_T_WIDGET) {
+        struct PyObj* var = item.o->items[6].o;
+        int checked = var->length > 0 &&
+                      !(var->length == 1 && var->text[0] == '0');
+        PyValue on = item.o->count > 7 && item.o->items[7].type != PY_T_NONE
+                         ? item.o->items[7] : py_int(1);
+        PyValue text = py_to_str(checked ? py_int(0) : on);
+        py_tk_set_var_text(var, text.o->text, text.o->length, line);
+    } else if (py_streq(type, "radiobutton") && item.o->count > 7 &&
+               item.o->items[6].type == PY_T_WIDGET) {
+        struct PyObj* var = item.o->items[6].o;
+        PyValue text = py_to_str(item.o->items[7]);
+        py_tk_set_var_text(var, text.o->text, text.o->length, line);
+    }
+    if (item.o->count > 2 &&
+        (item.o->items[2].type == PY_T_FUNC ||
+         item.o->items[2].type == PY_T_BUILTIN)) {
+        py_tk_invoke(item.o->items[2], PY_NONE, 0, line);
+    }
+    py_tk_dirty = 1;
+}
+
+// Text index ("1.0", "end", "insert", int offset) -> byte offset.
+static int py_tk_text_index(struct PyObj* obj, PyValue value) {
+    if (py_is_number(value)) {
+        int at = (int)value.i;
+        if (at < 0) at = 0;
+        if (at > obj->length) at = obj->length;
+        return at;
+    }
+    if (value.type != PY_T_STR) return obj->length;
+    const char* text = value.o->text;
+    if (py_streq(text, "end")) return obj->length;
+    if (py_streq(text, "insert")) {
+        int at = obj->gui_cursor;
+        if (at < 0) at = 0;
+        if (at > obj->length) at = obj->length;
+        return at;
+    }
+    int numbers[2] = {1, 0};
+    {
+        int i = 0;
+        int any = 0;
+        int line_value = 0;
+        while (i < value.o->length && text[i] >= '0' && text[i] <= '9') {
+            line_value = line_value * 10 + (text[i] - '0');
+            ++i;
+            any = 1;
+        }
+        if (!any) return obj->length;
+        numbers[0] = line_value;
+        if (i < value.o->length && text[i] == '.') {
+            ++i;
+            int col_value = 0;
+            while (i < value.o->length && text[i] >= '0' &&
+                   text[i] <= '9') {
+                col_value = col_value * 10 + (text[i] - '0');
+                ++i;
+            }
+            numbers[1] = col_value;
+        }
+    }
+    int target_line = numbers[0] > 0 ? numbers[0] - 1 : 0;
+    int target_col = numbers[1] > 0 ? numbers[1] : 0;
+    const char* body = obj->text != PY_NONE ? obj->text : "";
+    int line_no = 0;
+    int i = 0;
+    while (i < obj->length && line_no < target_line) {
+        if (body[i] == '\n') ++line_no;
+        ++i;
+    }
+    int col = 0;
+    while (i < obj->length && col < target_col && body[i] != '\n') {
+        ++i;
+        ++col;
+    }
+    return i;
 }
 
 static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
@@ -609,9 +1035,261 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
         return py_none();
     }
 
+    // Images.
+    if (obj->gui_kind == PY_TK_IMAGE) {
+        if (py_streq(name, "width")) return py_int(py_tk_image_w(obj));
+        if (py_streq(name, "height")) return py_int(py_tk_image_h(obj));
+        if (py_streq(name, "type")) {
+            return py_str(py_tk_opt_str(obj, "_image_kind", "photo"));
+        }
+        if (py_streq(name, "subsample") || py_streq(name, "zoom")) {
+            int x = argc > 0 ? (int)py_tk_arg_double(args[0], 1) : 1;
+            int y = argc > 1 ? (int)py_tk_arg_double(args[1], x) : x;
+            if (py_streq(name, "subsample")) {
+                return py_tk_image_transform(obj, 1, 1, x, y, line);
+            }
+            return py_tk_image_transform(obj, x, y, 1, 1, line);
+        }
+        if (py_streq(name, "copy")) {
+            return py_tk_image_transform(obj, 1, 1, 1, 1, line);
+        }
+        if (py_streq(name, "blank")) {
+            for (int i = 0; i < obj->length; ++i) obj->text[i] = 0;
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        if (py_streq(name, "get")) {
+            int x = argc > 0 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int y = argc > 1 ? (int)py_tk_arg_double(args[1], 0) : 0;
+            unsigned int pixel = py_tk_image_pixel(obj, x, y);
+            PyValue out = py_new_seq(PY_T_TUPLE, 3);
+            py_seq_push(out, py_int((pixel >> 16) & 0xFF));
+            py_seq_push(out, py_int((pixel >> 8) & 0xFF));
+            py_seq_push(out, py_int(pixel & 0xFF));
+            return out;
+        }
+        if (py_streq(name, "put")) {
+            // put(color, (x, y)) or put(color, to=(x, y)).
+            if (argc >= 1) {
+                unsigned int color = py_tk_color(args[0], 0xFF000000u);
+                int x = 0;
+                int y = 0;
+                PyValue to;
+                PyValue where = py_none();
+                if (argc >= 2) where = args[1];
+                if (py_kw_find(kw_names, kw_values, kw_count, "to", &to)) {
+                    where = to;
+                }
+                if ((where.type == PY_T_TUPLE || where.type == PY_T_LIST) &&
+                    where.o->count >= 2) {
+                    x = (int)py_tk_arg_double(where.o->items[0], 0);
+                    y = (int)py_tk_arg_double(where.o->items[1], 0);
+                }
+                py_tk_image_set_pixel(obj, x, y, color);
+                py_tk_dirty = 1;
+            }
+            return py_none();
+        }
+        if (py_streq(name, "config") || py_streq(name, "configure")) {
+            py_tk_apply_options(obj, kw_names, kw_values, kw_count, line);
+            return py_none();
+        }
+        if (py_streq(name, "cget")) {
+            if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            if (args[0].type == PY_T_STR &&
+                py_streq(args[0].o->text, "width")) {
+                return py_int(py_tk_image_w(obj));
+            }
+            if (args[0].type == PY_T_STR &&
+                py_streq(args[0].o->text, "height")) {
+                return py_int(py_tk_image_h(obj));
+            }
+            return py_tk_get_option(self, args[0], line);
+        }
+        py_name_error("AttributeError", "image has no method '", name,
+                      py_str_len(name), "'", line);
+        return py_none();
+    }
+    // Menus.
+    if (obj->gui_kind == PY_TK_MENU) {
+        static const struct { const char* method; const char* type; }
+            adders[] = {
+                {"add_command", "command"},
+                {"add_separator", "separator"},
+                {"add_cascade", "cascade"},
+                {"add_checkbutton", "checkbutton"},
+                {"add_radiobutton", "radiobutton"},
+            };
+        for (int i = 0; i < (int)(sizeof(adders) / sizeof(adders[0])); ++i) {
+            if (py_streq(name, adders[i].method)) {
+                py_tk_menu_add(obj, adders[i].type, -1, kw_names, kw_values,
+                               kw_count);
+                return py_none();
+            }
+        }
+        static const struct { const char* method; const char* type; }
+            inserters[] = {
+                {"insert_command", "command"},
+                {"insert_separator", "separator"},
+                {"insert_cascade", "cascade"},
+                {"insert_checkbutton", "checkbutton"},
+                {"insert_radiobutton", "radiobutton"},
+            };
+        for (int i = 0; i < (int)(sizeof(inserters) / sizeof(inserters[0]));
+             ++i) {
+            if (py_streq(name, inserters[i].method)) {
+                int at = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+                py_tk_menu_add(obj, inserters[i].type, at, kw_names,
+                               kw_values, kw_count);
+                return py_none();
+            }
+        }
+        if (py_streq(name, "delete")) {
+            int first = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            int last = argc > 1 ? py_tk_menu_index(obj, args[1]) : first;
+            if (first >= 0) {
+                if (last < first) last = first;
+                PyValue items = *obj->gui_items;
+                PyValue out = py_new_seq(PY_T_LIST, items.o->count);
+                for (int i = 0; i < items.o->count; ++i) {
+                    if (i < first || i > last) {
+                        py_seq_push(out, items.o->items[i]);
+                    }
+                }
+                items.o->items = out.o->items;
+                items.o->count = out.o->count;
+                items.o->capacity = out.o->capacity;
+                py_tk_dirty = 1;
+            }
+            return py_none();
+        }
+        if (py_streq(name, "entryconfig") ||
+            py_streq(name, "entryconfigure")) {
+            int index = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            if (index >= 0) {
+                PyValue item = py_tk_menu_item(obj, index);
+                PyValue v;
+                if (py_kw_find(kw_names, kw_values, kw_count, "label", &v)) {
+                    item.o->items[1] = v.type == PY_T_STR ? v : py_to_str(v);
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "command",
+                               &v)) {
+                    item.o->items[2] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "menu", &v)) {
+                    item.o->items[3] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "state", &v)) {
+                    item.o->items[4] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "accelerator",
+                               &v)) {
+                    item.o->items[5] = v;
+                }
+                py_tk_dirty = 1;
+            }
+            return py_none();
+        }
+        if (py_streq(name, "entrycget")) {
+            int index = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            const char* option = argc > 1 && args[1].type == PY_T_STR
+                                     ? args[1].o->text : "";
+            if (index < 0) return py_str("");
+            PyValue item = py_tk_menu_item(obj, index);
+            if (py_streq(option, "label")) return item.o->items[1];
+            if (py_streq(option, "command")) return item.o->items[2];
+            if (py_streq(option, "menu")) return item.o->items[3];
+            if (py_streq(option, "state")) return item.o->items[4];
+            if (py_streq(option, "accelerator")) return item.o->items[5];
+            return py_str("");
+        }
+        if (py_streq(name, "index")) {
+            if (argc > 0 && args[0].type == PY_T_STR &&
+                py_streq(args[0].o->text, "end")) {
+                int count = py_tk_menu_count(obj);
+                return count > 0 ? py_int(count - 1) : py_none();
+            }
+            int index = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            return index >= 0 ? py_int(index) : py_none();
+        }
+        if (py_streq(name, "type")) {
+            int index = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            return index >= 0
+                       ? py_str(py_tk_menu_item_type(
+                             py_tk_menu_item(obj, index)))
+                       : py_none();
+        }
+        if (py_streq(name, "invoke")) {
+            int index = argc > 0 ? py_tk_menu_index(obj, args[0]) : -1;
+            py_tk_menu_invoke_item(obj, index, line);
+            return py_none();
+        }
+        if (py_streq(name, "post")) {
+            int x = argc > 0 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int y = argc > 1 ? (int)py_tk_arg_double(args[1], 0) : 0;
+            int w = 0;
+            int h = 0;
+            py_tk_menu_size(obj, &w, &h);
+            if (py_tk_frame_w > 0 && x + w > py_tk_frame_w) {
+                x = py_tk_frame_w - w;
+            }
+            if (py_tk_frame_h > 0 && y + h > py_tk_frame_h) {
+                y = py_tk_frame_h - h;
+            }
+            if (x < 0) x = 0;
+            if (y < 0) y = 0;
+            py_tk_open_menus[0].menu = obj;
+            py_tk_open_menus[0].window = py_tk_window_of(obj);
+            py_tk_open_menus[0].x = x;
+            py_tk_open_menus[0].y = y;
+            py_tk_open_menus[0].w = w;
+            py_tk_open_menus[0].h = h;
+            py_tk_open_menus[0].highlight = -1;
+            py_tk_open_menu_count = 1;
+            py_tk_menu_bar_index = -1;
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        if (py_streq(name, "unpost")) {
+            for (int i = 0; i < py_tk_open_menu_count; ++i) {
+                if (py_tk_open_menus[i].menu == obj) {
+                    py_tk_close_menus(i);
+                    break;
+                }
+            }
+            return py_none();
+        }
+        if (py_streq(name, "config") || py_streq(name, "configure")) {
+            py_tk_apply_options(obj, kw_names, kw_values, kw_count, line);
+            return py_none();
+        }
+        if (py_streq(name, "cget")) {
+            if (!py_check_argc(name, argc, 1, 1, line)) return py_none();
+            return py_tk_get_option(self, args[0], line);
+        }
+        if (py_streq(name, "destroy")) {
+            py_tk_destroy_widget(obj, line);
+            return py_none();
+        }
+        if (py_streq(name, "after") || py_streq(name, "after_idle") ||
+            py_streq(name, "after_cancel") || py_streq(name, "bind") ||
+            py_streq(name, "winfo_exists")) {
+            // Fall through to the generic handling below.
+        } else {
+            py_name_error("AttributeError", "menu has no method '", name,
+                          py_str_len(name), "'", line);
+            return py_none();
+        }
+    }
+
     // Geometry managers.
     if (py_streq(name, "pack") || py_streq(name, "grid") ||
         py_streq(name, "place")) {
+        if (obj->gui_kind == PY_TK_TOPLEVEL || obj->gui_kind == PY_TK_ROOT) {
+            py_set_error("TclError",
+                         "can't use geometry manager on a window", line);
+            return py_none();
+        }
         py_tk_opt_set(obj, "_manager", py_str(name));
         for (int i = 0; i < kw_count; ++i) {
             char key[40];
@@ -684,11 +1362,52 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
     }
     if (py_streq(name, "after")) {
         if (argc >= 2 && py_is_number(args[0])) {
-            py_tk_after((int)args[0].i, args[1], args + 2, argc - 2);
+            int id = py_tk_after((int)py_tk_arg_double(args[0], 0), args[1],
+                                 args + 2, argc - 2);
+            return py_tk_timer_id_value(id);
         }
-        return py_str("after");
+        if (argc == 1 && py_is_number(args[0])) {
+            // after(ms) with no callback waits, pumping events.
+            int wait_ms = (int)py_tk_arg_double(args[0], 0);
+            int waited = 0;
+            while (waited < wait_ms && !py_error &&
+                   py_tk_root != PY_NONE) {
+                py_tk_pump(line);
+                if (py_platform != PY_NONE &&
+                    py_platform->sleep_ms != PY_NONE) {
+                    py_platform->sleep_ms(py_platform->ctx, 16);
+                }
+                py_tk_elapsed_ms += 16;
+                waited += 16;
+            }
+            return py_none();
+        }
+        py_set_error("TclError", "after needs a delay and a callback",
+                     line);
+        return py_none();
     }
-    if (py_streq(name, "after_cancel")) return py_none();
+    if (py_streq(name, "after_idle")) {
+        if (argc >= 1) {
+            int id = py_tk_after(0, args[0], args + 1, argc - 1);
+            return py_tk_timer_id_value(id);
+        }
+        py_set_error("TclError", "after_idle needs a callback", line);
+        return py_none();
+    }
+    if (py_streq(name, "after_cancel")) {
+        if (argc >= 1 && !py_tk_after_cancel(args[0])) {
+            py_set_error("TclError", "no such after event", line);
+        }
+        return py_none();
+    }
+    if (py_streq(name, "after_info")) {
+        PyValue out = py_new_seq(PY_T_TUPLE, 4);
+        for (struct PyTkTimer* timer = py_tk_timers; timer != PY_NONE;
+             timer = timer->next) {
+            py_seq_push(out, py_tk_timer_id_value(timer->id));
+        }
+        return out;
+    }
     if (py_streq(name, "bind") || py_streq(name, "bind_all")) {
         if (argc >= 2 && args[0].type == PY_T_STR) {
             struct PyObj* target =
@@ -703,9 +1422,28 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
         }
         return py_none();
     }
-    if (py_streq(name, "unbind")) return py_none();
-    if (py_streq(name, "focus_set") || py_streq(name, "focus")) {
+    if (py_streq(name, "unbind") || py_streq(name, "unbind_all")) {
+        struct PyObj* target =
+            py_streq(name, "unbind_all") && py_tk_root != PY_NONE
+                ? py_tk_root : obj;
+        if (argc >= 1 && args[0].type == PY_T_STR &&
+            target->gui_bindings != PY_NONE) {
+            int index = py_dict_find(*target->gui_bindings, args[0]);
+            if (index >= 0) {
+                target->gui_bindings->o->dict_vals[index] = py_none();
+            }
+        }
+        return py_none();
+    }
+    if (py_streq(name, "focus_set") || py_streq(name, "focus") ||
+        py_streq(name, "focus_force")) {
         py_tk_set_focus(obj);
+        struct PyObj* window = py_tk_window_of(obj);
+        if (window != PY_NONE && window->gui_kind == PY_TK_TOPLEVEL) {
+            py_tk_raise_window(window);
+        } else if (window != PY_NONE) {
+            py_tk_active_window = window;
+        }
         return py_none();
     }
     if (py_streq(name, "focus_get")) {
@@ -714,6 +1452,10 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
     }
     if (py_streq(name, "winfo_width")) return py_int(obj->gui_w);
     if (py_streq(name, "winfo_height")) return py_int(obj->gui_h);
+    if (py_streq(name, "winfo_x")) return py_int(obj->gui_x);
+    if (py_streq(name, "winfo_y")) return py_int(obj->gui_y);
+    if (py_streq(name, "winfo_rootx")) return py_int(obj->gui_x);
+    if (py_streq(name, "winfo_rooty")) return py_int(obj->gui_y);
     if (py_streq(name, "winfo_reqwidth") || py_streq(name, "winfo_reqheight")) {
         int w = 0, h = 0;
         py_tk_req_size(obj, &w, &h);
@@ -722,72 +1464,418 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
     if (py_streq(name, "winfo_exists")) {
         return py_bool(!(obj->gui_state & PY_TK_DESTROYED));
     }
+    if (py_streq(name, "winfo_ismapped") || py_streq(name, "winfo_viewable")) {
+        struct PyObj* window = py_tk_window_of(obj);
+        int visible = (obj->gui_state & PY_TK_MAPPED) &&
+                      !(obj->gui_state & PY_TK_DESTROYED) &&
+                      !(obj->gui_state & PY_TK_WITHDRAWN) &&
+                      (window == PY_NONE || py_tk_window_visible(window));
+        return py_bool(visible);
+    }
+    if (py_streq(name, "winfo_toplevel")) {
+        struct PyObj* window = py_tk_window_of(obj);
+        return window != PY_NONE ? py_tk_widget_value(window) : py_none();
+    }
+    if (py_streq(name, "winfo_parent")) {
+        return obj->gui_parent != PY_NONE
+                   ? py_tk_widget_value(obj->gui_parent) : py_none();
+    }
     if (py_streq(name, "winfo_children")) {
         PyValue out = py_new_seq(PY_T_LIST, 8);
         for (struct PyObj* child = obj->gui_first_child; child != PY_NONE;
              child = child->gui_next) {
-            py_seq_push(out, py_tk_widget_value(child));
+            if (!(child->gui_state & PY_TK_DESTROYED)) {
+                py_seq_push(out, py_tk_widget_value(child));
+            }
         }
         return out;
     }
-    // Root window controls.
-    if (py_streq(name, "title")) {
+    if (py_streq(name, "winfo_class")) {
+        static const char* const class_names[] = {
+            "", "Tk", "Frame", "Label", "Button", "Entry", "Text",
+            "Checkbutton", "Radiobutton", "Scale", "Listbox", "Canvas",
+            "Variable", "Event", "Toplevel", "Menu", "Scrollbar", "Image",
+        };
+        int kind = obj->gui_kind;
+        if (kind < 0 ||
+            kind >= (int)(sizeof(class_names) / sizeof(class_names[0]))) {
+            kind = 0;
+        }
+        return py_str(class_names[kind]);
+    }
+    if (py_streq(name, "winfo_screenwidth")) {
+        return py_int(py_tk_frame_w > 0 ? py_tk_frame_w : 1280);
+    }
+    if (py_streq(name, "winfo_screenheight")) {
+        return py_int(py_tk_frame_h > 0 ? py_tk_frame_h : 800);
+    }
+    // Window controls (root and toplevel; harmless on other widgets
+    // where Tk would route them to the containing window).
+    if (py_streq(name, "title") || py_streq(name, "wm_title")) {
+        struct PyObj* window = py_tk_is_window(obj) ? obj
+                                                    : py_tk_window_of(obj);
         if (argc > 0) {
             PyValue text = py_to_str(args[0]);
             int n = text.o->length < 63 ? text.o->length : 63;
-            for (int i = 0; i < n; ++i) obj->gui_title[i] = text.o->text[i];
-            obj->gui_title[n] = '\0';
-            if (py_tk_pixels != PY_NONE && py_platform != PY_NONE &&
+            for (int i = 0; i < n; ++i) window->gui_title[i] = text.o->text[i];
+            window->gui_title[n] = '\0';
+            if (window == py_tk_root && py_tk_pixels != PY_NONE &&
+                py_platform != PY_NONE &&
                 py_platform->gui_set_title != PY_NONE) {
-                py_platform->gui_set_title(py_platform->ctx, obj->gui_title);
+                py_platform->gui_set_title(py_platform->ctx,
+                                           window->gui_title);
             }
-            return py_none();
-        }
-        return py_str(obj->gui_title);
-    }
-    if (py_streq(name, "geometry")) {
-        if (argc > 0 && args[0].type == PY_T_STR) {
-            int w = 0, h = 0;
-            const char* s = args[0].o->text;
-            int i = 0;
-            while (s[i] >= '0' && s[i] <= '9') w = w * 10 + s[i++] - '0';
-            if (s[i] == 'x') {
-                ++i;
-                while (s[i] >= '0' && s[i] <= '9') h = h * 10 + s[i++] - '0';
-            }
-            if (w > 0) py_tk_opt_set(obj, "_geo_w", py_int(w));
-            if (h > 0) py_tk_opt_set(obj, "_geo_h", py_int(h));
             py_tk_dirty = 1;
             return py_none();
         }
-        char buffer[32];
+        return py_str(window->gui_title);
+    }
+    if (py_streq(name, "geometry") || py_streq(name, "wm_geometry")) {
+        struct PyObj* window = py_tk_is_window(obj) ? obj
+                                                    : py_tk_window_of(obj);
+        if (argc > 0 && args[0].type == PY_T_STR) {
+            // [WxH][+X+Y] with optional -X/-Y from the right/bottom.
+            const char* text = args[0].o->text;
+            int length = args[0].o->length;
+            int i = 0;
+            int w = 0;
+            int h = 0;
+            int have_size = 0;
+            while (i < length && text[i] >= '0' && text[i] <= '9') {
+                w = w * 10 + text[i++] - '0';
+            }
+            if (i < length && text[i] == 'x') {
+                ++i;
+                while (i < length && text[i] >= '0' && text[i] <= '9') {
+                    h = h * 10 + text[i++] - '0';
+                }
+                have_size = w > 0 && h > 0;
+            } else {
+                w = 0;
+            }
+            if (have_size) {
+                py_tk_opt_set(window, "_geo_w", py_int(w));
+                py_tk_opt_set(window, "_geo_h", py_int(h));
+            }
+            for (int axis = 0; axis < 2 && i < length; ++axis) {
+                int sign = text[i];
+                if (sign != '+' && sign != '-') break;
+                ++i;
+                int value = 0;
+                int any = 0;
+                while (i < length && text[i] >= '0' && text[i] <= '9') {
+                    value = value * 10 + text[i++] - '0';
+                    any = 1;
+                }
+                if (!any) break;
+                if (axis == 0) {
+                    py_tk_opt_set(window, "_geo_x", py_int(value));
+                    py_tk_opt_set(window, "_geo_from_right",
+                                  py_int(sign == '-'));
+                } else {
+                    py_tk_opt_set(window, "_geo_y", py_int(value));
+                    py_tk_opt_set(window, "_geo_from_bottom",
+                                  py_int(sign == '-'));
+                }
+            }
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        int w = window->gui_w;
+        int h = window->gui_h;
+        if (window == py_tk_root) {
+            if (py_tk_frame_w > 0) w = py_tk_frame_w;
+            if (py_tk_frame_h > 0) h = py_tk_frame_h;
+        } else {
+            int geo_w = py_tk_opt_int(window, "_geo_w", 0);
+            int geo_h = py_tk_opt_int(window, "_geo_h", 0);
+            if (w <= 0 && geo_w > 0) w = geo_w;
+            if (h <= 0 && geo_h > 0) h = geo_h;
+            if (w <= 0 || h <= 0) {
+                int req_w = 0;
+                int req_h = 0;
+                py_tk_req_size(window, &req_w, &req_h);
+                if (w <= 0) w = req_w;
+                if (h <= 0) h = req_h;
+            }
+        }
+        char buffer[64];
         int pos = 0;
-        char digits[16];
-        py_format_int(py_tk_frame_w, digits, (int)sizeof(digits));
-        for (int i = 0; digits[i] != '\0'; ++i) buffer[pos++] = digits[i];
-        buffer[pos++] = 'x';
-        py_format_int(py_tk_frame_h, digits, (int)sizeof(digits));
-        for (int i = 0; digits[i] != '\0'; ++i) buffer[pos++] = digits[i];
+        int pos_x = window->gui_x;
+        int pos_y = window->gui_y;
+        if (window->gui_kind == PY_TK_TOPLEVEL && window->gui_w <= 0) {
+            pos_x = py_tk_opt_int(window, "_geo_x", 0);
+            pos_y = py_tk_opt_int(window, "_geo_y", 0);
+        }
+        int parts[4] = {w, h, pos_x, pos_y};
+        for (int part = 0; part < 4; ++part) {
+            if (part == 1) buffer[pos++] = 'x';
+            if (part >= 2) buffer[pos++] = '+';
+            char digits[16];
+            py_format_int(parts[part], digits, (int)sizeof(digits));
+            for (int i = 0; digits[i] != '\0'; ++i) buffer[pos++] = digits[i];
+        }
         buffer[pos] = '\0';
         return py_str(buffer);
     }
-    if (py_streq(name, "resizable") || py_streq(name, "minsize") ||
-        py_streq(name, "maxsize") || py_streq(name, "protocol") ||
-        py_streq(name, "iconbitmap") || py_streq(name, "attributes")) {
-        return py_none();
+    if (py_streq(name, "resizable") || py_streq(name, "wm_resizable")) {
+        if (argc >= 2) {
+            py_tk_opt_set(obj, "_resizable_w",
+                          py_int(py_tk_arg_double(args[0], 1) != 0));
+            py_tk_opt_set(obj, "_resizable_h",
+                          py_int(py_tk_arg_double(args[1], 1) != 0));
+            return py_none();
+        }
+        PyValue out = py_new_seq(PY_T_TUPLE, 2);
+        py_seq_push(out, py_int(py_tk_opt_int(obj, "_resizable_w", 1)));
+        py_seq_push(out, py_int(py_tk_opt_int(obj, "_resizable_h", 1)));
+        return out;
     }
-    if (py_streq(name, "withdraw") || py_streq(name, "iconify")) {
-        if (py_platform != PY_NONE && py_platform->gui_close != PY_NONE &&
-            py_tk_pixels != PY_NONE) {
-            py_platform->gui_close(py_platform->ctx);
-            py_tk_pixels = PY_NONE;
+    if (py_streq(name, "minsize") || py_streq(name, "maxsize") ||
+        py_streq(name, "wm_minsize") || py_streq(name, "wm_maxsize")) {
+        int is_min = (name[0] == 'm' && name[1] == 'i') ||
+                     (name[0] == 'w' && name[3] == 'i');
+        if (argc >= 2) {
+            py_tk_opt_set(obj, is_min ? "_min_w" : "_max_w",
+                          py_int((int)py_tk_arg_double(args[0], 0)));
+            py_tk_opt_set(obj, is_min ? "_min_h" : "_max_h",
+                          py_int((int)py_tk_arg_double(args[1], 0)));
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        PyValue out = py_new_seq(PY_T_TUPLE, 2);
+        py_seq_push(out, py_int(py_tk_opt_int(
+                             obj, is_min ? "_min_w" : "_max_w", 0)));
+        py_seq_push(out, py_int(py_tk_opt_int(
+                             obj, is_min ? "_min_h" : "_max_h", 0)));
+        return out;
+    }
+    if (py_streq(name, "protocol") || py_streq(name, "wm_protocol")) {
+        if (argc >= 2 && args[0].type == PY_T_STR) {
+            char key[48];
+            const char* prefix = "_protocol_";
+            int pos = 0;
+            while (prefix[pos] != '\0') {
+                key[pos] = prefix[pos];
+                ++pos;
+            }
+            for (int i = 0; i < args[0].o->length && pos < 47; ++i) {
+                key[pos++] = args[0].o->text[i];
+            }
+            key[pos] = '\0';
+            py_tk_opt_set(obj, key, args[1]);
+            return py_none();
+        }
+        if (argc >= 1 && args[0].type == PY_T_STR) {
+            char key[48];
+            const char* prefix = "_protocol_";
+            int pos = 0;
+            while (prefix[pos] != '\0') {
+                key[pos] = prefix[pos];
+                ++pos;
+            }
+            for (int i = 0; i < args[0].o->length && pos < 47; ++i) {
+                key[pos++] = args[0].o->text[i];
+            }
+            key[pos] = '\0';
+            PyValue handler = py_tk_opt_get(obj, key);
+            return handler.type == PY_T_NONE ? py_str("") : handler;
         }
         return py_none();
     }
-    if (py_streq(name, "deiconify") || py_streq(name, "lift")) {
-        py_tk_ensure_window(line);
+    if (py_streq(name, "transient") || py_streq(name, "wm_transient")) {
+        if (argc >= 1) {
+            py_tk_opt_set(obj, "_transient", args[0]);
+            if (args[0].type == PY_T_WIDGET &&
+                args[0].o->gui_kind == PY_TK_TOPLEVEL) {
+                // Stay above the master window.
+                py_tk_opt_set(obj, "_z",
+                              py_int(py_tk_opt_int(args[0].o, "_z", 0) + 1));
+                if (py_tk_z_counter <= py_tk_opt_int(obj, "_z", 0)) {
+                    py_tk_z_counter = py_tk_opt_int(obj, "_z", 0);
+                }
+            }
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        PyValue master = py_tk_opt_get(obj, "_transient");
+        return master.type == PY_T_WIDGET ? master : py_none();
+    }
+    if (py_streq(name, "overrideredirect") ||
+        py_streq(name, "wm_overrideredirect")) {
+        if (argc >= 1) {
+            py_tk_opt_set(obj, "_overrideredirect",
+                          py_int(py_tk_arg_double(args[0], 0) != 0));
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        return py_int(py_tk_opt_int(obj, "_overrideredirect", 0));
+    }
+    if (py_streq(name, "grab_set") || py_streq(name, "grab_set_global")) {
+        py_tk_grab_widget = obj;
+        struct PyObj* window = py_tk_window_of(obj);
+        if (window != PY_NONE && window->gui_kind == PY_TK_TOPLEVEL) {
+            py_tk_raise_window(window);
+        }
         py_tk_dirty = 1;
         return py_none();
+    }
+    if (py_streq(name, "grab_release")) {
+        if (py_tk_grab_widget == obj ||
+            (py_tk_grab_widget != PY_NONE &&
+             py_tk_is_descendant(py_tk_grab_widget, obj))) {
+            py_tk_grab_widget = PY_NONE;
+        }
+        return py_none();
+    }
+    if (py_streq(name, "grab_current")) {
+        return py_tk_grab_widget != PY_NONE
+                   ? py_tk_widget_value(py_tk_grab_widget) : py_none();
+    }
+    if (py_streq(name, "grab_status")) {
+        return py_str(py_tk_grab_widget == obj ? "local" : "none");
+    }
+    if (py_streq(name, "withdraw") || py_streq(name, "iconify") ||
+        py_streq(name, "wm_withdraw") || py_streq(name, "wm_iconify")) {
+        struct PyObj* window = py_tk_is_window(obj) ? obj
+                                                    : py_tk_window_of(obj);
+        if (window != PY_NONE && window->gui_kind == PY_TK_TOPLEVEL) {
+            window->gui_state |= PY_TK_WITHDRAWN;
+            py_tk_close_menus(0);
+            if (py_tk_active_window == window) {
+                py_tk_active_window = py_tk_root;
+            }
+            py_tk_dirty = 1;
+        } else if (window == py_tk_root) {
+            window->gui_state |= PY_TK_WITHDRAWN;
+            if (py_platform != PY_NONE && py_platform->gui_close != PY_NONE &&
+                py_tk_pixels != PY_NONE) {
+                py_platform->gui_close(py_platform->ctx);
+                py_tk_pixels = PY_NONE;
+            }
+        }
+        return py_none();
+    }
+    if (py_streq(name, "deiconify") || py_streq(name, "wm_deiconify") ||
+        py_streq(name, "lift") || py_streq(name, "tkraise")) {
+        struct PyObj* window = py_tk_is_window(obj) ? obj
+                                                    : py_tk_window_of(obj);
+        if (window != PY_NONE) {
+            window->gui_state &= ~PY_TK_WITHDRAWN;
+            window->gui_state |= PY_TK_MAPPED;
+            py_tk_raise_window(window);
+        }
+        if (py_tk_root != PY_NONE &&
+            !(py_tk_root->gui_state & PY_TK_WITHDRAWN)) {
+            py_tk_ensure_window(line);
+        }
+        py_tk_dirty = 1;
+        return py_none();
+    }
+    if (py_streq(name, "lower") && obj->gui_kind == PY_TK_TOPLEVEL) {
+        {
+            py_tk_opt_set(obj, "_z", py_int(0));
+            if (py_tk_active_window == obj) py_tk_active_window = py_tk_root;
+            py_tk_dirty = 1;
+        }
+        return py_none();
+    }
+    if (py_streq(name, "state") || py_streq(name, "wm_state")) {
+        if (obj->gui_state & PY_TK_DESTROYED) return py_str("withdrawn");
+        if (obj->gui_state & PY_TK_WITHDRAWN) {
+            return py_str(py_streq(name, "state") ? "withdrawn" : "iconic");
+        }
+        return py_str("normal");
+    }
+    if (py_streq(name, "iconbitmap") || py_streq(name, "attributes") ||
+        py_streq(name, "wm_attributes") || py_streq(name, "iconphoto") ||
+        py_streq(name, "wm_iconphoto")) {
+        return py_none();
+    }
+    // Scrollbar.
+    if (obj->gui_kind == PY_TK_SCROLLBAR) {
+        if (py_streq(name, "set")) {
+            double first = argc > 0 ? py_tk_arg_double(args[0], 0) : 0;
+            double last = argc > 1 ? py_tk_arg_double(args[1], 1) : 1;
+            if (first < 0) first = 0;
+            if (last > 1) last = 1;
+            if (last < first) last = first;
+            py_tk_opt_set(obj, "_first", py_float(first));
+            py_tk_opt_set(obj, "_last", py_float(last));
+            py_tk_dirty = 1;
+            return py_none();
+        }
+        if (py_streq(name, "get")) {
+            PyValue out = py_new_seq(PY_T_TUPLE, 2);
+            py_seq_push(out, py_float(py_tk_opt_double(obj, "_first", 0)));
+            py_seq_push(out, py_float(py_tk_opt_double(obj, "_last", 1)));
+            return out;
+        }
+        if (py_streq(name, "identify") || py_streq(name, "activate")) {
+            int x = argc > 0 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int y = argc > 1 ? (int)py_tk_arg_double(args[1], 0) : 0;
+            int vertical = !py_streq(
+                py_tk_opt_str(obj, "orient", "vertical"), "horizontal");
+            int along = vertical ? y : x;
+            int extent = vertical ? obj->gui_h : obj->gui_w;
+            const char* part = "trough2";
+            int tx = 0, ty = 0, tw = 0, th = 0;
+            py_tk_scrollbar_thumb(obj, &tx, &ty, &tw, &th);
+            int thumb_start = vertical ? ty - obj->gui_y : tx - obj->gui_x;
+            int thumb_end = thumb_start + (vertical ? th : tw);
+            if (along < 14) part = "arrow1";
+            else if (along >= extent - 14) part = "arrow2";
+            else if (along >= thumb_start && along < thumb_end) {
+                part = "slider";
+            } else if (along < thumb_start) part = "trough1";
+            return py_str(part);
+        }
+        if (py_streq(name, "fraction")) {
+            int x = argc > 0 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int y = argc > 1 ? (int)py_tk_arg_double(args[1], 0) : 0;
+            int vertical = !py_streq(
+                py_tk_opt_str(obj, "orient", "vertical"), "horizontal");
+            int extent = vertical ? obj->gui_h : obj->gui_w;
+            int along = vertical ? y : x;
+            double fraction = extent > 28
+                                  ? (double)(along - 14) / (extent - 28)
+                                  : 0;
+            if (fraction < 0) fraction = 0;
+            if (fraction > 1) fraction = 1;
+            return py_float(fraction);
+        }
+        if (py_streq(name, "delta")) {
+            double dx = argc > 0 ? py_tk_arg_double(args[0], 0) : 0;
+            double dy = argc > 1 ? py_tk_arg_double(args[1], 0) : 0;
+            int vertical = !py_streq(
+                py_tk_opt_str(obj, "orient", "vertical"), "horizontal");
+            int extent = vertical ? obj->gui_h : obj->gui_w;
+            double delta = extent > 28
+                               ? (vertical ? dy : dx) / (extent - 28) : 0;
+            return py_float(delta);
+        }
+    }
+    // xview/yview for scrollable widgets.
+    if (obj->gui_kind == PY_TK_TEXT || obj->gui_kind == PY_TK_LISTBOX ||
+        obj->gui_kind == PY_TK_CANVAS || obj->gui_kind == PY_TK_ENTRY) {
+        if (py_streq(name, "xview")) {
+            return py_tk_view_method(obj, 0, PY_NONE, args, argc, line);
+        }
+        if (py_streq(name, "yview") && obj->gui_kind != PY_TK_ENTRY) {
+            return py_tk_view_method(obj, 1, PY_NONE, args, argc, line);
+        }
+        if (py_streq(name, "xview_moveto")) {
+            return py_tk_view_method(obj, 0, "moveto", args, argc, line);
+        }
+        if (py_streq(name, "yview_moveto")) {
+            return py_tk_view_method(obj, 1, "moveto", args, argc, line);
+        }
+        if (py_streq(name, "xview_scroll")) {
+            return py_tk_view_method(obj, 0, "scroll", args, argc, line);
+        }
+        if (py_streq(name, "yview_scroll")) {
+            return py_tk_view_method(obj, 1, "scroll", args, argc, line);
+        }
     }
     // Entry / Text.
     if (obj->gui_kind == PY_TK_ENTRY || obj->gui_kind == PY_TK_TEXT) {
@@ -799,17 +1887,27 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
                 return py_strn(var->text != PY_NONE ? var->text : "",
                                var->length);
             }
+            if (obj->gui_kind == PY_TK_TEXT && argc >= 1) {
+                int first = py_tk_text_index(obj, args[0]);
+                int last = argc >= 2 ? py_tk_text_index(obj, args[1])
+                                     : obj->length;
+                if (last < first) last = first;
+                return py_strn((obj->text != PY_NONE ? obj->text : "") +
+                                   first,
+                               last - first);
+            }
             return py_strn(obj->text != PY_NONE ? obj->text : "", obj->length);
         }
         if (py_streq(name, "insert")) {
             if (argc >= 2) {
                 PyValue text = py_to_str(args[1]);
-                int at = obj->length;
-                if (args[0].type == PY_T_INT) at = (int)args[0].i;
-                if (args[0].type == PY_T_STR &&
-                    py_streq(args[0].o->text, "end")) {
-                    at = obj->length;
-                }
+                int at = obj->gui_kind == PY_TK_TEXT
+                             ? py_tk_text_index(obj, args[0])
+                             : (args[0].type == PY_T_STR &&
+                                        py_streq(args[0].o->text, "end")
+                                    ? obj->length
+                                    : (int)py_tk_arg_double(args[0],
+                                                            obj->length));
                 if (at < 0) at = 0;
                 if (at > obj->length) at = obj->length;
                 int new_len = obj->length + text.o->length;
@@ -825,14 +1923,33 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
                 buffer[pos] = '\0';
                 obj->gui_cursor = at + text.o->length;
                 py_tk_entry_set_text(obj, buffer, new_len);
+                py_tk_notify_scroll_both(obj, line);
             }
             return py_none();
         }
         if (py_streq(name, "delete")) {
             int first = 0;
             int last = obj->length;
-            if (argc >= 1 && args[0].type == PY_T_INT) first = (int)args[0].i;
-            if (argc >= 2 && args[1].type == PY_T_INT) last = (int)args[1].i;
+            if (obj->gui_kind == PY_TK_TEXT) {
+                if (argc >= 1) first = py_tk_text_index(obj, args[0]);
+                last = argc >= 2 ? py_tk_text_index(obj, args[1])
+                                 : (first < obj->length ? first + 1 : first);
+            } else {
+                if (argc >= 1) {
+                    first = args[0].type == PY_T_STR &&
+                                    py_streq(args[0].o->text, "end")
+                                ? obj->length
+                                : (int)py_tk_arg_double(args[0], 0);
+                }
+                if (argc >= 2) {
+                    last = args[1].type == PY_T_STR &&
+                                   py_streq(args[1].o->text, "end")
+                               ? obj->length
+                               : (int)py_tk_arg_double(args[1], last);
+                } else {
+                    last = first < obj->length ? first + 1 : first;
+                }
+            }
             if (first < 0) first = 0;
             if (last > obj->length) last = obj->length;
             if (last < first) last = first;
@@ -844,6 +1961,7 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
             buffer[pos] = '\0';
             obj->gui_cursor = first;
             py_tk_entry_set_text(obj, buffer, new_len);
+            py_tk_notify_scroll_both(obj, line);
             return py_none();
         }
         if (py_streq(name, "icursor")) {
@@ -852,9 +1970,61 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
             }
             return py_none();
         }
-        if (py_streq(name, "index")) return py_int(obj->gui_cursor);
-        if (py_streq(name, "see") || py_streq(name, "xview") ||
-            py_streq(name, "yview")) {
+        if (py_streq(name, "index")) {
+            if (obj->gui_kind == PY_TK_TEXT && argc >= 1) {
+                int at = py_tk_text_index(obj, args[0]);
+                const char* body = obj->text != PY_NONE ? obj->text : "";
+                int line_no = 1;
+                int line_start = 0;
+                for (int i = 0; i < at; ++i) {
+                    if (body[i] == '\n') {
+                        ++line_no;
+                        line_start = i + 1;
+                    }
+                }
+                char buffer[32];
+                char digits[16];
+                int pos = 0;
+                py_format_int(line_no, digits, (int)sizeof(digits));
+                for (int i = 0; digits[i] != '\0'; ++i) {
+                    buffer[pos++] = digits[i];
+                }
+                buffer[pos++] = '.';
+                py_format_int(at - line_start, digits,
+                              (int)sizeof(digits));
+                for (int i = 0; digits[i] != '\0'; ++i) {
+                    buffer[pos++] = digits[i];
+                }
+                buffer[pos] = '\0';
+                return py_str(buffer);
+            }
+            return py_int(obj->gui_cursor);
+        }
+        if (py_streq(name, "see")) {
+            if (obj->gui_kind == PY_TK_TEXT && argc >= 1) {
+                int at = py_tk_text_index(obj, args[0]);
+                const char* body = obj->text != PY_NONE ? obj->text : "";
+                int line_no = 0;
+                for (int i = 0; i < at; ++i) {
+                    if (body[i] == '\n') ++line_no;
+                }
+                int total = 1, visible = 1, offset = 0;
+                py_tk_view_metrics(obj, 1, &total, &visible, &offset);
+                if (line_no < offset) {
+                    py_tk_set_view_offset(obj, 1, line_no, line);
+                } else if (line_no >= offset + visible) {
+                    py_tk_set_view_offset(obj, 1,
+                                          line_no - visible + 1, line);
+                }
+            }
+            return py_none();
+        }
+        if (py_streq(name, "mark_set")) {
+            if (argc >= 2 && args[0].type == PY_T_STR &&
+                py_streq(args[0].o->text, "insert")) {
+                obj->gui_cursor = py_tk_text_index(obj, args[1]);
+                py_tk_dirty = 1;
+            }
             return py_none();
         }
     }
@@ -884,6 +2054,7 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
                 ++at;
             }
             py_tk_dirty = 1;
+            py_tk_notify_scroll_both(obj, line);
             return py_none();
         }
         if (py_streq(name, "delete")) {
@@ -900,13 +2071,57 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
             rows.o->count = out.o->count;
             rows.o->capacity = out.o->capacity;
             py_tk_dirty = 1;
+            py_tk_notify_scroll_both(obj, line);
             return py_none();
         }
         if (py_streq(name, "get")) {
-            int index = argc >= 1 && args[0].type == PY_T_INT
+            int first = argc >= 1 && args[0].type == PY_T_INT
                             ? (int)args[0].i : obj->gui_cursor;
-            if (index < 0 || index >= rows.o->count) return py_str("");
-            return rows.o->items[index];
+            if (argc >= 2) {
+                int last = args[1].type == PY_T_STR
+                               ? rows.o->count - 1
+                               : (int)py_tk_arg_double(args[1], first);
+                PyValue out = py_new_seq(PY_T_TUPLE, 4);
+                for (int i = first; i <= last && i < rows.o->count; ++i) {
+                    if (i >= 0) py_seq_push(out, rows.o->items[i]);
+                }
+                return out;
+            }
+            if (first < 0 || first >= rows.o->count) return py_str("");
+            return rows.o->items[first];
+        }
+        if (py_streq(name, "see")) {
+            int index = argc >= 1 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int total = 1, visible = 1, offset = 0;
+            py_tk_view_metrics(obj, 1, &total, &visible, &offset);
+            if (index < offset) {
+                py_tk_set_view_offset(obj, 1, index, line);
+            } else if (index >= offset + visible) {
+                py_tk_set_view_offset(obj, 1, index - visible + 1, line);
+            }
+            return py_none();
+        }
+        if (py_streq(name, "nearest")) {
+            int y = argc >= 1 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int total = 1, visible = 1, offset = 0;
+            py_tk_view_metrics(obj, 1, &total, &visible, &offset);
+            int index = offset + (y - 5) / SAGAMI_FONT_HEIGHT;
+            if (index < 0) index = 0;
+            if (index >= rows.o->count) index = rows.o->count - 1;
+            if (index < 0) index = 0;
+            return py_int(index);
+        }
+        if (py_streq(name, "bbox")) {
+            int index = argc >= 1 ? (int)py_tk_arg_double(args[0], 0) : 0;
+            int total = 1, visible = 1, offset = 0;
+            py_tk_view_metrics(obj, 1, &total, &visible, &offset);
+            PyValue out = py_new_seq(PY_T_TUPLE, 4);
+            py_seq_push(out, py_int(1));
+            py_seq_push(out, py_int(5 + (index - offset) *
+                                            SAGAMI_FONT_HEIGHT));
+            py_seq_push(out, py_int(obj->gui_w - 2));
+            py_seq_push(out, py_int(SAGAMI_FONT_HEIGHT));
+            return out;
         }
         if (py_streq(name, "curselection")) {
             PyValue out = py_new_seq(PY_T_TUPLE, 1);
@@ -917,6 +2132,14 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
         if (py_streq(name, "selection_set") || py_streq(name, "activate")) {
             if (argc >= 1 && py_is_number(args[0])) {
                 obj->gui_cursor = (int)args[0].i;
+                int total = 1, visible = 1, offset = 0;
+                py_tk_view_metrics(obj, 1, &total, &visible, &offset);
+                if (obj->gui_cursor < offset) {
+                    py_tk_set_view_offset(obj, 1, obj->gui_cursor, line);
+                } else if (obj->gui_cursor >= offset + visible) {
+                    py_tk_set_view_offset(
+                        obj, 1, obj->gui_cursor - visible + 1, line);
+                }
                 py_tk_dirty = 1;
             }
             return py_none();
@@ -927,59 +2150,103 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
             return py_none();
         }
     }
-    // Canvas.
+    // Canvas. Items are lists:
+    // [kind, x0, y0, x1, y1, fill, outline, width, text,
+    //  extra, anchor, tags] where extra is the full coordinate list
+    // for polygons and the image object for image/bitmap items.
     if (obj->gui_kind == PY_TK_CANVAS) {
-        if (py_streq(name, "create_line") || py_streq(name, "create_rectangle") ||
+        if (py_streq(name, "create_line") ||
+            py_streq(name, "create_rectangle") ||
             py_streq(name, "create_oval") || py_streq(name, "create_text") ||
-            py_streq(name, "create_polygon")) {
+            py_streq(name, "create_polygon") ||
+            py_streq(name, "create_image") ||
+            py_streq(name, "create_bitmap") ||
+            py_streq(name, "create_arc")) {
             const char* kind = name + 7;
-            PyValue item = py_new_seq(PY_T_LIST, 9);
-            py_seq_push(item, py_str(kind));
-            int coords[4] = {0, 0, 0, 0};
+            int all_coords[128];
             int coord_count = 0;
-            for (int i = 0; i < argc && coord_count < 4; ++i) {
+            for (int i = 0; i < argc && coord_count < 128; ++i) {
                 if (py_is_number(args[i])) {
-                    coords[coord_count++] =
-                        (int)(args[i].type == PY_T_FLOAT ? args[i].f
-                                                         : (double)args[i].i);
+                    all_coords[coord_count++] =
+                        (int)py_tk_arg_double(args[i], 0);
                 } else if (args[i].type == PY_T_TUPLE ||
                            args[i].type == PY_T_LIST) {
-                    for (int k = 0; k < args[i].o->count && coord_count < 4;
-                         ++k) {
-                        PyValue c = args[i].o->items[k];
-                        if (py_is_number(c)) coords[coord_count++] = (int)c.i;
+                    for (int k = 0; k < args[i].o->count &&
+                                    coord_count < 128; ++k) {
+                        if (py_is_number(args[i].o->items[k])) {
+                            all_coords[coord_count++] = (int)py_tk_arg_double(
+                                args[i].o->items[k], 0);
+                        }
                     }
                 }
             }
-            for (int i = 0; i < 4; ++i) py_seq_push(item, py_int(coords[i]));
+            PyValue item = py_new_seq(PY_T_LIST, 12);
+            py_seq_push(item, py_str(kind));
+            for (int i = 0; i < 4; ++i) {
+                py_seq_push(item,
+                            py_int(i < coord_count ? all_coords[i] : 0));
+            }
             PyValue fill = py_str("");
             PyValue outline = py_str("");
             PyValue width = py_int(1);
             PyValue label = py_str("");
+            PyValue image = py_none();
+            PyValue anchor = py_str("center");
+            PyValue tags = py_str("");
             py_kw_find(kw_names, kw_values, kw_count, "fill", &fill);
             py_kw_find(kw_names, kw_values, kw_count, "outline", &outline);
             py_kw_find(kw_names, kw_values, kw_count, "width", &width);
             py_kw_find(kw_names, kw_values, kw_count, "text", &label);
+            py_kw_find(kw_names, kw_values, kw_count, "image", &image);
+            py_kw_find(kw_names, kw_values, kw_count, "bitmap", &image);
+            py_kw_find(kw_names, kw_values, kw_count, "anchor", &anchor);
+            py_kw_find(kw_names, kw_values, kw_count, "tags", &tags);
             py_seq_push(item, fill);
             py_seq_push(item, outline);
             py_seq_push(item, width);
             py_seq_push(item, label);
+            if (py_streq(kind, "polygon") || py_streq(kind, "line")) {
+                PyValue points = py_new_seq(PY_T_LIST, coord_count);
+                for (int i = 0; i < coord_count; ++i) {
+                    py_seq_push(points, py_int(all_coords[i]));
+                }
+                py_seq_push(item, points);
+            } else {
+                py_seq_push(item, image);
+            }
+            py_seq_push(item, anchor);
+            py_seq_push(item, tags);
             PyValue items = *obj->gui_items;
             py_seq_push(items, item);
             py_tk_dirty = 1;
+            py_tk_notify_scroll_both(obj, line);
             return py_int(items.o->count);
         }
         if (py_streq(name, "delete")) {
             PyValue items = *obj->gui_items;
-            if (argc >= 1 && args[0].type == PY_T_STR) {
-                items.o->count = 0;
-            } else if (argc >= 1 && py_is_number(args[0])) {
-                int index = (int)args[0].i - 1;
-                if (index >= 0 && index < items.o->count) {
-                    items.o->items[index] = py_none();
+            for (int a = 0; a < argc; ++a) {
+                if (args[a].type == PY_T_STR &&
+                    py_streq(args[a].o->text, "all")) {
+                    items.o->count = 0;
+                } else if (py_is_number(args[a])) {
+                    int index = (int)args[a].i - 1;
+                    if (index >= 0 && index < items.o->count) {
+                        items.o->items[index] = py_none();
+                    }
+                } else if (args[a].type == PY_T_STR) {
+                    for (int i = 0; i < items.o->count; ++i) {
+                        PyValue item = items.o->items[i];
+                        if (item.type == PY_T_LIST && item.o->count > 11 &&
+                            item.o->items[11].type == PY_T_STR &&
+                            py_streq(item.o->items[11].o->text,
+                                     args[a].o->text)) {
+                            items.o->items[i] = py_none();
+                        }
+                    }
                 }
             }
             py_tk_dirty = 1;
+            py_tk_notify_scroll_both(obj, line);
             return py_none();
         }
         if (py_streq(name, "coords")) {
@@ -991,25 +2258,190 @@ static PyValue py_tk_call_method(PyValue self, const char* name, PyValue* args,
                 return py_new_seq(PY_T_LIST, 0);
             }
             PyValue item = items.o->items[index];
-            if (argc >= 5) {
-                for (int i = 0; i < 4; ++i) {
-                    if (py_is_number(args[i + 1])) {
-                        item.o->items[i + 1] = py_int(args[i + 1].i);
+            int have_points = item.o->count > 9 &&
+                              item.o->items[9].type == PY_T_LIST;
+            if (argc >= 3) {
+                int coords[128];
+                int coord_count = 0;
+                for (int i = 1; i < argc && coord_count < 128; ++i) {
+                    if (py_is_number(args[i])) {
+                        coords[coord_count++] =
+                            (int)py_tk_arg_double(args[i], 0);
+                    } else if (args[i].type == PY_T_TUPLE ||
+                               args[i].type == PY_T_LIST) {
+                        for (int k = 0; k < args[i].o->count &&
+                                        coord_count < 128; ++k) {
+                            coords[coord_count++] = (int)py_tk_arg_double(
+                                args[i].o->items[k], 0);
+                        }
                     }
                 }
+                for (int i = 0; i < 4 && i < coord_count; ++i) {
+                    item.o->items[i + 1] = py_int(coords[i]);
+                }
+                if (have_points) {
+                    PyValue points = py_new_seq(PY_T_LIST, coord_count);
+                    for (int i = 0; i < coord_count; ++i) {
+                        py_seq_push(points, py_int(coords[i]));
+                    }
+                    item.o->items[9] = points;
+                }
                 py_tk_dirty = 1;
+                py_tk_notify_scroll_both(obj, line);
                 return py_none();
             }
+            if (have_points) {
+                PyValue points = item.o->items[9];
+                PyValue out = py_new_seq(PY_T_LIST, points.o->count);
+                for (int i = 0; i < points.o->count; ++i) {
+                    py_seq_push(out, points.o->items[i]);
+                }
+                return out;
+            }
             PyValue out = py_new_seq(PY_T_LIST, 4);
-            for (int i = 0; i < 4; ++i) py_seq_push(out, item.o->items[i + 1]);
+            const char* kind = item.o->items[0].o->text;
+            int count = py_streq(kind, "text") || py_streq(kind, "image") ||
+                                py_streq(kind, "bitmap")
+                            ? 2 : 4;
+            for (int i = 0; i < count; ++i) {
+                py_seq_push(out, item.o->items[i + 1]);
+            }
             return out;
         }
         if (py_streq(name, "itemconfig") || py_streq(name, "itemconfigure")) {
-            py_tk_dirty = 1;
+            PyValue items = *obj->gui_items;
+            int index = argc >= 1 && py_is_number(args[0])
+                            ? (int)args[0].i - 1 : -1;
+            if (index >= 0 && index < items.o->count &&
+                items.o->items[index].type == PY_T_LIST) {
+                PyValue item = items.o->items[index];
+                while (item.o->count < 12) py_seq_push(item, py_str(""));
+                PyValue v;
+                if (py_kw_find(kw_names, kw_values, kw_count, "fill", &v)) {
+                    item.o->items[5] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "outline",
+                               &v)) {
+                    item.o->items[6] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "width", &v)) {
+                    item.o->items[7] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "text", &v)) {
+                    item.o->items[8] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "image", &v)) {
+                    item.o->items[9] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "anchor",
+                               &v)) {
+                    item.o->items[10] = v;
+                }
+                if (py_kw_find(kw_names, kw_values, kw_count, "tags", &v)) {
+                    item.o->items[11] = v;
+                }
+                py_tk_dirty = 1;
+            }
             return py_none();
         }
+        if (py_streq(name, "itemcget")) {
+            PyValue items = *obj->gui_items;
+            int index = argc >= 1 && py_is_number(args[0])
+                            ? (int)args[0].i - 1 : -1;
+            const char* option = argc >= 2 && args[1].type == PY_T_STR
+                                     ? args[1].o->text : "";
+            if (index < 0 || index >= items.o->count ||
+                items.o->items[index].type != PY_T_LIST) {
+                return py_str("");
+            }
+            PyValue item = items.o->items[index];
+            if (py_streq(option, "fill")) return item.o->items[5];
+            if (py_streq(option, "outline")) return item.o->items[6];
+            if (py_streq(option, "width")) return item.o->items[7];
+            if (py_streq(option, "text")) return item.o->items[8];
+            if (py_streq(option, "image") && item.o->count > 9) {
+                return item.o->items[9];
+            }
+            if (py_streq(option, "anchor") && item.o->count > 10) {
+                return item.o->items[10];
+            }
+            return py_str("");
+        }
         if (py_streq(name, "move")) {
+            PyValue items = *obj->gui_items;
+            int dx = argc >= 2 ? (int)py_tk_arg_double(args[1], 0) : 0;
+            int dy = argc >= 3 ? (int)py_tk_arg_double(args[2], 0) : 0;
+            for (int i = 0; i < items.o->count; ++i) {
+                int wanted = 0;
+                if (argc >= 1 && py_is_number(args[0])) {
+                    wanted = i == (int)args[0].i - 1;
+                } else if (argc >= 1 && args[0].type == PY_T_STR) {
+                    PyValue item = items.o->items[i];
+                    wanted = py_streq(args[0].o->text, "all") ||
+                             (item.type == PY_T_LIST &&
+                              item.o->count > 11 &&
+                              item.o->items[11].type == PY_T_STR &&
+                              py_streq(item.o->items[11].o->text,
+                                       args[0].o->text));
+                }
+                if (!wanted || items.o->items[i].type != PY_T_LIST) continue;
+                PyValue item = items.o->items[i];
+                item.o->items[1] = py_int(item.o->items[1].i + dx);
+                item.o->items[2] = py_int(item.o->items[2].i + dy);
+                item.o->items[3] = py_int(item.o->items[3].i + dx);
+                item.o->items[4] = py_int(item.o->items[4].i + dy);
+                if (item.o->count > 9 &&
+                    item.o->items[9].type == PY_T_LIST) {
+                    PyValue points = item.o->items[9];
+                    for (int k = 0; k + 1 < points.o->count; k += 2) {
+                        points.o->items[k] =
+                            py_int(points.o->items[k].i + dx);
+                        points.o->items[k + 1] =
+                            py_int(points.o->items[k + 1].i + dy);
+                    }
+                }
+            }
             py_tk_dirty = 1;
+            py_tk_notify_scroll_both(obj, line);
+            return py_none();
+        }
+        if (py_streq(name, "bbox")) {
+            int region[4];
+            py_tk_canvas_region(obj, region);
+            PyValue out = py_new_seq(PY_T_TUPLE, 4);
+            for (int i = 0; i < 4; ++i) py_seq_push(out, py_int(region[i]));
+            return out;
+        }
+        if (py_streq(name, "canvasx") || py_streq(name, "canvasy")) {
+            int axis = py_streq(name, "canvasy") ? 1 : 0;
+            int region[4];
+            py_tk_canvas_region(obj, region);
+            int total = 1, visible = 1, offset = 0;
+            py_tk_view_metrics(obj, axis, &total, &visible, &offset);
+            double at = argc >= 1 ? py_tk_arg_double(args[0], 0) : 0;
+            return py_float(region[axis] + offset + at);
+        }
+        if (py_streq(name, "tag_raise") || py_streq(name, "tag_lower") ||
+            py_streq(name, "raise") || py_streq(name, "lower")) {
+            // Reorder one item to the top/bottom of the stacking order.
+            PyValue items = *obj->gui_items;
+            int index = argc >= 1 && py_is_number(args[0])
+                            ? (int)args[0].i - 1 : -1;
+            int to_top = py_streq(name, "tag_raise") ||
+                         py_streq(name, "raise");
+            if (index >= 0 && index < items.o->count) {
+                PyValue moved = items.o->items[index];
+                PyValue out = py_new_seq(PY_T_LIST, items.o->count);
+                if (!to_top) py_seq_push(out, moved);
+                for (int i = 0; i < items.o->count; ++i) {
+                    if (i != index) py_seq_push(out, items.o->items[i]);
+                }
+                if (to_top) py_seq_push(out, moved);
+                items.o->items = out.o->items;
+                items.o->count = out.o->count;
+                items.o->capacity = out.o->capacity;
+                py_tk_dirty = 1;
+            }
             return py_none();
         }
     }
@@ -1112,7 +2544,26 @@ static int py_tk_get_attr(PyValue value, const char* name, int length,
         "activate", "create_line", "create_rectangle", "create_oval",
         "create_text", "create_polygon", "coords", "itemconfig",
         "itemconfigure", "move", "invoke", "select", "deselect", "toggle",
-        "flash", "trace_add", "trace",
+        "flash", "trace_add", "trace", "after_idle", "after_info",
+        "unbind_all", "focus_force", "winfo_x", "winfo_y", "winfo_rootx",
+        "winfo_rooty", "winfo_ismapped", "winfo_viewable", "winfo_toplevel",
+        "winfo_parent", "winfo_class", "winfo_screenwidth",
+        "winfo_screenheight", "wm_title", "wm_geometry", "wm_resizable",
+        "wm_minsize", "wm_maxsize", "wm_protocol", "transient",
+        "wm_transient", "overrideredirect", "wm_overrideredirect",
+        "grab_set", "grab_set_global", "grab_release", "grab_current",
+        "grab_status", "wm_withdraw", "wm_iconify", "wm_deiconify",
+        "tkraise", "lower", "state", "wm_state", "wm_attributes",
+        "iconphoto", "wm_iconphoto", "identify", "fraction", "delta",
+        "xview_moveto", "yview_moveto", "xview_scroll", "yview_scroll",
+        "mark_set", "nearest", "bbox", "create_image", "create_bitmap",
+        "create_arc", "itemcget", "canvasx", "canvasy", "tag_raise",
+        "tag_lower", "add_command", "add_separator", "add_cascade",
+        "add_checkbutton", "add_radiobutton", "insert_command",
+        "insert_separator", "insert_cascade", "insert_checkbutton",
+        "insert_radiobutton", "entryconfig", "entryconfigure", "entrycget",
+        "type", "post", "unpost", "width", "height", "subsample", "zoom",
+        "copy", "blank", "put",
     };
     for (int i = 0; i < (int)(sizeof(methods) / sizeof(methods[0])); ++i) {
         if (py_slice_eq(name, length, methods[i])) {
