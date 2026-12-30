@@ -797,11 +797,14 @@ int main(void) {
              "button.setDown(True)\n"
              "print(button.isDown())\n"
              "button.setEnabled(False)\n"
-             "print(button.isEnabled())\n",
+             "print(button.isEnabled())\n"
+             "hint = button.sizeHint()\n"
+             "print(hint.width(), hint.height())\n",
              "True True False\n"
              "True\n"
              "True\n"
-             "False\n");
+             "False\n"
+             "80 25\n");
 
     gui_event_count = 0;
     run_case("PyQt5 imports enums and dialog",
@@ -856,6 +859,65 @@ int main(void) {
              "print(os.path.isdir('/tmp'), os.path.isfile('/tmp'))\n",
              "True\nFalse\n2026-12-30 14:05:09\n"
              "(2026, 12, 30, 14, 5, 9)\nTrue False\n");
+
+
+    run_case("stdlib shim modules",
+             "import json, re, hashlib, base64\n"
+             "from collections import Counter, deque\n"
+             "from itertools import permutations, accumulate\n"
+             "from datetime import date, timedelta\n"
+             "from pathlib import Path\n"
+             "import urllib.parse\n"
+             "print(json.dumps({'a': [1, 2]}, sort_keys=True))\n"
+             "print(json.loads('{\"x\": true}')['x'])\n"
+             "print(re.findall(r'\\d+', 'a12b3'))\n"
+             "print(Counter('banana').most_common(1))\n"
+             "print(list(accumulate([1, 2, 3])))\n"
+             "print((date(2026, 12, 30) + timedelta(days=2)).isoformat())\n"
+             "print(Path('/tmp/x.txt').suffix, Path('/tmp') / 'y')\n"
+             "print(urllib.parse.quote('a b'), hashlib.sha256('abc').hexdigest()[:8])\n"
+             "print(base64.b64encode('hi'))\n",
+             "{\"a\": [1, 2]}\nTrue\n['12', '3']\n[('a', 3)]\n"
+             "[1, 3, 6]\n2027-01-01\n.txt /tmp/y\n"
+             "a%20b ba7816bf\naGk=\n");
+
+    gui_event_count = 0;
+    run_case("PyQt stylesheet selectors",
+             "import sys\n"
+             "from PyQt6.QtWidgets import QApplication, QWidget, QPushButton\n"
+             "app = QApplication(sys.argv)\n"
+             "app.setStyleSheet('QPushButton { color: #111111; }'\n"
+             "                 'QPushButton#ok:hover { color: #222222; }')\n"
+             "window = QWidget()\n"
+             "button = QPushButton('OK', window)\n"
+             "button.setObjectName('ok')\n"
+             "print(button._style_props.get('color'))\n"
+             "button.setStyleSheet('background-color: #333333;'\n"
+             "                      ' border-radius: 6px; padding: 4px')\n"
+             "print(button._style_props.get('background-color'),\n"
+             "      button._style_props.get('border-radius'))\n",
+             "#111111\n#333333 6px\n");
+
+    gui_event_count = 0;
+    run_case("pygame and customtkinter shims",
+             "import pygame\n"
+             "pygame.init()\n"
+             "screen = pygame.display.set_mode((320, 240))\n"
+             "screen.fill((10, 20, 30))\n"
+             "pygame.draw.rect(screen, (255, 0, 0), (10, 10, 50, 30))\n"
+             "pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_a))\n"
+             "events = pygame.event.get()\n"
+             "print(len(events), events[0].type == pygame.KEYDOWN)\n"
+             "pygame.display.flip()\n"
+             "pygame.quit()\n"
+             "import customtkinter as ctk\n"
+             "root = ctk.CTk()\n"
+             "label = ctk.CTkLabel(root, text='hi')\n"
+             "label.pack()\n"
+             "root.update()\n"
+             "print(label.cget('text'))\n"
+             "root.destroy()\n",
+             "1 True\nhi\n");
 
     run_case("except OSError catches FileNotFoundError",
              "try:\n"

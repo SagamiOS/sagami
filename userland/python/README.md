@@ -100,6 +100,37 @@ REPL. See `examples/hello.py` for a fuller sample script.
   the RTC; `tm_wday`/`tm_yday` are not tracked), `random`
   (seed/random/randint/randrange/choice/shuffle/uniform), `string`
   constants, `tkinter`, and `PyQt5`/`PyQt6` (see below).
+- Standard library shim (`stdlib_shim.py`, original code, loaded
+  lazily): `json`, `re` (backtracking engine: classes, groups,
+  alternation, lookahead, backreferences), `collections`
+  (Counter/defaultdict/OrderedDict/deque/namedtuple/ChainMap),
+  `itertools`, `functools` (partial/reduce/lru_cache/...),
+  `datetime` (date/time/datetime/timedelta, isoformat, strftime/
+  strptime), `pathlib`, `csv`, `urllib.parse` (+ `urllib.request`
+  for `data:` URLs only; http raises OSError, there is no network
+  stack in the interpreter), `textwrap`, `statistics`, `heapq`,
+  `bisect`, `base64`/`binascii`, `hashlib` (md5/sha1/sha256 in pure
+  Python), `copy`, `operator`, `io` (StringIO/BytesIO), and simple
+  `enum`/`dataclasses`/`typing`. Limits, honestly: there is no
+  bytes type, so base64/hashlib/BytesIO use str (one char per
+  byte; hexdigest is exact); sha384/sha512, re lookbehind,
+  recursive `**` glob and `stat` raise NotImplementedError;
+  `enum` class syntax gives raw values (no metaclass), dataclass
+  fields need defaults, and collections types are not dict/list
+  subclasses.
+- Other GUI libraries (`gui_shim.py`, on the tkinter layer):
+  `pygame` (display/event/draw/font/time/key/mouse, Surface
+  fill/blit; no image loading, mixer, sprite or pixel access),
+  `customtkinter` (CTk/CTkLabel/CTkButton/CTkEntry/CTkCheckBox/
+  CTkFrame, appearance mode; flat rendering, no rounded corners),
+  `wx` (App/Frame/Panel/Button/StaticText/TextCtrl/BoxSizer/Bind;
+  no menus, DC drawing or GridSizer), `PySimpleGUI` (Window/Text/
+  Button/Input/Checkbox/read/popup), `dearpygui` (context/viewport/
+  window/add_text/add_button/add_input_text/add_checkbox/
+  add_slider_int, get/set_value; no docking or plots), and
+  `kivy` (App/build/run, BoxLayout/Label/Button/TextInput, Clock;
+  no canvas graphics or kv language). Unknown names raise
+  AttributeError instead of silently succeeding.
 - Errors look like Python: `NameError`, `TypeError`, `IndexError`,
   `KeyError`, `ZeroDivisionError`, `ValueError`, `AttributeError`,
   `SyntaxError` with file and line, and they can be caught with
@@ -207,8 +238,7 @@ written:
   `QTreeWidget`, `QCalendarWidget`, `QLCDNumber`, `QDateEdit`,
   `QTimeEdit`, `QFrame`, with the usual `setText`/`text`,
   `setEnabled`, `show`/`hide`/`close`, `resize`/`move`/
-  `setGeometry`, `setWindowTitle`, `setStyleSheet` (color and
-  background-color), `setToolTip`, and subclassing with
+  `setGeometry`, `setWindowTitle`, `setStyleSheet` (see below), `setToolTip`, and subclassing with
   `mousePressEvent`/`keyPressEvent`/`paintEvent`/`closeEvent`
   overrides. `QPushButton`/`QToolButton` draw the Fusion-style
   button face (measured from real PyQt6: light gradient, hover,
@@ -217,7 +247,11 @@ written:
   flat tool buttons); dragging the pointer off a pressed button
   pops it back up and releasing outside cancels, as in Qt.
   tkinter `Button` uses the same bevel in the dark theme, with
-  the classic 1px label shift when sunk.
+  the classic 1px label shift when sunk. Widget size hints match
+  the measured real PyQt6/Fusion values (QPushButton 80x25 minimum,
+  QLabel 17 high, QLineEdit/QComboBox/QProgressBar 25, QCheckBox
+  22), and box-layout stretch grows only along the layout direction
+  for fixed-height widgets, so a row of buttons stays 25px tall.
 - Layouts: `QVBoxLayout`, `QHBoxLayout`, `QBoxLayout`,
   `QGridLayout` (row/column spans and stretch), `QFormLayout`
   (`addRow`), nested `addLayout`, `addStretch`/`addSpacing`,
@@ -234,6 +268,21 @@ written:
   returning the usual tuples), `QInputDialog`
   (`getText`/`getInt`/`getDouble`/`getItem`), `QColorDialog`,
   `QFontDialog`, `QProgressDialog`, `QDialogButtonBox`.
+- Stylesheets: `setStyleSheet` on a widget, a parent, or the
+  `QApplication` (applies to existing and later widgets). Selectors:
+  bare properties, `ClassName` (including subclasses), `.ClassName`
+  (exact), `*`, `#objectName`, compounds, comma lists, descendant
+  and child combinators, and pseudo-states `:hover`, `:pressed`,
+  `:disabled`, `:checked` (plus `:enabled`/`:unchecked`/`:focus`/
+  `:default`/`:flat`/`:read-only` and negation). Cascade by
+  specificity. Reflected in drawing: `color`, `background(-color)`
+  (rgb()/rgba()/#hex/named; gradients approximate to the first
+  stop), `border` (1px frame on QFrame), `padding` (frame size),
+  `min/max-width/height`, `text-align`. Kept but not drawn on
+  SagamiOS (fixed bitmap font / renderer limits): `border-radius`,
+  border width/color, `margin`, `font-*`, `selection-*` colors,
+  and unknown properties. Sub-controls (`::indicator`), attribute
+  selectors and `:not(...)` are parsed and ignored.
 - Gui: `QColor`, `QFont`, `QIcon`, `QPixmap` (size only),
   `QBrush`, `QPen`, `QPalette`, `QCursor`, `QKeySequence`,
   `QPainter` (`drawLine`/`drawRect`/`fillRect`/`drawEllipse`/
