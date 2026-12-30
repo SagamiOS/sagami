@@ -61,6 +61,24 @@ typedef long long w32_i64;
 #define W32_MF_SEPARATOR 0x0800u
 #define W32_MFS_DEFAULT 0x1000u
 #define W32_MF_BYPOSITION 0x0400u
+#define W32_MFT_RIGHTORDER 0x2000u
+#define W32_MFT_RIGHTJUSTIFY 0x4000u
+// MFT_* type bits vs MFS_* state bits in MENUITEMINFO. Keeping
+// them apart matters: setting the type must not clear the state.
+#define W32_MFT_MASK                                                       \
+    (W32_MF_BITMAP | W32_MF_MENUBARBREAK | W32_MF_MENUBREAK |              \
+     W32_MF_OWNERDRAW | W32_MFT_RADIOCHECK | W32_MF_SEPARATOR |            \
+     W32_MFT_RIGHTORDER | W32_MFT_RIGHTJUSTIFY)
+#define W32_MFS_MASK                                                       \
+    (W32_MF_GRAYED | W32_MF_DISABLED | W32_MF_CHECKED | W32_MF_HILITE |    \
+     W32_MFS_DEFAULT)
+// MENUINFO dwStyle (MNS_*) bits the renderer honours.
+#define W32_MNS_NOCHECK 0x80000000u
+#define W32_MNS_CHECKORBMP 0x08000000u
+// Menu metrics are fixed at 96 DPI, matching GetDeviceCaps
+// (LOGPIXELSX/Y = 96): there is no per-monitor DPI in this
+// runtime yet, so nothing is scaled and nothing pretends to be.
+#define W32_MENU_DPI 96
 // SagamiOS extension (not a Windows flag): item stays in the menu
 // but is skipped by layout, hit-testing and keyboard navigation.
 #define W32_MENU_HIDDEN 0x00010000u
@@ -99,6 +117,7 @@ struct W32Window {
     w32_i64 user_data;
     w32_i64 id;
     void* menu;
+    int menu_bar_h; // last bar height the app was told about
     int control_kind;
     int checked;
     int needs_paint;
@@ -129,11 +148,13 @@ struct W32Menu {
     int used;
     int is_popup;
     w32_u32 style;      // MENUINFO dwStyle (MNS_*)
-    void* bg_brush;     // MENUINFO hbrBack (recorded, not painted)
+    void* bg_brush;     // MENUINFO hbrBack (solid brushes painted)
     w32_u32 help_id;    // MENUINFO dwContextHelpID
     w32_u64 menu_data;  // MENUINFO dwMenuData
+    w32_u32 max_height; // MENUINFO cyMax (recorded; no scrolling yet)
 };
 #define W32_MENU_ICON 16
+#define W32_MENU_TEXT_CAP 128
 struct W32MenuItem {
     int used;
     int menu;    // owning menu index
@@ -143,9 +164,25 @@ struct W32MenuItem {
     w32_u64 id;
     w32_u64 data;       // MENUITEMINFO dwItemData
     void* bitmap;       // hbmpItem / MF_BITMAP handle, if any
-    int has_icon;       // icon[] holds a 16x16 copy of the bitmap
+    void* bmp_checked;  // hbmpChecked handle, if any
+    void* bmp_unchecked; // hbmpUnchecked handle, if any
+    // 16x16 copies of the bitmaps above, taken when they are set
+    // so rendering never dereferences a deleted bitmap. Pixels
+    // are frame pixels (0xAARRGGBB), the same format GDI bitmap
+    // storage uses; they are NOT COLORREFs (0x00BBGGRR).
+    int has_icon;
+    int has_check_icon;
+    int has_uncheck_icon;
+    int icon_w, icon_h; // original bitmap size (MF_BITMAP layout)
     w32_u32 icon[W32_MENU_ICON * W32_MENU_ICON];
-    char text[64];
+    w32_u32 check_icon[W32_MENU_ICON * W32_MENU_ICON];
+    w32_u32 uncheck_icon[W32_MENU_ICON * W32_MENU_ICON];
+    int measure_w, measure_h; // WM_MEASUREITEM result (owner-draw)
+    int measure_valid;
+    // Label bytes: W APIs are stored as UTF-8 so Japanese text
+    // round-trips through the W getters; A APIs keep the caller's
+    // bytes (Shift_JIS on a Japanese system) untouched.
+    char text[W32_MENU_TEXT_CAP];
 };
 static struct W32Menu w32_menus[W32_MAX_MENUS];
 static struct W32MenuItem w32_menu_items[W32_MAX_MENU_ITEMS];
@@ -170,6 +207,15 @@ static int w32_menu_track_result = 0;
 static w32_u32 w32_menu_track_flags = 0; // TPM_* of the tracked popup
 static int w32_menu_kbd_bar = -1; // keyboard-focused bar item or -1
 static int w32_menu_loop_active = 0; // WM_ENTERMENULOOP delivered
+struct W32Canvas;
+// Owner-draw delivery and the MENUINFO background brush live in
+// win32_misc.h (after the message/DC layer); layout and drawing
+// here call them through these prototypes.
+static void w32_menu_measure_item(struct W32MenuItem* item);
+static void w32_menu_draw_ownerdraw(struct W32Canvas* c,
+                                    struct W32MenuItem* item, int x,
+                                    int y, int w, int h, int selected);
+static int w32_menu_bg_color(int menu, w32_u32* color);
 
 static int w32_menu_index_of(void* hmenu) {
     w32_u64 v = (w32_u64)(unsigned long)hmenu;
@@ -270,27 +316,151 @@ static int w32_streq_ci(const char* a, const char* b) {
     }
     return a[i] == b[i];
 }
+// Length in bytes of the UTF-8 sequence at `s` (bounded by
+// `avail`), or 0 when it is not a valid sequence. Overlong forms
+// and surrogates are rejected so stored text stays well-formed.
+static int w32_utf8_seq_len(const unsigned char* s, int avail) {
+    if (avail <= 0 || s[0] < 0xC2) return 0;
+    int len = s[0] < 0xE0 ? 2 : s[0] < 0xF0 ? 3 : s[0] < 0xF5 ? 4 : 0;
+    if (!len || len > avail) return 0;
+    for (int i = 1; i < len; ++i)
+        if ((s[i] & 0xC0) != 0x80) return 0;
+    if (len == 3 && s[0] == 0xE0 && s[1] < 0xA0) return 0;
+    if (len == 3 && s[0] == 0xED && s[1] >= 0xA0) return 0;
+    if (len == 4 && s[0] == 0xF0 && s[1] < 0x90) return 0;
+    if (len == 4 && s[0] == 0xF4 && s[1] >= 0x90) return 0;
+    return len;
+}
+static w32_u32 w32_utf8_decode(const unsigned char* s, int len) {
+    if (len == 2) return ((w32_u32)(s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+    if (len == 3)
+        return ((w32_u32)(s[0] & 0x0F) << 12) |
+               ((w32_u32)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+    return ((w32_u32)(s[0] & 0x07) << 18) |
+           ((w32_u32)(s[1] & 0x3F) << 12) |
+           ((w32_u32)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+}
+// Bytes of one display character at text[i]: a UTF-8 sequence, a
+// Shift_JIS double-byte character, or a single byte. The frame
+// font is ASCII-only, so a non-ASCII character draws as one '?'
+// (not one per byte) while the stored bytes stay intact.
+static int w32_text_char_len(const char* text, int i, int avail) {
+    unsigned char c = (unsigned char)text[i];
+    if (c < 0x80 || avail <= 1) return 1;
+    int len = w32_utf8_seq_len((const unsigned char*)text + i, avail);
+    if (len) return len;
+    unsigned char trail = (unsigned char)text[i + 1];
+    int sjis_lead = (c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC);
+    int sjis_trail = (trail >= 0x40 && trail <= 0x7E) ||
+                     (trail >= 0x80 && trail <= 0xFC);
+    return sjis_lead && sjis_trail ? 2 : 1;
+}
 static void w32_copy_str(char* dst, int cap, const char* src) {
     int i = 0;
     if (!src) src = "";
+    if (cap <= 0) return;
     while (i + 1 < cap && src[i]) {
         dst[i] = src[i];
         ++i;
     }
+    // Do not leave half a UTF-8 sequence at the truncation point.
+    if (src[i]) {
+        int j = i;
+        while (j > 0 && ((unsigned char)dst[j - 1] & 0xC0) == 0x80) --j;
+        if (j > 0 && (unsigned char)dst[j - 1] >= 0xC2 &&
+            !w32_utf8_seq_len((const unsigned char*)dst + j - 1,
+                              i - (j - 1)))
+            i = j - 1;
+    }
     dst[i] = '\0';
 }
-// UTF-16LE to ASCII (non-ASCII becomes '?'; the frame font is ASCII).
-static void w32_copy_wstr(char* dst, int cap, const unsigned short* src) {
-    int i = 0;
+// UTF-16 to UTF-8. Non-ASCII text is preserved (Japanese labels
+// round-trip through the W getters) even though the frame font
+// can only show '?' for it. Surrogate pairs are combined; a lone
+// surrogate becomes '?'. Truncation never splits a sequence.
+static void w32_copy_wstr(char* dst, int cap,
+                          const unsigned short* src) {
+    int out = 0;
+    if (cap <= 0) return;
     if (!src) {
         dst[0] = '\0';
         return;
     }
-    while (i + 1 < cap && src[i]) {
-        dst[i] = src[i] < 128 ? (char)src[i] : '?';
-        ++i;
+    for (int i = 0; src[i]; ++i) {
+        w32_u32 cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && src[i + 1] >= 0xDC00 &&
+            src[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (src[i + 1] - 0xDC00);
+            ++i;
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = '?';
+        }
+        char enc[4];
+        int len;
+        if (cp < 0x80) {
+            enc[0] = (char)cp;
+            len = 1;
+        } else if (cp < 0x800) {
+            enc[0] = (char)(0xC0 | (cp >> 6));
+            enc[1] = (char)(0x80 | (cp & 0x3F));
+            len = 2;
+        } else if (cp < 0x10000) {
+            enc[0] = (char)(0xE0 | (cp >> 12));
+            enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[2] = (char)(0x80 | (cp & 0x3F));
+            len = 3;
+        } else {
+            enc[0] = (char)(0xF0 | (cp >> 18));
+            enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[3] = (char)(0x80 | (cp & 0x3F));
+            len = 4;
+        }
+        if (out + len + 1 > cap) break;
+        for (int k = 0; k < len; ++k) dst[out++] = enc[k];
     }
-    dst[i] = '\0';
+    dst[out] = '\0';
+}
+// UTF-8 (or plain ASCII) to UTF-16. Returns the full length in
+// code units, copying what fits without splitting a surrogate
+// pair. Bytes that are not valid UTF-8 (e.g. Shift_JIS stored
+// through an A API) become '?' per byte: there is no code-page
+// table in this runtime, and inventing one would be worse.
+static int w32_copy_to_wstr(unsigned short* dst, int cap,
+                            const char* src) {
+    int total = 0, out = 0;
+    if (!src) src = "";
+    int avail = w32_strlen(src);
+    for (int i = 0; src[i];) {
+        unsigned char c = (unsigned char)src[i];
+        w32_u32 cp;
+        int len = c < 0x80 ? 1
+                           : w32_utf8_seq_len(
+                                 (const unsigned char*)src + i,
+                                 avail - i);
+        if (c < 0x80) {
+            cp = c;
+        } else if (len) {
+            cp = w32_utf8_decode((const unsigned char*)src + i, len);
+        } else {
+            cp = '?';
+            len = 1;
+        }
+        i += len;
+        int units = cp >= 0x10000 ? 2 : 1;
+        if (dst && out + units + 1 <= cap) {
+            if (units == 2) {
+                cp -= 0x10000;
+                dst[out++] = (unsigned short)(0xD800 + (cp >> 10));
+                dst[out++] = (unsigned short)(0xDC00 + (cp & 0x3FF));
+            } else {
+                dst[out++] = (unsigned short)cp;
+            }
+        }
+        total += units;
+    }
+    if (dst && cap > 0) dst[out] = 0;
+    return total;
 }
 static int w32_wstrlen(const unsigned short* s) {
     int n = 0;
@@ -525,7 +695,14 @@ static void w32_ellipse(struct W32Canvas* c, int x, int y, int w, int h,
 }
 static int w32_text_width(const char* text, int length) {
     if (length < 0) length = w32_strlen(text);
-    return sagami_font_text_width(text, length);
+    int width = 0;
+    for (int i = 0; i < length;) {
+        int len = w32_text_char_len(text, i, length - i);
+        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
+        width += sagami_font_char_advance(ch);
+        i += len;
+    }
+    return width;
 }
 // Draw text; scale is font height in px (17 = native). Smaller text
 // samples the alpha glyphs down, larger text samples them up.
@@ -534,8 +711,10 @@ static void w32_draw_text(struct W32Canvas* c, int x, int y, const char* text,
     if (length < 0) length = w32_strlen(text);
     if (font_height <= 0) font_height = 17;
     int cx = x;
-    for (int i = 0; i < length; ++i) {
-        unsigned char ch = (unsigned char)text[i];
+    for (int i = 0; i < length;) {
+        int len = w32_text_char_len(text, i, length - i);
+        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
+        i += len;
         int adv = sagami_font_char_advance(ch) * font_height / 17;
         if (adv < 1) adv = 1;
         int gw = SAGAMI_FONT_WIDTH * font_height / 17;
@@ -869,54 +1048,142 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
 #define W32_MENU_PAD 10
 
 // Display width of a label part: '&' is a mnemonic marker (&& is a
-// literal &). Stops at `stop` (tab or NUL).
+// literal &). Stops at `stop` (tab or NUL). A multibyte character
+// (UTF-8 from a W API, Shift_JIS from an A API) is one '?' wide.
 static int w32_menu_label_width(const char* text, char stop) {
     int width = 0;
-    for (int i = 0; text[i] && text[i] != stop; ++i) {
+    int avail = w32_strlen(text);
+    for (int i = 0; text[i] && text[i] != stop;) {
         if (text[i] == '&' && text[i + 1] && text[i + 1] != stop) {
-            if (text[i + 1] != '&') continue; // marker, not drawn
-            ++i;                              // && draws one &
+            if (text[i + 1] != '&') { // marker, not drawn
+                ++i;
+                continue;
+            }
+            ++i; // && draws one &
         }
-        width += sagami_font_char_advance((unsigned char)text[i]) *
-                 W32_MENU_FONT_H / 17;
+        int len = w32_text_char_len(text, i, avail - i);
+        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
+        width += sagami_font_char_advance(ch) * W32_MENU_FONT_H / 17;
+        i += len;
     }
     return width;
 }
-// Draw a label part, underlining the mnemonic character.
+// Draw a label part, underlining the mnemonic character when
+// `underline` is set (shortcut text after the tab never is).
+// Access keys stay underlined at all times; Windows hides them
+// until Alt is pressed, which this runtime does not model.
 static void w32_menu_draw_label(struct W32Canvas* c, int x, int y,
                                 const char* text, char stop,
-                                w32_u32 color) {
+                                w32_u32 color, int underline) {
     int cx = x;
     int underline_x = -1, underline_w = 0;
-    for (int i = 0; text[i] && text[i] != stop; ++i) {
+    int avail = w32_strlen(text);
+    for (int i = 0; text[i] && text[i] != stop;) {
         int mnemonic = 0;
         if (text[i] == '&' && text[i + 1] && text[i + 1] != stop) {
             ++i;
             mnemonic = text[i] != '&';
         }
-        char ch = text[i];
-        int adv = sagami_font_char_advance((unsigned char)ch) *
-                  W32_MENU_FONT_H / 17;
+        int len = w32_text_char_len(text, i, avail - i);
+        unsigned char ch = len == 1 ? (unsigned char)text[i] : '?';
+        int adv = sagami_font_char_advance(ch) * W32_MENU_FONT_H / 17;
         if (adv < 1) adv = 1;
-        w32_draw_text(c, cx, y, &ch, 1, color, W32_MENU_FONT_H);
-        if (mnemonic) {
+        w32_draw_text(c, cx, y, text + i, len, color, W32_MENU_FONT_H);
+        if (mnemonic && underline) {
             underline_x = cx;
             underline_w = adv;
         }
         cx += adv;
+        i += len;
     }
     if (underline_x >= 0)
         w32_fill_rect(c, underline_x, y + W32_MENU_FONT_H + 1,
                       underline_w, 1, color);
+}
+// Draw a 16x16 menu bitmap copy scaled into (w, h). Pixels are
+// frame pixels (0xAARRGGBB) exactly as GDI stored them, so they
+// go to the canvas unchanged: swapping R and B here (treating
+// them as COLORREFs) is what turned a red item bitmap blue.
+// Alpha is honoured; disabled items are greyed.
+static void w32_menu_draw_icon(struct W32Canvas* c,
+                               const w32_u32* icon, int x, int y,
+                               int w, int h, int enabled) {
+    if (w <= 0 || h <= 0) return;
+    for (int py = 0; py < h; ++py)
+        for (int px = 0; px < w; ++px) {
+            int sx = px * W32_MENU_ICON / w;
+            int sy = py * W32_MENU_ICON / h;
+            w32_u32 p = icon[sy * W32_MENU_ICON + sx];
+            if ((p >> 24) == 0) continue;
+            if (!enabled) {
+                int r = (int)((p >> 16) & 0xFF);
+                int g = (int)((p >> 8) & 0xFF);
+                int b = (int)(p & 0xFF);
+                int grey = (r * 30 + g * 59 + b * 11) / 100;
+                grey = (grey + 255) / 2;
+                p = w32_rgba(grey, grey, grey, (int)(p >> 24) / 2);
+            }
+            w32_canvas_put(c, x + px, y + py, p);
+        }
+}
+// HBMMENU_* system bitmaps arrive as small negative handles.
+// Draw the obvious glyph for the common ones; the rest (and any
+// other non-GDI handle) simply show nothing.
+static void w32_menu_draw_system_bitmap(struct W32Canvas* c, void* bmp,
+                                        int x, int y, w32_u32 color) {
+    long v = (long)(unsigned long)bmp;
+    int cx = x + W32_MENU_ICON / 2, cy = y + W32_MENU_ICON / 2;
+    if (v == -4 || v == -5 || v == -7) { // close
+        w32_line(c, cx - 4, cy - 4, cx + 4, cy + 4, color, 2);
+        w32_line(c, cx + 4, cy - 4, cx - 4, cy + 4, color, 2);
+    } else if (v == -3 || v == -6 || v == -10) { // minimize
+        w32_fill_rect(c, cx - 5, cy + 3, 10, 2, color);
+    } else if (v == -2 || v == -8 || v == -9) { // restore/maximize
+        w32_frame_rect(c, cx - 5, cy - 5, 10, 10, color);
+        w32_fill_rect(c, cx - 5, cy - 5, 10, 2, color);
+    }
 }
 static const char* w32_menu_shortcut(const char* text) {
     for (int i = 0; text[i]; ++i)
         if (text[i] == '\t') return text + i + 1;
     return (const char*)0;
 }
+// Left gutter width for a popup. MNS_NOCHECK drops the check
+// column; without MNS_CHECKORBMP an hbmpItem column sits beside
+// the check column instead of sharing it.
+static int w32_menu_gutter(int menu) {
+    if (menu < 0 || !w32_menus[menu].used) return W32_MENU_GUTTER;
+    w32_u32 style = w32_menus[menu].style;
+    int has_bmp = 0, has_check = 0;
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        if (!w32_menu_item_visible(item)) continue;
+        if (item->bitmap && !(item->flags & W32_MF_BITMAP)) has_bmp = 1;
+        if ((item->flags & W32_MF_CHECKED) || item->bmp_checked ||
+            item->bmp_unchecked)
+            has_check = 1;
+    }
+    if (style & W32_MNS_NOCHECK) return has_bmp ? W32_MENU_GUTTER : 10;
+    if (has_bmp && has_check && !(style & W32_MNS_CHECKORBMP))
+        return W32_MENU_GUTTER + 22;
+    return W32_MENU_GUTTER;
+}
 static int w32_menu_item_height(struct W32MenuItem* item) {
-    return (item->flags & W32_MF_SEPARATOR) ? W32_MENU_SEP_H
-                                            : W32_MENU_ITEM_H;
+    if (item->flags & W32_MF_OWNERDRAW) {
+        w32_menu_measure_item(item);
+        if (item->measure_h > 0) return item->measure_h;
+    }
+    if (item->flags & W32_MF_SEPARATOR) return W32_MENU_SEP_H;
+    if ((item->flags & W32_MF_BITMAP) && item->icon_h > 0) {
+        int h = item->icon_h + 6;
+        return h < W32_MENU_ITEM_H ? W32_MENU_ITEM_H
+               : h > 72            ? 72
+                                   : h;
+    }
+    return W32_MENU_ITEM_H;
 }
 // Bar item rect in frame coords. Returns 0 when there is no item.
 static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
@@ -933,8 +1200,17 @@ static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
             if (i == pos) return 0;
             continue;
         }
-        int iw = w32_menu_label_width(item->text, '\t') +
+        int iw;
+        if (item->flags & W32_MF_OWNERDRAW) {
+            w32_menu_measure_item(item);
+            iw = item->measure_w > 0 ? item->measure_w : 48;
+        } else if (item->flags & W32_MF_SEPARATOR) {
+            iw = 12;
+        } else {
+            iw = w32_menu_label_width(item->text, '\t') +
                  W32_MENU_PAD * 2;
+            if (item->has_icon || item->bitmap) iw += 20;
+        }
         if (i == pos) {
             *x = cx;
             *y = win->y + W32_CAPTION;
@@ -962,6 +1238,7 @@ static int w32_menu_bar_hit(int window, int fx, int fy) {
 }
 static void w32_menu_popup_size(int menu, int* w, int* h) {
     int width = 120, height = 4;
+    int gutter = w32_menu_gutter(menu);
     int count = w32_menu_item_count(menu);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(menu, i);
@@ -970,11 +1247,22 @@ static void w32_menu_popup_size(int menu, int* w, int* h) {
         if (!w32_menu_item_visible(item)) continue;
         height += w32_menu_item_height(item);
         if (item->flags & W32_MF_SEPARATOR) continue;
-        int iw = W32_MENU_GUTTER +
-                 w32_menu_label_width(item->text, '\t') + 24;
-        const char* shortcut = w32_menu_shortcut(item->text);
-        if (shortcut)
-            iw += 24 + w32_menu_label_width(shortcut, '\0');
+        int iw;
+        if (item->flags & W32_MF_OWNERDRAW) {
+            // As in Windows, the measured width excludes the
+            // check-mark gutter, which the system adds.
+            iw = gutter + (item->measure_w > 0 ? item->measure_w : 92) + 4;
+        } else if (item->flags & W32_MF_BITMAP) {
+            int bw = item->icon_w > 0 ? item->icon_w : W32_MENU_ICON;
+            if (bw > 160) bw = 160;
+            iw = gutter + bw + 16;
+        } else {
+            iw = gutter + w32_menu_label_width(item->text, '\t') + 24;
+            const char* shortcut = w32_menu_shortcut(item->text);
+            if (shortcut)
+                iw += 24 + w32_menu_label_width(shortcut, '\0');
+            if (item->submenu >= 0) iw += 12;
+        }
         if (iw > width) width = iw;
     }
     // Long labels are ellipsized at draw time instead of letting
@@ -1067,9 +1355,19 @@ static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
     int x0 = win->x + W32_BORDER;
     int y0 = win->y + W32_CAPTION;
     int w = win->w - W32_BORDER * 2;
-    w32_fill_rect(c, x0, y0, w, W32_MENUBAR_H, w32_rgb(255, 255, 255));
+    w32_u32 bg = w32_rgb(255, 255, 255);
+    w32_menu_bg_color(menu, &bg);
+    w32_fill_rect(c, x0, y0, w, W32_MENUBAR_H, bg);
     w32_fill_rect(c, x0, y0 + W32_MENUBAR_H - 1, w, 1,
                   w32_rgb(214, 214, 214));
+    // Items past the window edge are clipped, not painted over
+    // whatever is beside the window.
+    struct W32Canvas clipped = *c;
+    if (clipped.clip_x0 < x0) clipped.clip_x0 = x0;
+    if (clipped.clip_x1 > x0 + w) clipped.clip_x1 = x0 + w;
+    if (clipped.clip_y0 < y0) clipped.clip_y0 = y0;
+    if (clipped.clip_y1 > y0 + W32_MENUBAR_H)
+        clipped.clip_y1 = y0 + W32_MENUBAR_H;
     int count = w32_menu_item_count(menu);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(menu, i);
@@ -1077,25 +1375,51 @@ static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
         struct W32MenuItem* item = &w32_menu_items[at];
         int x, y, iw, ih;
         if (!w32_menu_bar_item_rect(win, i, &x, &y, &iw, &ih)) continue;
-        if (x + iw > x0 + w) continue; // clipped by a narrow window
+        if (x >= x0 + w) continue; // past a narrow window's edge
+        int enabled = w32_menu_item_enabled(item);
         int open = w32_menu_owner == index && w32_menu_bar_pos == i &&
                    w32_menu_depth > 0;
         int hover = w32_menu_hover_bar_window == index &&
                     w32_menu_hover_bar_pos == i;
         if (w32_menu_owner == index && w32_menu_kbd_bar == i)
             hover = 1;
-        if ((open || hover) && w32_menu_item_enabled(item)) {
-            w32_fill_rect(c, x, y + 1, iw, ih - 2,
+        int selected = open || hover || (item->flags & W32_MF_HILITE);
+        if (selected && !(item->flags & W32_MF_OWNERDRAW)) {
+            w32_fill_rect(&clipped, x, y + 1, iw, ih - 2,
                           w32_rgb(204, 232, 255));
-            w32_frame_rect(c, x, y + 1, iw, ih - 2,
+            w32_frame_rect(&clipped, x, y + 1, iw, ih - 2,
                            w32_rgb(153, 209, 255));
         }
-        w32_u32 color = w32_menu_item_enabled(item)
-                            ? w32_rgb(0, 0, 0)
-                            : w32_rgb(141, 141, 141);
-        w32_menu_draw_label(c, x + W32_MENU_PAD,
-                            y + (ih - W32_MENU_FONT_H) / 2 - 1,
-                            item->text, '\t', color);
+        w32_u32 color = enabled ? w32_rgb(0, 0, 0)
+                                : w32_rgb(141, 141, 141);
+        if (item->flags & W32_MF_SEPARATOR) {
+            w32_fill_rect(&clipped, x + iw / 2, y + 4, 1, ih - 8,
+                          w32_rgb(214, 214, 214));
+            continue;
+        }
+        if (item->flags & W32_MF_OWNERDRAW) {
+            w32_menu_draw_ownerdraw(&clipped, item, x, y, iw, ih,
+                                    selected);
+            continue;
+        }
+        int tx = x + W32_MENU_PAD;
+        if (item->has_icon) {
+            w32_menu_draw_icon(&clipped, item->icon, x + 4,
+                               y + (ih - W32_MENU_ICON) / 2,
+                               W32_MENU_ICON, W32_MENU_ICON, enabled);
+            tx += 20;
+        } else if (item->bitmap) {
+            w32_menu_draw_system_bitmap(&clipped, item->bitmap, x + 4,
+                                        y + (ih - W32_MENU_ICON) / 2,
+                                        color);
+            tx += 20;
+        }
+        int ty = y + (ih - W32_MENU_FONT_H) / 2 - 1;
+        w32_menu_draw_label(&clipped, tx, ty, item->text, '\t', color,
+                            1);
+        if (item->flags & W32_MFS_DEFAULT)
+            w32_menu_draw_label(&clipped, tx + 1, ty, item->text, '\t',
+                                color, 1);
     }
 }
 // Open popups, composited above every window and the taskbar.
@@ -1104,62 +1428,81 @@ static void w32_draw_menu_popups(void) {
     struct W32Canvas c = w32_frame_canvas();
     for (int level = 0; level < w32_menu_depth; ++level) {
         struct W32MenuLevel* lv = &w32_menu_levels[level];
+        if (lv->menu < 0 || !w32_menus[lv->menu].used) continue;
+        int gutter = w32_menu_gutter(lv->menu);
+        w32_u32 bg = w32_rgb(255, 255, 255);
+        int has_bg = w32_menu_bg_color(lv->menu, &bg);
         w32_fill_rect(&c, lv->x + 4, lv->y + 4, lv->w, lv->h,
                       w32_rgba(0, 0, 0, 70)); // drop shadow
-        w32_fill_rect(&c, lv->x, lv->y, lv->w, lv->h,
-                      w32_rgb(255, 255, 255));
-        // Left gutter strip, as in Windows 7 menus.
-        w32_fill_rect(&c, lv->x + 2, lv->y + 2, W32_MENU_GUTTER - 4,
-                      lv->h - 4, w32_rgb(241, 241, 241));
+        w32_fill_rect(&c, lv->x, lv->y, lv->w, lv->h, bg);
+        if (!has_bg && gutter > 10) {
+            // Left gutter strip, as in Windows 7 menus.
+            w32_fill_rect(&c, lv->x + 2, lv->y + 2, gutter - 4,
+                          lv->h - 4, w32_rgb(241, 241, 241));
+        }
         w32_frame_rect(&c, lv->x, lv->y, lv->w, lv->h,
                        w32_rgb(151, 151, 151));
         int count = w32_menu_item_count(lv->menu);
         for (int i = 0; i < count; ++i) {
+            if (level >= w32_menu_depth) break; // closed mid-draw
             int at = w32_menu_item_at(lv->menu, i);
             if (at < 0) continue;
             struct W32MenuItem* item = &w32_menu_items[at];
             int x, y, w, h;
             if (!w32_menu_level_item_rect(level, i, &x, &y, &w, &h))
                 continue;
-            if (item->flags & W32_MF_SEPARATOR) {
-                w32_fill_rect(&c, x + W32_MENU_GUTTER, y + h / 2,
-                              w - W32_MENU_GUTTER - 4, 1,
+            int enabled = w32_menu_item_enabled(item);
+            int hover = lv->hover == i;
+            int selected = hover || (item->flags & W32_MF_HILITE);
+            if (item->flags & W32_MF_SEPARATOR &&
+                !(item->flags & W32_MF_OWNERDRAW)) {
+                w32_fill_rect(&c, x + gutter, y + h / 2,
+                              w - gutter - 4, 1,
                               w32_rgb(214, 214, 214));
                 continue;
             }
-            int enabled = w32_menu_item_enabled(item);
-            if (lv->hover == i && enabled) {
+            if (selected && !(item->flags & W32_MF_OWNERDRAW)) {
+                // Keyboard selection can land on a disabled item;
+                // it still shows the highlight, with grey text.
                 w32_fill_rect(&c, x, y, w, h, w32_rgb(204, 232, 255));
                 w32_frame_rect(&c, x, y, w, h, w32_rgb(153, 209, 255));
             }
             w32_u32 color = enabled ? w32_rgb(0, 0, 0)
                                     : w32_rgb(141, 141, 141);
-            if (item->has_icon) {
-                // 16x16 copy of hbmpItem / the MF_BITMAP bitmap,
-                // stored as COLORREF pixels when the item was set.
-                int ix = x + (W32_MENU_GUTTER - W32_MENU_ICON) / 2;
-                int iy = y + (h - W32_MENU_ICON) / 2;
-                for (int py = 0; py < W32_MENU_ICON; ++py)
-                    for (int px = 0; px < W32_MENU_ICON; ++px) {
-                        w32_u32 p =
-                            item->icon[py * W32_MENU_ICON + px];
-                        if ((p >> 24) == 0) continue;
-                        w32_canvas_put(
-                            &c, ix + px, iy + py,
-                            w32_rgb((int)(p & 0xFF),
-                                    (int)((p >> 8) & 0xFF),
-                                    (int)((p >> 16) & 0xFF)));
-                    }
-            } else if (item->flags & W32_MF_CHECKED) {
+            if (item->flags & W32_MF_OWNERDRAW) {
+                w32_menu_draw_ownerdraw(&c, item, x, y, w, h,
+                                        selected);
+                continue;
+            }
+            // Check column and (without MNS_CHECKORBMP) a separate
+            // hbmpItem column beside it.
+            int check_x = x + (W32_MENU_GUTTER - W32_MENU_ICON) / 2;
+            int icon_x = check_x;
+            if (gutter > W32_MENU_GUTTER) icon_x = x + W32_MENU_GUTTER + 3;
+            int checked = (item->flags & W32_MF_CHECKED) != 0;
+            int no_check =
+                (w32_menus[lv->menu].style & W32_MNS_NOCHECK) != 0;
+            if (!no_check && checked && !item->bmp_checked &&
+                enabled && !selected) {
                 // Windows 7 style: highlighted box in the gutter.
-                if (enabled && lv->hover != i) {
-                    w32_fill_rect(&c, x + 3, y + 2,
-                                  W32_MENU_GUTTER - 6, h - 4,
-                                  w32_rgb(204, 232, 255));
-                    w32_frame_rect(&c, x + 3, y + 2,
-                                   W32_MENU_GUTTER - 6, h - 4,
-                                   w32_rgb(153, 209, 255));
-                }
+                w32_fill_rect(&c, x + 3, y + 2, W32_MENU_GUTTER - 6,
+                              h - 4, w32_rgb(204, 232, 255));
+                w32_frame_rect(&c, x + 3, y + 2, W32_MENU_GUTTER - 6,
+                               h - 4, w32_rgb(153, 209, 255));
+            }
+            if (!no_check && checked && item->has_check_icon) {
+                w32_menu_draw_icon(&c, item->check_icon, check_x,
+                                   y + (h - W32_MENU_ICON) / 2,
+                                   W32_MENU_ICON, W32_MENU_ICON,
+                                   enabled);
+            } else if (!no_check && !checked &&
+                       item->has_uncheck_icon) {
+                w32_menu_draw_icon(&c, item->uncheck_icon, check_x,
+                                   y + (h - W32_MENU_ICON) / 2,
+                                   W32_MENU_ICON, W32_MENU_ICON,
+                                   enabled);
+            } else if (!no_check && checked &&
+                       !(gutter == W32_MENU_GUTTER && item->bitmap)) {
                 if (item->flags & W32_MFT_RADIOCHECK) {
                     int cx = x + W32_MENU_GUTTER / 2, cy = y + h / 2;
                     for (int dy = -4; dy <= 4; ++dy)
@@ -1174,49 +1517,92 @@ static void w32_draw_menu_popups(void) {
                              color, 2);
                 }
             }
+            if (item->flags & W32_MF_BITMAP) {
+                // The bitmap is the item: no label, sized from the
+                // original bitmap (the 16x16 copy is scaled up).
+                int bw = item->icon_w > 0 ? item->icon_w : W32_MENU_ICON;
+                int bh = item->icon_h > 0 ? item->icon_h : W32_MENU_ICON;
+                if (bw > w - gutter - 8) bw = w - gutter - 8;
+                if (bh > h - 4) bh = h - 4;
+                if (item->has_icon)
+                    w32_menu_draw_icon(&c, item->icon, x + gutter + 4,
+                                       y + (h - bh) / 2, bw, bh,
+                                       enabled);
+                else if (item->bitmap)
+                    w32_menu_draw_system_bitmap(&c, item->bitmap,
+                                                x + gutter + 4,
+                                                y + (h - W32_MENU_ICON) / 2,
+                                                color);
+                continue;
+            }
+            if (item->has_icon) {
+                w32_menu_draw_icon(&c, item->icon, icon_x,
+                                   y + (h - W32_MENU_ICON) / 2,
+                                   W32_MENU_ICON, W32_MENU_ICON,
+                                   enabled);
+            } else if (item->bitmap) {
+                w32_menu_draw_system_bitmap(&c, item->bitmap, icon_x,
+                                            y + (h - W32_MENU_ICON) / 2,
+                                            color);
+            }
             int ty = y + (h - W32_MENU_FONT_H) / 2 - 1;
-            int label_max = w - W32_MENU_GUTTER - 24;
-            const char* sc0 = w32_menu_shortcut(item->text);
-            if (sc0)
-                label_max -= 24 + w32_menu_label_width(sc0, '\0');
+            const char* shortcut = w32_menu_shortcut(item->text);
+            int arrow_w = item->submenu >= 0 ? 16 : 0;
+            int shortcut_w =
+                shortcut ? w32_menu_label_width(shortcut, '\0') : 0;
+            int label_max = w - gutter - 24 - arrow_w;
+            if (shortcut) label_max -= 24 + shortcut_w;
+            const char* label = item->text;
+            char clipped[W32_MENU_TEXT_CAP + 8];
             if (w32_menu_label_width(item->text, '\t') > label_max &&
                 label_max > 24) {
-                // Ellipsize: draw what fits, then "...".
-                char clipped[64];
+                // Ellipsize whole characters, keeping '&' markers
+                // with their character and never splitting a
+                // multibyte sequence.
                 int used = 0, ci = 0;
-                for (int k = 0; item->text[k] && item->text[k] != '\t' &&
-                                ci + 4 < (int)sizeof(clipped);
-                     ++k) {
-                    int adv = sagami_font_char_advance(
-                                  (unsigned char)item->text[k]) *
+                int avail = w32_strlen(item->text);
+                for (int k = 0; item->text[k] && item->text[k] != '\t';) {
+                    int marker = item->text[k] == '&' &&
+                                 item->text[k + 1] &&
+                                 item->text[k + 1] != '\t';
+                    int at_ch = marker ? k + 1 : k;
+                    int len = w32_text_char_len(item->text, at_ch,
+                                                avail - at_ch);
+                    unsigned char ch =
+                        len == 1 ? (unsigned char)item->text[at_ch]
+                                 : '?';
+                    int adv = sagami_font_char_advance(ch) *
                               W32_MENU_FONT_H / 17;
-                    if (item->text[k] != '&' &&
-                        used + adv > label_max - 18)
+                    if (used + adv > label_max - 18) break;
+                    if (ci + (marker ? 1 : 0) + len + 4 >=
+                        (int)sizeof(clipped))
                         break;
-                    if (item->text[k] != '&') used += adv;
-                    clipped[ci++] = item->text[k];
+                    if (marker) clipped[ci++] = '&';
+                    for (int m = 0; m < len; ++m)
+                        clipped[ci++] = item->text[at_ch + m];
+                    used += adv;
+                    k = at_ch + len;
                 }
                 clipped[ci++] = '.';
                 clipped[ci++] = '.';
                 clipped[ci++] = '.';
                 clipped[ci] = '\0';
-                w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
-                                    clipped, '\0', color);
-                if (item->flags & W32_MFS_DEFAULT)
-                    w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 5,
-                                        ty, clipped, '\0', color);
-            } else {
-                w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
-                                    item->text, '\t', color);
-                if (item->flags & W32_MFS_DEFAULT)
-                    w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 5,
-                                        ty, item->text, '\t', color);
+                label = clipped;
             }
-            const char* shortcut = w32_menu_shortcut(item->text);
+            w32_menu_draw_label(&c, x + gutter + 4, ty, label,
+                                label == clipped ? '\0' : '\t', color,
+                                1);
+            if (item->flags & W32_MFS_DEFAULT) // bold by overdraw
+                w32_menu_draw_label(&c, x + gutter + 5, ty, label,
+                                    label == clipped ? '\0' : '\t',
+                                    color, 1);
             if (shortcut) {
-                int sw = w32_menu_label_width(shortcut, '\0');
-                w32_menu_draw_label(&c, x + w - 20 - sw, ty, shortcut,
-                                    '\0', color);
+                int sx = x + w - 12 - arrow_w - shortcut_w;
+                w32_menu_draw_label(&c, sx, ty, shortcut, '\0', color,
+                                    0);
+                if (item->flags & W32_MFS_DEFAULT)
+                    w32_menu_draw_label(&c, sx + 1, ty, shortcut, '\0',
+                                        color, 0);
             }
             if (item->submenu >= 0) {
                 int ax = x + w - 12, ay = y + h / 2;

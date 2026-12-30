@@ -99,7 +99,9 @@ static W32_API int w32_IsCharAlphaNumericA(char ch) {
 
 // Menus: a real menu bar under the caption plus popups, drawn and
 // hit-tested in win32_render.h / win32_api.h. Selection posts
-// WM_COMMAND with the item id, like Windows.
+// WM_COMMAND with the item id, like Windows. Every mutation goes
+// through w32_menu_refresh_open so an open popup, the menu bar
+// height and the frame size stay consistent with the item table.
 static int w32_menu_new(int is_popup) {
     for (int i = 0; i < W32_MAX_MENUS; ++i) {
         if (!w32_menus[i].used) {
@@ -109,6 +111,7 @@ static int w32_menu_new(int is_popup) {
             w32_menus[i].bg_brush = (void*)0;
             w32_menus[i].help_id = 0;
             w32_menus[i].menu_data = 0;
+            w32_menus[i].max_height = 0;
             return i;
         }
     }
@@ -125,34 +128,342 @@ static W32_API void* w32_CreatePopupMenu(void) {
 static W32_API int w32_IsMenu(void* menu) {
     return w32_menu_index_of(menu) >= 0;
 }
-// Copy a GDI bitmap into the item's 16x16 icon (nearest-neighbour),
-// so menu rendering never dereferences a possibly-deleted bitmap.
-static void w32_menu_set_icon(struct W32MenuItem* item, void* bitmap) {
-    item->bitmap = bitmap;
-    item->has_icon = 0;
+// Is `target` this menu or one of its submenus (cycle guard)?
+static int w32_menu_contains(int menu, int target, int depth) {
+    if (menu < 0 || depth > W32_MENU_MAX_DEPTH) return 0;
+    if (menu == target) return 1;
+    int count = w32_menu_item_count(menu);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(menu, i);
+        if (at >= 0 && w32_menu_items[at].submenu >= 0 &&
+            w32_menu_contains(w32_menu_items[at].submenu, target,
+                              depth + 1))
+            return 1;
+    }
+    return 0;
+}
+// Window that receives owner-draw messages for an item: the open
+// menu's owner, else the top-level whose menu tree holds it.
+static int w32_menu_owner_for(struct W32MenuItem* item) {
+    if (w32_menu_owner >= 0 && w32_win(w32_menu_owner))
+        return w32_menu_owner;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (!win || win->parent >= 0) continue;
+        int menu = w32_menu_index_of(win->menu);
+        if (menu >= 0 && w32_menu_contains(menu, item->menu, 0))
+            return i;
+    }
+    return -1;
+}
+// Reconcile the open popup chain and menu bars after a mutation:
+// drop levels whose menu vanished or was detached from its
+// parent, resize levels to the new contents, clamp hover/bar
+// positions, and tell windows whose bar appeared or disappeared
+// their new client size.
+static void w32_menu_refresh_open(void) {
+    for (int level = 0; level < w32_menu_depth; ++level) {
+        struct W32MenuLevel* lv = &w32_menu_levels[level];
+        int alive = lv->menu >= 0 && w32_menus[lv->menu].used;
+        if (alive && level > 0) {
+            int parent = w32_menu_levels[level - 1].menu;
+            alive = 0;
+            int count = w32_menu_item_count(parent);
+            for (int i = 0; i < count && !alive; ++i) {
+                int at = w32_menu_item_at(parent, i);
+                alive = at >= 0 &&
+                        w32_menu_items[at].submenu == lv->menu;
+            }
+        }
+        if (alive && level == 0 && !w32_menu_track &&
+            w32_menu_bar_pos >= 0) {
+            struct W32Window* win = w32_win(w32_menu_owner);
+            int menu = win ? w32_menu_index_of(win->menu) : -1;
+            int at = menu >= 0
+                         ? w32_menu_item_at(menu, w32_menu_bar_pos)
+                         : -1;
+            alive = at >= 0 && w32_menu_items[at].submenu == lv->menu;
+        }
+        if (!alive) {
+            w32_menu_depth = level;
+            if (level == 0) w32_menu_bar_pos = -1;
+            break;
+        }
+        w32_menu_popup_size(lv->menu, &lv->w, &lv->h);
+        if (w32_frame_open) {
+            if (lv->x + lv->w > (int)w32_frame.width)
+                lv->x = (int)w32_frame.width - lv->w;
+            if (lv->y + lv->h > (int)w32_frame.height)
+                lv->y = (int)w32_frame.height - lv->h;
+        }
+        if (lv->x < 0) lv->x = 0;
+        if (lv->y < 0) lv->y = 0;
+        int count = w32_menu_item_count(lv->menu);
+        if (lv->hover >= count) lv->hover = count - 1;
+        if (lv->hover >= 0) {
+            int at = w32_menu_item_at(lv->menu, lv->hover);
+            if (at < 0 ||
+                !w32_menu_item_visible(&w32_menu_items[at]))
+                lv->hover = -1;
+        }
+    }
+    struct W32Window* owner = w32_win(w32_menu_owner);
+    if (owner) {
+        int menu = w32_menu_index_of(owner->menu);
+        int count = menu >= 0 ? w32_menu_item_count(menu) : 0;
+        if (w32_menu_bar_pos >= count) w32_menu_bar_pos = -1;
+        if (w32_menu_kbd_bar >= count) w32_menu_kbd_bar = -1;
+    }
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (!win || win->parent >= 0) continue;
+        int h = w32_menu_bar_height(win);
+        if (h == win->menu_bar_h) continue;
+        win->menu_bar_h = h;
+        if (!win->minimized && win->visible) {
+            int cw, ch;
+            w32_client_size(win, &cw, &ch);
+            w32_send(i, WM_SIZE, win->maximized ? 2 : 0,
+                     (w32_i64)(((ch & 0xFFFF) << 16) | (cw & 0xFFFF)));
+        }
+    }
+    w32_refit_frame();
+    w32_invalidate_all_tops();
+}
+static int w32_menu_bg_color(int menu, w32_u32* color) {
+    if (menu < 0 || !w32_menus[menu].used ||
+        !w32_menus[menu].bg_brush)
+        return 0;
+    int index = w32_gdi_index(w32_menus[menu].bg_brush, W32_GDI_BRUSH);
+    if (index < 0) return 0;
+    *color = w32_colorref(w32_gdi[index].color);
+    return 1;
+}
+// ---- owner-draw ----------------------------------------------------
+// WM_MEASUREITEM / WM_DRAWITEM (ODT_MENU) delivered synchronously
+// to the owner window. Drawing goes into a reused scratch bitmap
+// with rcItem in frame coordinates (the DC origin is offset so
+// drawing at rcItem lands in the bitmap), then blits to the
+// frame: a window DC
+// would clip to the client area, which a popup routinely leaves.
+// The scratch is reused because the heap is a bump allocator;
+// a nested owner-draw (handler triggering a repaint) falls back
+// to the plain highlight instead of corrupting the outer draw.
+#define W32_WM_MEASUREITEM 0x002Cu
+#define W32_WM_DRAWITEM 0x002Bu
+struct W32MeasureItem {
+    w32_u32 ctl_type, ctl_id, item_id, item_width, item_height;
+    w32_u32 pad;
+    w32_u64 item_data;
+};
+struct W32DrawItem {
+    w32_u32 ctl_type, ctl_id, item_id, item_action, item_state;
+    w32_u32 pad;
+    void* hwnd_item; // the HMENU for menu items
+    void* hdc;
+    struct W32Rect rc_item;
+    w32_u64 item_data;
+};
+static void w32_menu_measure_item(struct W32MenuItem* item) {
+    if (!(item->flags & W32_MF_OWNERDRAW) || item->measure_valid)
+        return;
+    item->measure_w = w32_menu_label_width(item->text, '\t') + 24;
+    if (item->measure_w < 92) item->measure_w = 92;
+    item->measure_h = (item->flags & W32_MF_SEPARATOR)
+                          ? W32_MENU_SEP_H
+                          : W32_MENU_ITEM_H;
+    int owner = w32_menu_owner_for(item);
+    if (owner < 0) return; // measured again once an owner exists
+    item->measure_valid = 1; // before sending: no re-entrant measure
+    struct W32MeasureItem measure;
+    measure.ctl_type = 1; // ODT_MENU
+    measure.ctl_id = 0;
+    measure.item_id = (w32_u32)item->id;
+    measure.item_width = (w32_u32)item->measure_w;
+    measure.item_height = (w32_u32)item->measure_h;
+    measure.pad = 0;
+    measure.item_data = item->data;
+    w32_send(owner, W32_WM_MEASUREITEM, 0,
+             (w32_i64)(unsigned long)&measure);
+    if (measure.item_width >= 8 && measure.item_width <= 1024)
+        item->measure_w = (int)measure.item_width;
+    if (measure.item_height >= 8 && measure.item_height <= 256)
+        item->measure_h = (int)measure.item_height;
+}
+static void* w32_menu_scratch_dc;
+static void* w32_menu_scratch_bmp;
+static int w32_menu_scratch_w, w32_menu_scratch_h;
+static int w32_menu_drawing_ownerdraw;
+static void w32_menu_draw_ownerdraw(struct W32Canvas* c,
+                                    struct W32MenuItem* item, int x,
+                                    int y, int w, int h,
+                                    int selected) {
+    w32_menu_measure_item(item);
+    w32_u32 bg = selected ? w32_rgb(204, 232, 255)
+                          : w32_rgb(255, 255, 255);
+    int owner = w32_menu_owner_for(item);
+    if (owner < 0 || w32_menu_drawing_ownerdraw || w <= 0 || h <= 0) {
+        w32_fill_rect(c, x, y, w, h, bg);
+        return;
+    }
+    if (w > 1280) w = 1280;
+    if (h > 256) h = 256;
+    if (!w32_menu_scratch_dc)
+        w32_menu_scratch_dc = w32_CreateCompatibleDC((void*)0);
+    struct W32DC* dc = w32_dc_of(w32_menu_scratch_dc);
+    if (!dc) {
+        w32_fill_rect(c, x, y, w, h, bg);
+        return;
+    }
+    if (w > w32_menu_scratch_w || h > w32_menu_scratch_h) {
+        int nw = w > w32_menu_scratch_w ? w : w32_menu_scratch_w;
+        int nh = h > w32_menu_scratch_h ? h : w32_menu_scratch_h;
+        void* bmp = w32_CreateBitmap(nw, nh, 1, 32, (const void*)0);
+        if (!bmp) {
+            w32_fill_rect(c, x, y, w, h, bg);
+            return;
+        }
+        w32_SelectObject(w32_menu_scratch_dc, bmp);
+        if (w32_menu_scratch_bmp)
+            w32_DeleteObject(w32_menu_scratch_bmp);
+        w32_menu_scratch_bmp = bmp;
+        w32_menu_scratch_w = nw;
+        w32_menu_scratch_h = nh;
+    }
+    int bmp_index = w32_gdi_index(w32_menu_scratch_bmp, W32_GDI_BITMAP);
+    if (bmp_index < 0 || !w32_gdi[bmp_index].pixels) return;
+    // Reset the DC to menu defaults each time; whatever the
+    // handler selects into it does not leak into the next item.
+    dc->window_index = -1;
+    dc->origin_x = -x;
+    dc->origin_y = -y;
+    dc->text_color = 0;
+    dc->bk_color = 0x00FFFFFF;
+    dc->bk_mode = 1; // TRANSPARENT: text over the highlight
+    dc->brush = -1;
+    dc->pen = -1;
+    dc->font = -1;
+    dc->bitmap = bmp_index;
+    dc->cur_x = 0;
+    dc->cur_y = 0;
+    dc->clip_x0 = -10000;
+    dc->clip_y0 = -10000;
+    dc->clip_x1 = 10000;
+    dc->clip_y1 = 10000;
+    w32_u32* pixels = w32_gdi[bmp_index].pixels;
+    int stride = w32_gdi[bmp_index].width;
+    for (int j = 0; j < h; ++j)
+        for (int i = 0; i < w; ++i) pixels[j * stride + i] = bg;
+    struct W32DrawItem draw;
+    draw.ctl_type = 1; // ODT_MENU
+    draw.ctl_id = 0;
+    draw.item_id = (w32_u32)item->id;
+    draw.item_action = 1; // ODA_DRAWENTIRE (every repaint is entire)
+    draw.item_state = 0;
+    if (selected) draw.item_state |= 0x0001 | 0x0040; // SELECTED|HOTLIGHT
+    if (item->flags & W32_MF_GRAYED) draw.item_state |= 0x0002;
+    if (item->flags & W32_MF_DISABLED) draw.item_state |= 0x0004;
+    if (item->flags & W32_MF_CHECKED) draw.item_state |= 0x0008;
+    if (selected) draw.item_state |= 0x0010; // ODS_FOCUS
+    if (item->flags & W32_MFS_DEFAULT) draw.item_state |= 0x0020;
+    draw.pad = 0;
+    draw.hwnd_item = w32_hmenu_of(item->menu);
+    draw.hdc = w32_menu_scratch_dc;
+    draw.rc_item.left = x;
+    draw.rc_item.top = y;
+    draw.rc_item.right = x + w;
+    draw.rc_item.bottom = y + h;
+    draw.item_data = item->data;
+    w32_menu_drawing_ownerdraw = 1;
+    w32_send(owner, W32_WM_DRAWITEM, 0,
+             (w32_i64)(unsigned long)&draw);
+    w32_menu_drawing_ownerdraw = 0;
+    // The handler may have selected another bitmap; the pixels it
+    // was given are still the scratch ones.
+    for (int j = 0; j < h; ++j)
+        for (int i = 0; i < w; ++i)
+            w32_canvas_put(c, x + i, y + j, pixels[j * stride + i]);
+}
+// Copy a GDI bitmap into a 16x16 menu icon (nearest-neighbour),
+// so rendering never dereferences a possibly-deleted bitmap.
+// GDI bitmap pixels and frame pixels share the 0xAARRGGBB
+// format, so the copy is verbatim, alpha included.
+static void w32_menu_copy_bitmap(void* bitmap, w32_u32* dst, int* has,
+                                 int* orig_w, int* orig_h) {
+    *has = 0;
+    if (orig_w) *orig_w = 0;
+    if (orig_h) *orig_h = 0;
     int index = w32_gdi_index(bitmap, W32_GDI_BITMAP);
     if (index < 0) return;
     struct W32GdiObject* bmp = &w32_gdi[index];
     if (!bmp->pixels || bmp->width <= 0 || bmp->height <= 0) return;
+    if (orig_w) *orig_w = bmp->width;
+    if (orig_h) *orig_h = bmp->height;
     for (int y = 0; y < W32_MENU_ICON; ++y)
         for (int x = 0; x < W32_MENU_ICON; ++x) {
             int sx = x * bmp->width / W32_MENU_ICON;
             int sy = y * bmp->height / W32_MENU_ICON;
-            item->icon[y * W32_MENU_ICON + x] =
-                bmp->pixels[sy * bmp->width + sx] | 0xFF000000u;
+            dst[y * W32_MENU_ICON + x] =
+                bmp->pixels[sy * bmp->width + sx];
         }
-    item->has_icon = 1;
+    *has = 1;
 }
-// Insert at position `pos` (-1 = append). Bitmap/owner-draw items
-// have no text pointer, so they get an empty label.
+static void w32_menu_set_icon(struct W32MenuItem* item, void* bitmap) {
+    item->bitmap = bitmap;
+    w32_menu_copy_bitmap(bitmap, item->icon, &item->has_icon,
+                         &item->icon_w, &item->icon_h);
+}
+static void w32_menu_set_check_icons(struct W32MenuItem* item,
+                                     void* checked, void* unchecked) {
+    item->bmp_checked = checked;
+    item->bmp_unchecked = unchecked;
+    w32_menu_copy_bitmap(checked, item->check_icon,
+                         &item->has_check_icon, (int*)0, (int*)0);
+    w32_menu_copy_bitmap(unchecked, item->uncheck_icon,
+                         &item->has_uncheck_icon, (int*)0, (int*)0);
+}
+static void w32_menu_clear_item(struct W32MenuItem* item) {
+    item->used = 0;
+    item->menu = -1;
+    item->seq = 0;
+    item->submenu = -1;
+    item->flags = 0;
+    item->id = 0;
+    item->data = 0;
+    item->bitmap = (void*)0;
+    item->bmp_checked = (void*)0;
+    item->bmp_unchecked = (void*)0;
+    item->has_icon = 0;
+    item->has_check_icon = 0;
+    item->has_uncheck_icon = 0;
+    item->icon_w = 0;
+    item->icon_h = 0;
+    item->measure_w = 0;
+    item->measure_h = 0;
+    item->measure_valid = 0;
+    item->text[0] = '\0';
+}
+// Insert at position `pos` (-1 = append). For MF_BITMAP the id
+// argument is the HBITMAP; for MF_OWNERDRAW the text argument is
+// the item data value, not a string pointer.
 static int w32_menu_insert(int menu, int pos, w32_u32 flags,
                            w32_u64 id, const char* text) {
     if (menu < 0) return 0;
+    flags &= ~W32_MF_BYPOSITION;
+    int submenu = -1;
+    if (flags & W32_MF_POPUP) {
+        submenu = w32_menu_index_of((void*)(unsigned long)id);
+        if (submenu < 0 || w32_menu_contains(submenu, menu, 0))
+            return 0; // bad handle, or the menu would contain itself
+    }
     int count = w32_menu_item_count(menu);
     if (pos < 0 || pos > count) pos = count;
     int slot = -1;
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
-        if (!w32_menu_items[i].used) slot = i;
+        if (!w32_menu_items[i].used) {
+            slot = i;
+            break;
+        }
     if (slot < 0) return 0;
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
         struct W32MenuItem* item = &w32_menu_items[i];
@@ -160,25 +471,22 @@ static int w32_menu_insert(int menu, int pos, w32_u32 flags,
             ++item->seq;
     }
     struct W32MenuItem* item = &w32_menu_items[slot];
+    w32_menu_clear_item(item);
     item->used = 1;
     item->menu = menu;
     item->seq = pos;
     item->flags = flags;
-    item->submenu = (flags & W32_MF_POPUP)
-                        ? w32_menu_index_of((void*)(unsigned long)id)
-                        : -1;
-    item->id = item->submenu >= 0 ? 0 : id;
-    item->data = 0;
-    item->bitmap = (void*)0;
-    item->has_icon = 0;
+    item->submenu = submenu;
+    item->id = submenu >= 0 ? 0 : id;
     if (flags & W32_MF_BITMAP) {
-        // MF_BITMAP: the id argument is the HBITMAP itself.
         w32_menu_set_icon(item, (void*)(unsigned long)id);
         item->id = 0;
+    } else if (flags & W32_MF_OWNERDRAW) {
+        item->data = (w32_u64)(unsigned long)text;
+    } else if (!(flags & W32_MF_SEPARATOR)) {
+        w32_copy_str(item->text, sizeof(item->text), text ? text : "");
     }
-    if (flags & 0x0104u) text = ""; // MF_BITMAP | MF_OWNERDRAW
-    w32_copy_str(item->text, sizeof(item->text), text ? text : "");
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return 1;
 }
 static W32_API int w32_AppendMenuA(void* menu, w32_u32 flags,
@@ -188,7 +496,9 @@ static W32_API int w32_AppendMenuA(void* menu, w32_u32 flags,
 static W32_API int w32_AppendMenuW(void* menu, w32_u32 flags,
                                    w32_u64 id,
                                    const unsigned short* text) {
-    char narrow[64];
+    if (flags & (W32_MF_BITMAP | W32_MF_OWNERDRAW))
+        return w32_AppendMenuA(menu, flags, id, (const char*)text);
+    char narrow[W32_MENU_TEXT_CAP];
     w32_copy_wstr(narrow, sizeof(narrow), text);
     return w32_AppendMenuA(menu, flags, id, narrow);
 }
@@ -198,11 +508,16 @@ static W32_API int w32_InsertMenuA(void* menu, w32_u32 position,
     int index = w32_menu_index_of(menu);
     int pos = (flags & W32_MF_BYPOSITION) ? (int)position : -1;
     if (!(flags & W32_MF_BYPOSITION) && index >= 0) {
-        // Insert before the item with this command id.
+        // Insert before the first item with this command id;
+        // append when there is none, as Windows does.
         int count = w32_menu_item_count(index);
         for (int i = 0; i < count; ++i) {
             int at = w32_menu_item_at(index, i);
-            if (at >= 0 && w32_menu_items[at].id == position) pos = i;
+            if (at >= 0 && w32_menu_items[at].submenu < 0 &&
+                w32_menu_items[at].id == position) {
+                pos = i;
+                break;
+            }
         }
     }
     return w32_menu_insert(index, pos, flags, id, text);
@@ -210,15 +525,17 @@ static W32_API int w32_InsertMenuA(void* menu, w32_u32 position,
 static W32_API int w32_InsertMenuW(void* menu, w32_u32 position,
                                    w32_u32 flags, w32_u64 id,
                                    const unsigned short* text) {
-    char narrow[64];
+    if (flags & (W32_MF_BITMAP | W32_MF_OWNERDRAW))
+        return w32_InsertMenuA(menu, position, flags, id,
+                               (const char*)text);
+    char narrow[W32_MENU_TEXT_CAP];
     w32_copy_wstr(narrow, sizeof(narrow), text);
     return w32_InsertMenuA(menu, position, flags, id, narrow);
 }
 // Find an item by position (MF_BYPOSITION) or command id, searching
 // submenus for the latter. Returns the item table index or -1.
-static int w32_menu_find(int menu, w32_u32 id, w32_u32 flags) {
-    if (menu < 0) return -1;
-    if (flags & W32_MF_BYPOSITION) return w32_menu_item_at(menu, (int)id);
+static int w32_menu_find_in(int menu, w32_u32 id, int depth) {
+    if (menu < 0 || depth > W32_MENU_MAX_DEPTH) return -1;
     int count = w32_menu_item_count(menu);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(menu, i);
@@ -226,11 +543,16 @@ static int w32_menu_find(int menu, w32_u32 id, w32_u32 flags) {
         struct W32MenuItem* item = &w32_menu_items[at];
         if (item->submenu < 0 && item->id == id) return at;
         if (item->submenu >= 0) {
-            int found = w32_menu_find(item->submenu, id, flags);
+            int found = w32_menu_find_in(item->submenu, id, depth + 1);
             if (found >= 0) return found;
         }
     }
     return -1;
+}
+static int w32_menu_find(int menu, w32_u32 id, w32_u32 flags) {
+    if (menu < 0) return -1;
+    if (flags & W32_MF_BYPOSITION) return w32_menu_item_at(menu, (int)id);
+    return w32_menu_find_in(menu, id, 0);
 }
 static int w32_menu_remove_at(int at, int destroy_submenu);
 static W32_API int w32_DeleteMenu(void* menu, w32_u32 position,
@@ -250,36 +572,69 @@ static W32_API int w32_ModifyMenuA(void* menu, w32_u32 position,
     int at = w32_menu_find(index, position, flags);
     if (at < 0) return 0;
     struct W32MenuItem* item = &w32_menu_items[at];
-    item->flags = flags & ~W32_MF_BYPOSITION;
-    item->submenu = (flags & W32_MF_POPUP)
-                        ? w32_menu_index_of((void*)(unsigned long)id)
-                        : -1;
-    item->id = item->submenu >= 0 ? 0 : id;
-    if (!(flags & 0x0104u))
-        w32_copy_str(item->text, sizeof(item->text), text ? text : "");
-    w32_invalidate_all_tops();
+    flags &= ~W32_MF_BYPOSITION;
+    int submenu = -1;
+    if (flags & W32_MF_POPUP) {
+        submenu = w32_menu_index_of((void*)(unsigned long)id);
+        if (submenu < 0 ||
+            w32_menu_contains(submenu, item->menu, 0))
+            return 0; // validate before changing anything
+    }
+    // The hidden extension flag is not part of ModifyMenu flags.
+    item->flags = flags | (item->flags & W32_MENU_HIDDEN);
+    item->submenu = submenu;
+    item->id = submenu >= 0 ? 0 : id;
+    item->measure_valid = 0;
+    if (flags & W32_MF_BITMAP) {
+        w32_menu_set_icon(item, (void*)(unsigned long)id);
+        item->id = 0;
+        item->text[0] = '\0';
+    } else if (flags & W32_MF_OWNERDRAW) {
+        item->data = (w32_u64)(unsigned long)text;
+        item->bitmap = (void*)0;
+        item->has_icon = 0;
+        item->text[0] = '\0';
+    } else {
+        item->bitmap = (void*)0;
+        item->has_icon = 0;
+        item->icon_w = 0;
+        item->icon_h = 0;
+        w32_copy_str(item->text, sizeof(item->text),
+                     (flags & W32_MF_SEPARATOR) || !text ? "" : text);
+    }
+    w32_menu_refresh_open();
     return 1;
 }
 static W32_API int w32_ModifyMenuW(void* menu, w32_u32 position,
                                    w32_u32 flags, w32_u64 id,
                                    const unsigned short* text) {
-    char narrow[64];
+    if (flags & (W32_MF_BITMAP | W32_MF_OWNERDRAW))
+        return w32_ModifyMenuA(menu, position, flags, id,
+                               (const char*)text);
+    char narrow[W32_MENU_TEXT_CAP];
     w32_copy_wstr(narrow, sizeof(narrow), text);
     return w32_ModifyMenuA(menu, position, flags, id, narrow);
 }
 static void w32_menu_destroy(int menu) {
     if (menu < 0 || !w32_menus[menu].used) return;
+    w32_menus[menu].used = 0;
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
         struct W32MenuItem* item = &w32_menu_items[i];
-        if (item->used && item->menu == menu) {
-            if (item->submenu >= 0) w32_menu_destroy(item->submenu);
+        if (!item->used) continue;
+        if (item->menu == menu) {
+            int submenu = item->submenu;
             item->used = 0;
+            if (submenu >= 0) w32_menu_destroy(submenu);
+        } else if (item->submenu == menu) {
+            // A shared submenu is gone; do not leave a dangling
+            // index that a future menu could reuse.
+            item->submenu = -1;
+            item->flags &= ~W32_MF_POPUP;
         }
     }
-    w32_menus[menu].used = 0;
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (w32_windows[i].used &&
-            w32_menu_index_of(w32_windows[i].menu) == menu)
+            w32_windows[i].menu == w32_hmenu_of(menu))
             w32_windows[i].menu = (void*)0;
     }
     for (int i = 0; i < w32_menu_depth; ++i)
@@ -288,22 +643,22 @@ static void w32_menu_destroy(int menu) {
 static int w32_menu_remove_at(int at, int destroy_submenu) {
     struct W32MenuItem* item = &w32_menu_items[at];
     int menu = item->menu, seq = item->seq;
-    if (destroy_submenu && item->submenu >= 0)
-        w32_menu_destroy(item->submenu);
+    int submenu = item->submenu;
     item->used = 0;
+    if (destroy_submenu && submenu >= 0) w32_menu_destroy(submenu);
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i) {
         struct W32MenuItem* other = &w32_menu_items[i];
         if (other->used && other->menu == menu && other->seq > seq)
             --other->seq;
     }
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return 1;
 }
 static W32_API int w32_DestroyMenu(void* menu) {
     int index = w32_menu_index_of(menu);
     if (index < 0) return 0;
     w32_menu_destroy(index);
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return 1;
 }
 static W32_API int w32_SetMenu(void* hwnd, void* menu) {
@@ -314,7 +669,8 @@ static W32_API int w32_SetMenu(void* hwnd, void* menu) {
     int old_h = w32_menu_bar_height(win);
     if (w32_menu_owner == index) w32_menu_close();
     win->menu = menu;
-    if (w32_menu_bar_height(win) != old_h && !win->minimized) {
+    win->menu_bar_h = w32_menu_bar_height(win);
+    if (win->menu_bar_h != old_h && !win->minimized) {
         int cw, ch;
         w32_client_size(win, &cw, &ch);
         w32_send(index, WM_SIZE, win->maximized ? 2 : 0,
@@ -330,7 +686,7 @@ static W32_API void* w32_GetMenu(void* hwnd) {
 }
 static W32_API int w32_DrawMenuBar(void* hwnd) {
     if (!w32_win(w32_index_of(hwnd))) return 0;
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     w32_present_full();
     return 1;
 }
@@ -353,33 +709,32 @@ static W32_API w32_u32 w32_GetMenuState(void* menu, w32_u32 id,
     int at = w32_menu_find(w32_menu_index_of(menu), id, flags);
     if (at < 0) return 0xFFFFFFFFu;
     struct W32MenuItem* item = &w32_menu_items[at];
-    w32_u32 state = item->flags;
-    if (item->submenu >= 0)
-        state |= (w32_u32)w32_menu_item_count(item->submenu) << 8;
-    return state;
+    if (item->submenu >= 0) {
+        // Popup: low byte is the flags, high byte the item count.
+        return (item->flags & 0xFFu) |
+               ((w32_u32)w32_menu_item_count(item->submenu) << 8);
+    }
+    return item->flags & ~W32_MENU_HIDDEN;
 }
 static W32_API int w32_GetMenuStringA(void* menu, w32_u32 id,
                                       char* text, int max, w32_u32 flags) {
     int at = w32_menu_find(w32_menu_index_of(menu), id, flags);
     if (at < 0) return 0;
     const char* src = w32_menu_items[at].text;
-    if (text && max > 0) w32_copy_str(text, max, src);
-    return w32_strlen(src);
+    if (!text || max <= 0) return w32_strlen(src);
+    w32_copy_str(text, max, src);
+    return w32_strlen(text); // characters actually copied
 }
 static W32_API int w32_GetMenuStringW(void* menu, w32_u32 id,
                                       unsigned short* text, int max,
                                       w32_u32 flags) {
-    char narrow[64];
-    int len = w32_GetMenuStringA(menu, id, narrow, sizeof(narrow), flags);
-    if (text && max > 0) {
-        int i = 0;
-        while (i + 1 < max && narrow[i]) {
-            text[i] = (unsigned char)narrow[i];
-            ++i;
-        }
-        text[i] = 0;
-    }
-    return len;
+    int at = w32_menu_find(w32_menu_index_of(menu), id, flags);
+    if (at < 0) return 0;
+    const char* src = w32_menu_items[at].text;
+    if (!text || max <= 0) return w32_copy_to_wstr((unsigned short*)0, 0,
+                                                   src);
+    w32_copy_to_wstr(text, max, src);
+    return w32_wstrlen(text);
 }
 static W32_API int w32_EnableMenuItem(void* menu, w32_u32 id,
                                       w32_u32 enable) {
@@ -390,7 +745,7 @@ static W32_API int w32_EnableMenuItem(void* menu, w32_u32 id,
                          (W32_MF_GRAYED | W32_MF_DISABLED));
     item->flags &= ~(W32_MF_GRAYED | W32_MF_DISABLED);
     item->flags |= enable & (W32_MF_GRAYED | W32_MF_DISABLED);
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return previous;
 }
 static W32_API int w32_CheckMenuItem(void* menu, w32_u32 id,
@@ -403,7 +758,7 @@ static W32_API int w32_CheckMenuItem(void* menu, w32_u32 id,
         item->flags |= W32_MF_CHECKED;
     else
         item->flags &= ~W32_MF_CHECKED;
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return previous;
 }
 // Modal popup at screen (= frame) coordinates. Without
@@ -440,6 +795,9 @@ static W32_API int w32_TrackPopupMenu(void* menu, w32_u32 flags, int x,
     if (!(flags & 0x0080u)) { // TPM_NONOTIFY
         w32_menu_loop_begin(1);
         w32_menu_notify_popup(index, 0);
+        // The handlers may have rebuilt the popup (the usual
+        // WM_INITMENUPOPUP pattern); size it to what they left.
+        w32_menu_refresh_open();
     }
     w32_refit_frame();
     w32_invalidate_all_tops();
@@ -498,52 +856,71 @@ static int w32_menu_info_ok(const struct W32MenuItemInfo* info) {
     return info && info->cb_size == sizeof(struct W32MenuItemInfo);
 }
 // Apply the masked fields of `info` to `item`. `wide` selects the
-// dwTypeData encoding. Returns 0 on a bad submenu handle.
+// dwTypeData encoding. Validation happens before any field is
+// changed, so a failed call leaves the item untouched.
 static int w32_menu_apply_info(struct W32MenuItem* item,
                                const struct W32MenuItemInfo* info,
                                int wide) {
-    if (info->mask & (W32_MIIM_TYPE | W32_MIIM_FTYPE)) {
-        item->flags = (item->flags & ~(0xFFFFu & ~W32_MF_POPUP)) |
-                      (info->type & 0xFFFFu & ~W32_MF_POPUP);
-    }
-    if (info->mask & W32_MIIM_STATE) {
-        w32_u32 keep = item->flags & ~(W32_MF_GRAYED | W32_MF_DISABLED |
-                                       W32_MF_CHECKED | W32_MF_HILITE |
-                                       W32_MFS_DEFAULT);
-        item->flags = keep | (info->state &
-                              (W32_MF_GRAYED | W32_MF_DISABLED |
-                               W32_MF_CHECKED | W32_MF_HILITE |
-                               W32_MFS_DEFAULT));
-    }
+    int submenu = item->submenu;
     if (info->mask & W32_MIIM_SUBMENU) {
         if (info->submenu) {
-            int sub = w32_menu_index_of(info->submenu);
-            if (sub < 0) return 0;
-            item->submenu = sub;
-            item->flags |= W32_MF_POPUP;
+            submenu = w32_menu_index_of(info->submenu);
+            if (submenu < 0 ||
+                w32_menu_contains(submenu, item->menu, 0))
+                return 0;
         } else {
-            item->submenu = -1;
-            item->flags &= ~W32_MF_POPUP;
+            submenu = -1;
         }
     }
-    if (info->mask & W32_MIIM_ID) item->id = info->id;
-    if (info->mask & W32_MIIM_DATA) item->data = info->item_data;
+    if (info->mask & (W32_MIIM_TYPE | W32_MIIM_FTYPE)) {
+        // fType carries MFT_* type bits only; state, popup and
+        // the hidden extension survive a type change.
+        item->flags = (item->flags & ~W32_MFT_MASK) |
+                      (info->type & W32_MFT_MASK);
+        item->measure_valid = 0;
+    }
+    if (info->mask & W32_MIIM_STATE) {
+        item->flags = (item->flags & ~W32_MFS_MASK) |
+                      (info->state & W32_MFS_MASK);
+    }
+    if (info->mask & W32_MIIM_SUBMENU) {
+        item->submenu = submenu;
+        if (submenu >= 0)
+            item->flags |= W32_MF_POPUP;
+        else
+            item->flags &= ~W32_MF_POPUP;
+    }
+    if (info->mask & W32_MIIM_ID) {
+        item->id = info->id;
+        item->measure_valid = 0;
+    }
+    if (info->mask & W32_MIIM_DATA) {
+        item->data = info->item_data;
+        item->measure_valid = 0;
+    }
     if (info->mask & W32_MIIM_BITMAP)
         w32_menu_set_icon(item, info->bmp_item);
+    if (info->mask & W32_MIIM_CHECKMARKS)
+        w32_menu_set_check_icons(item, info->bmp_checked,
+                                 info->bmp_unchecked);
     if ((info->mask & (W32_MIIM_STRING | W32_MIIM_TYPE)) &&
-        info->type_data && !(item->flags & W32_MF_BITMAP)) {
+        info->type_data &&
+        !(item->flags & (W32_MF_BITMAP | W32_MF_OWNERDRAW |
+                         W32_MF_SEPARATOR))) {
         if (wide)
             w32_copy_wstr(item->text, sizeof(item->text),
                           (const unsigned short*)info->type_data);
         else
             w32_copy_str(item->text, sizeof(item->text),
                          (const char*)info->type_data);
+        item->measure_valid = 0;
     }
     return 1;
 }
-static W32_API int w32_InsertMenuItemA(void* menu, w32_u32 item_pos,
-                                       int by_position,
-                                       const struct W32MenuItemInfo* info) {
+static int w32_menu_insert_info(void* menu, w32_u32 item_pos,
+                                int by_position,
+                                const struct W32MenuItemInfo* info,
+                                int wide) {
     int index = w32_menu_index_of(menu);
     if (index < 0 || !w32_menu_info_ok(info)) {
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
@@ -556,73 +933,61 @@ static W32_API int w32_InsertMenuItemA(void* menu, w32_u32 item_pos,
     }
     if (!w32_menu_insert(index, pos, 0, 0, "")) return 0;
     int count = w32_menu_item_count(index);
-    int at = w32_menu_item_at(index, pos < 0 ? count - 1 : pos);
+    int at = w32_menu_item_at(index, pos < 0 || pos >= count
+                                         ? count - 1
+                                         : pos);
     if (at < 0) return 0;
-    if (!w32_menu_apply_info(&w32_menu_items[at], info, 0)) {
+    if (!w32_menu_apply_info(&w32_menu_items[at], info, wide)) {
         w32_menu_remove_at(at, 0);
+        w32_last_error = 87;
         return 0;
     }
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return 1;
+}
+static W32_API int w32_InsertMenuItemA(void* menu, w32_u32 item_pos,
+                                       int by_position,
+                                       const struct W32MenuItemInfo* info) {
+    return w32_menu_insert_info(menu, item_pos, by_position, info, 0);
 }
 static W32_API int w32_InsertMenuItemW(void* menu, w32_u32 item_pos,
                                        int by_position,
                                        const struct W32MenuItemInfo* info) {
-    int index = w32_menu_index_of(menu);
-    if (index < 0 || !w32_menu_info_ok(info)) {
+    return w32_menu_insert_info(menu, item_pos, by_position, info, 1);
+}
+static int w32_menu_set_info(void* menu, w32_u32 item_pos,
+                             int by_position,
+                             const struct W32MenuItemInfo* info,
+                             int wide) {
+    int at = w32_menu_find(w32_menu_index_of(menu), item_pos,
+                           by_position ? W32_MF_BYPOSITION : 0);
+    if (at < 0 || !w32_menu_info_ok(info)) {
         w32_last_error = 87;
         return 0;
     }
-    int pos = by_position ? (int)item_pos : -1;
-    if (!by_position) {
-        int at = w32_menu_find(index, item_pos, 0);
-        if (at >= 0) pos = w32_menu_items[at].seq;
-    }
-    if (!w32_menu_insert(index, pos, 0, 0, "")) return 0;
-    int count = w32_menu_item_count(index);
-    int at = w32_menu_item_at(index, pos < 0 ? count - 1 : pos);
-    if (at < 0) return 0;
-    if (!w32_menu_apply_info(&w32_menu_items[at], info, 1)) {
-        w32_menu_remove_at(at, 0);
+    if (!w32_menu_apply_info(&w32_menu_items[at], info, wide)) {
+        w32_last_error = 87;
         return 0;
     }
-    w32_invalidate_all_tops();
+    w32_menu_refresh_open();
     return 1;
 }
 static W32_API int w32_SetMenuItemInfoA(void* menu, w32_u32 item_pos,
                                         int by_position,
                                         const struct W32MenuItemInfo* info) {
-    int at = w32_menu_find(w32_menu_index_of(menu), item_pos,
-                           by_position ? W32_MF_BYPOSITION : 0);
-    if (at < 0 || !w32_menu_info_ok(info)) {
-        w32_last_error = 87;
-        return 0;
-    }
-    if (!w32_menu_apply_info(&w32_menu_items[at], info, 0)) return 0;
-    w32_invalidate_all_tops();
-    return 1;
+    return w32_menu_set_info(menu, item_pos, by_position, info, 0);
 }
 static W32_API int w32_SetMenuItemInfoW(void* menu, w32_u32 item_pos,
                                         int by_position,
                                         const struct W32MenuItemInfo* info) {
-    int at = w32_menu_find(w32_menu_index_of(menu), item_pos,
-                           by_position ? W32_MF_BYPOSITION : 0);
-    if (at < 0 || !w32_menu_info_ok(info)) {
-        w32_last_error = 87;
-        return 0;
-    }
-    if (!w32_menu_apply_info(&w32_menu_items[at], info, 1)) return 0;
-    w32_invalidate_all_tops();
-    return 1;
+    return w32_menu_set_info(menu, item_pos, by_position, info, 1);
 }
 static int w32_menu_read_info(struct W32MenuItem* item,
                               struct W32MenuItemInfo* info, int wide) {
     if (info->mask & (W32_MIIM_TYPE | W32_MIIM_FTYPE))
-        info->type = item->flags & 0xFFFFu;
+        info->type = item->flags & W32_MFT_MASK;
     if (info->mask & W32_MIIM_STATE)
-        info->state = item->flags &
-                      (W32_MF_GRAYED | W32_MF_DISABLED | W32_MF_CHECKED |
-                       W32_MF_HILITE | W32_MFS_DEFAULT);
+        info->state = item->flags & W32_MFS_MASK;
     if (info->mask & W32_MIIM_ID) info->id = (w32_u32)item->id;
     if (info->mask & W32_MIIM_SUBMENU)
         info->submenu =
@@ -630,26 +995,24 @@ static int w32_menu_read_info(struct W32MenuItem* item,
     if (info->mask & W32_MIIM_DATA) info->item_data = item->data;
     if (info->mask & W32_MIIM_BITMAP) info->bmp_item = item->bitmap;
     if (info->mask & W32_MIIM_CHECKMARKS) {
-        info->bmp_checked = (void*)0;
-        info->bmp_unchecked = (void*)0;
+        info->bmp_checked = item->bmp_checked;
+        info->bmp_unchecked = item->bmp_unchecked;
     }
     if (info->mask & (W32_MIIM_STRING | W32_MIIM_TYPE)) {
-        int len = w32_strlen(item->text);
-        if (info->type_data && info->cch > 0) {
-            if (wide) {
-                unsigned short* dst = (unsigned short*)info->type_data;
-                int i = 0;
-                while (i + 1 < (int)info->cch && item->text[i]) {
-                    dst[i] = (unsigned char)item->text[i];
-                    ++i;
-                }
-                dst[i] = 0;
-            } else {
+        // cch comes back as the full string length (code units
+        // for W, bytes for A) even when the buffer truncated it,
+        // so a caller can size a second call from it.
+        if (wide) {
+            int len = w32_copy_to_wstr(
+                (unsigned short*)info->type_data,
+                info->type_data ? (int)info->cch : 0, item->text);
+            info->cch = (w32_u32)len;
+        } else {
+            if (info->type_data && info->cch > 0)
                 w32_copy_str((char*)info->type_data, (int)info->cch,
                              item->text);
-            }
+            info->cch = (w32_u32)w32_strlen(item->text);
         }
-        info->cch = (w32_u32)len;
     }
     return 1;
 }
@@ -677,6 +1040,7 @@ static W32_API int w32_GetMenuItemInfoW(void* menu, w32_u32 item_pos,
 }
 // Radio group: check `check` (position or id per flags), uncheck
 // the rest of [first, last]; all become MFT_RADIOCHECK items.
+// The target is validated before anything changes.
 static W32_API int w32_CheckMenuRadioItem(void* menu, w32_u32 first,
                                           w32_u32 last, w32_u32 check,
                                           w32_u32 flags) {
@@ -689,41 +1053,55 @@ static W32_API int w32_CheckMenuRadioItem(void* menu, w32_u32 first,
     if (!by_pos) {
         for (int i = 0; i < count; ++i) {
             int at = w32_menu_item_at(index, i);
-            if (at < 0) continue;
-            if (w32_menu_items[at].id == first) lo = i;
+            if (at < 0 || w32_menu_items[at].submenu >= 0) continue;
+            if (lo < 0 && w32_menu_items[at].id == first) lo = i;
             if (w32_menu_items[at].id == last) hi = i;
         }
     }
     if (lo < 0 || hi < lo || hi >= count) return 0;
-    int found = 0;
+    int target = -1;
     for (int i = lo; i <= hi; ++i) {
         int at = w32_menu_item_at(index, i);
         if (at < 0) continue;
         struct W32MenuItem* item = &w32_menu_items[at];
-        int is_check = by_pos ? (i == (int)check)
-                              : (item->id == check);
-        item->flags |= W32_MFT_RADIOCHECK;
-        if (is_check) {
-            item->flags |= W32_MF_CHECKED;
-            found = 1;
-        } else {
-            item->flags &= ~W32_MF_CHECKED;
-        }
+        if (item->flags & W32_MF_SEPARATOR) continue;
+        if (by_pos ? (i == (int)check) : (item->id == check))
+            target = i;
     }
-    w32_invalidate_all_tops();
-    return found;
+    if (target < 0) return 0;
+    for (int i = lo; i <= hi; ++i) {
+        int at = w32_menu_item_at(index, i);
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        if (item->flags & W32_MF_SEPARATOR) continue;
+        item->flags |= W32_MFT_RADIOCHECK;
+        if (i == target)
+            item->flags |= W32_MF_CHECKED;
+        else
+            item->flags &= ~W32_MF_CHECKED;
+    }
+    w32_menu_refresh_open();
+    return 1;
 }
+#define W32_GMDI_GOINTOPOPUPS 0x0001u
+#define W32_GMDI_USEDISABLED 0x0002u
 static W32_API w32_u32 w32_GetMenuDefaultItem(void* menu, w32_u32 by_pos,
                                               w32_u32 flags) {
-    (void)flags;
     int index = w32_menu_index_of(menu);
     if (index < 0) return 0xFFFFFFFFu;
     int count = w32_menu_item_count(index);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(index, i);
-        if (at >= 0 && (w32_menu_items[at].flags & W32_MFS_DEFAULT))
-            return by_pos ? (w32_u32)i
-                          : (w32_u32)w32_menu_items[at].id;
+        if (at < 0) continue;
+        struct W32MenuItem* item = &w32_menu_items[at];
+        if (!(item->flags & W32_MFS_DEFAULT)) continue;
+        if (!w32_menu_item_enabled(item) &&
+            !(flags & W32_GMDI_USEDISABLED))
+            return 0xFFFFFFFFu;
+        if (item->submenu >= 0 && (flags & W32_GMDI_GOINTOPOPUPS))
+            return w32_GetMenuDefaultItem(
+                w32_hmenu_of(item->submenu), by_pos, flags);
+        return by_pos ? (w32_u32)i : (w32_u32)item->id;
     }
     return 0xFFFFFFFFu;
 }
@@ -733,21 +1111,23 @@ static W32_API int w32_SetMenuDefaultItem(void* menu, w32_u32 item_pos,
     if (index < 0) return 0;
     int count = w32_menu_item_count(index);
     int target = -1;
+    if (item_pos != 0xFFFFFFFFu) {
+        for (int i = 0; i < count; ++i) {
+            int at = w32_menu_item_at(index, i);
+            if (at < 0) continue;
+            if (by_pos ? (i == (int)item_pos)
+                       : (w32_menu_items[at].submenu < 0 &&
+                          w32_menu_items[at].id == item_pos))
+                target = at;
+        }
+        if (target < 0) return 0; // nothing changed
+    }
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(index, i);
-        if (at < 0) continue;
-        w32_menu_items[at].flags &= ~W32_MFS_DEFAULT;
-        if (by_pos ? (i == (int)item_pos)
-                   : (w32_menu_items[at].id == item_pos))
-            target = at;
+        if (at >= 0) w32_menu_items[at].flags &= ~W32_MFS_DEFAULT;
     }
-    if (item_pos == 0xFFFFFFFFu) { // clear the default item
-        w32_invalidate_all_tops();
-        return 1;
-    }
-    if (target < 0) return 0;
-    w32_menu_items[target].flags |= W32_MFS_DEFAULT;
-    w32_invalidate_all_tops();
+    if (target >= 0) w32_menu_items[target].flags |= W32_MFS_DEFAULT;
+    w32_menu_refresh_open();
     return 1;
 }
 struct W32MenuInfo {
@@ -765,6 +1145,7 @@ struct W32MenuInfo {
 #define W32_MIM_HELPID 0x0004u
 #define W32_MIM_MENUDATA 0x0008u
 #define W32_MIM_STYLE 0x0010u
+#define W32_MIM_APPLYTOSUBMENUS 0x80000000u
 static W32_API int w32_GetMenuInfo(void* menu,
                                    struct W32MenuInfo* info) {
     int index = w32_menu_index_of(menu);
@@ -780,8 +1161,33 @@ static W32_API int w32_GetMenuInfo(void* menu,
         info->help_id = w32_menus[index].help_id;
     if (info->mask & W32_MIM_MENUDATA)
         info->menu_data = w32_menus[index].menu_data;
-    if (info->mask & W32_MIM_MAXHEIGHT) info->max_height = 0;
+    if (info->mask & W32_MIM_MAXHEIGHT)
+        info->max_height = w32_menus[index].max_height;
     return 1;
+}
+static void w32_menu_apply_menu_info(int index,
+                                     const struct W32MenuInfo* info,
+                                     int depth) {
+    if (index < 0 || !w32_menus[index].used ||
+        depth > W32_MENU_MAX_DEPTH)
+        return;
+    if (info->mask & W32_MIM_STYLE) w32_menus[index].style = info->style;
+    if (info->mask & W32_MIM_BACKGROUND)
+        w32_menus[index].bg_brush = info->bg_brush;
+    if (info->mask & W32_MIM_HELPID)
+        w32_menus[index].help_id = info->help_id;
+    if (info->mask & W32_MIM_MENUDATA)
+        w32_menus[index].menu_data = info->menu_data;
+    if (info->mask & W32_MIM_MAXHEIGHT)
+        w32_menus[index].max_height = info->max_height;
+    if (!(info->mask & W32_MIM_APPLYTOSUBMENUS)) return;
+    int count = w32_menu_item_count(index);
+    for (int i = 0; i < count; ++i) {
+        int at = w32_menu_item_at(index, i);
+        if (at >= 0 && w32_menu_items[at].submenu >= 0)
+            w32_menu_apply_menu_info(w32_menu_items[at].submenu, info,
+                                     depth + 1);
+    }
 }
 static W32_API int w32_SetMenuInfo(void* menu,
                                    const struct W32MenuInfo* info) {
@@ -791,14 +1197,8 @@ static W32_API int w32_SetMenuInfo(void* menu,
         w32_last_error = 87;
         return 0;
     }
-    if (info->mask & W32_MIM_STYLE) w32_menus[index].style = info->style;
-    if (info->mask & W32_MIM_BACKGROUND)
-        w32_menus[index].bg_brush = info->bg_brush;
-    if (info->mask & W32_MIM_HELPID)
-        w32_menus[index].help_id = info->help_id;
-    if (info->mask & W32_MIM_MENUDATA)
-        w32_menus[index].menu_data = info->menu_data;
-    w32_invalidate_all_tops();
+    w32_menu_apply_menu_info(index, info, 0);
+    w32_menu_refresh_open();
     return 1;
 }
 // Resource menus need the .rsrc parser, which does not exist yet:
@@ -1194,12 +1594,13 @@ __attribute__((used)) int w32_wsprintfw_impl(unsigned short* dst,
                               const unsigned long* args, int arg_count) {
     char narrow_fmt[512];
     char narrow_out[1024];
+    // The format is UTF-8 between the conversions, so Japanese
+    // text survives instead of becoming one '?' per code unit.
+    // (%s arguments are still read as narrow strings.)
     w32_copy_wstr(narrow_fmt, sizeof(narrow_fmt), fmt);
-    int len = w32_format_into(narrow_out, sizeof(narrow_out), narrow_fmt,
-                              args, arg_count);
-    for (int i = 0; i < len; ++i) dst[i] = (unsigned char)narrow_out[i];
-    dst[len] = 0;
-    return len;
+    w32_format_into(narrow_out, sizeof(narrow_out), narrow_fmt, args,
+                    arg_count);
+    return w32_copy_to_wstr(dst, 1024, narrow_out);
 }
 __attribute__((used)) int w32_printf_impl(const char* fmt, const unsigned long* args,
                            int arg_count) {
