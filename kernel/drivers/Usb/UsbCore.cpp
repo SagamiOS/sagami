@@ -653,6 +653,7 @@ bool initializeUsb() {
     g_initialized = true;
     uint32_t running = 0;
     running += usbInitEhci();
+    running += usbInitOhci();
     running += usbInitUhci();
     g_any_running = running > 0;
     if (!g_any_running) {
