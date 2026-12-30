@@ -123,3 +123,24 @@ static void command_tail(const char* args) {
     if (lines > 10) ++start;
     printn(buffer + start, length - start);
 }
+
+static void command_wc(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: wc path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    static char buffer[4096];
+    int length = read_whole_file(path, buffer, sizeof(buffer));
+    if (length < 0) { print("wc: no such file\n"); return; }
+    int lines = 0; int words = 0; int in_word = 0;
+    for (int i = 0; i < length; ++i) {
+        if (buffer[i] == '\n') ++lines;
+        int space = buffer[i] == ' ' || buffer[i] == '\n' || buffer[i] == '\t';
+        if (!space && !in_word) ++words;
+        in_word = !space;
+    }
+    print_uint((unsigned int)lines); print(" ");
+    print_uint((unsigned int)words); print(" ");
+    print_uint((unsigned int)length); print(" ");
+    print(path); print("\n");
+}
