@@ -264,6 +264,11 @@ int sagami_input_next_key(struct sagami_input_state* state, int* pressed,
     return 1;
 }
 
+void sagami_input_inject_key(struct sagami_input_state* state, int pressed,
+                             unsigned char key) {
+    queue_key(state, pressed, key);
+}
+
 int sagami_input_take_mouse(struct sagami_input_state* state,
                             uint32_t* buttons, int32_t* dx, int32_t* dy,
                             int32_t* wheel) {

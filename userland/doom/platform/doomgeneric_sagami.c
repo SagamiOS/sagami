@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "d_event.h"
 #include "doomgeneric.h"
 #include "doomkeys.h"
 #include "sagami_graphics.h"
@@ -195,6 +196,8 @@ static int g_input_fd = -1;
 static struct sagami_input_state g_input;
 static int g_input_ready = 0;
 
+static void post_mouse_event(void);
+
 static void poll_input(void) {
     if (!g_input_ready) {
         sagami_input_init(&g_input);
@@ -212,12 +215,45 @@ static void poll_input(void) {
         if (count != (int)sizeof(event)) {
             break; /* -EAGAIN when empty */
         }
-        if (event.type != 1) {
-            continue; /* pointer events are wired up separately */
-        }
         sagami_input_handle(&g_input, &event, DG_GetTicksMs());
     }
     sagami_input_poll_synthetic(&g_input, DG_GetTicksMs());
+    post_mouse_event();
+}
+
+/* Forward accumulated pointer motion as a DOOM ev_mouse event.
+ * Kernel dy is positive when the mouse moves down; DOOM wants
+ * positive data3 for forward, hence the negation. The x4/x2 scale
+ * puts PS/2 packet deltas in the range DOOM's mouseSensitivity
+ * arithmetic expects. Buttons use the same bit order on both sides
+ * (1=left/fire, 2=right/strafe, 4=middle/forward by default).
+ * Wheel steps, if the kernel ever reports them in the pointer
+ * record's value field, become next/previous-weapon key taps.
+ * Note: the desktop loop does not route pointer events to the
+ * focused client yet, so this stays dormant until it does. */
+static void post_mouse_event(void) {
+    uint32_t buttons;
+    int32_t dx, dy, wheel;
+    if (!sagami_input_take_mouse(&g_input, &buttons, &dx, &dy, &wheel)) {
+        return;
+    }
+    event_t event;
+    memset(&event, 0, sizeof(event));
+    event.type = ev_mouse;
+    event.data1 = (int)buttons;
+    event.data2 = dx * 4;
+    event.data3 = -dy * 2;
+    D_PostEvent(&event);
+    while (wheel > 0) {
+        sagami_input_inject_key(&g_input, 1, ']');
+        sagami_input_inject_key(&g_input, 0, ']');
+        wheel--;
+    }
+    while (wheel < 0) {
+        sagami_input_inject_key(&g_input, 1, '[');
+        sagami_input_inject_key(&g_input, 0, '[');
+        wheel++;
+    }
 }
 
 int DG_GetKey(int* pressed, unsigned char* key) {

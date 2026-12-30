@@ -80,6 +80,10 @@ int sagami_input_next_key(struct sagami_input_state* state, int* pressed,
  * movement, a button change, or wheel steps since the last take.
  * dy keeps kernel sign (positive = down); callers feeding DOOM
  * negate it. */
+/* Queue a synthetic key transition (used for wheel steps). */
+void sagami_input_inject_key(struct sagami_input_state* state, int pressed,
+                             unsigned char key);
+
 int sagami_input_take_mouse(struct sagami_input_state* state,
                             uint32_t* buttons, int32_t* dx, int32_t* dy,
                             int32_t* wheel);
