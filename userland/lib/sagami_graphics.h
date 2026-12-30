@@ -111,10 +111,10 @@ static inline int sagami_gfx_open(sagami_gfx_context_t* ctx, void* framebuffer_a
     ctx->pitch = mode.pitch;
     ctx->bpp = mode.bpp;
     ctx->framebuffer_size = mode.framebuffer_size;
-    ctx->buffer = (sagami_u32*)sagami_mmap(framebuffer_address, (int)mode.framebuffer_size, ctx->display_fd);
+    ctx->buffer = (sagami_u32*)(long)sagami_mmap(framebuffer_address, (int)mode.framebuffer_size, ctx->display_fd);
     ctx->backbuffer = ctx->buffer;
     ctx->backbuffer_fd = -1;
-    return (int)ctx->buffer < 0 ? -1 : 0;
+    return (long)ctx->buffer < 0 ? -1 : 0;
 }
 
 static inline int sagami_gfx_open_double_buffer(sagami_gfx_context_t* ctx, void* framebuffer_address, void* backbuffer_address) {
@@ -130,8 +130,8 @@ static inline int sagami_gfx_open_double_buffer(sagami_gfx_context_t* ctx, void*
         return -1;
     }
 
-    ctx->backbuffer = (sagami_u32*)sagami_mmap(backbuffer_address, (int)ctx->framebuffer_size, ctx->backbuffer_fd);
-    return (int)ctx->backbuffer < 0 ? -1 : 0;
+    ctx->backbuffer = (sagami_u32*)(long)sagami_mmap(backbuffer_address, (int)ctx->framebuffer_size, ctx->backbuffer_fd);
+    return (long)ctx->backbuffer < 0 ? -1 : 0;
 }
 
 static inline void sagami_gfx_flip(sagami_gfx_context_t* ctx) {
