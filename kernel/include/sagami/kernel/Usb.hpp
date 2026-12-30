@@ -47,6 +47,7 @@ struct UsbDeviceInfo {
     bool mass_storage = false;
     bool cdc_acm = false; // CDC-ACM serial (FTDI sets serial only)
     bool serial = false;  // any claimed USB serial device
+    bool printer = false;
     uint32_t storage_block_size = 0;  // mass storage only
     uint64_t storage_block_count = 0; // mass storage only
 };
@@ -74,6 +75,13 @@ bool usbStorageWriteSectors(uint32_t index, uint64_t lba, uint32_t count,
                             const uint8_t* buffer);
 // SYNCHRONIZE CACHE: flush the device write cache.
 bool usbStorageFlush(uint32_t index);
+
+// USB printer, addressed by printer index. Status byte follows the
+// printer class spec (bit 5 = paper empty, bit 4 = selected,
+// bit 3 = not error).
+[[nodiscard]] uint32_t usbPrinterCount();
+bool usbPrinterWrite(uint32_t index, const uint8_t* buffer, uint32_t length);
+bool usbPrinterStatus(uint32_t index, uint8_t& status);
 
 // CDC-ACM serial, addressed by serial index (0 = first claimed device).
 // Received bytes are buffered by usbPoll(); reads drain that buffer.

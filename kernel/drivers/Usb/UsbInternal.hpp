@@ -25,6 +25,7 @@ enum class UsbClaim : uint8_t {
     Hub,
     MassStorage,
     Serial,
+    Printer,
 };
 
 struct UsbEndpoint {
@@ -213,6 +214,9 @@ void usbHubPoll(UsbDevice& device);
 
 // UsbStorage.cpp
 bool usbStorageClaim(UsbDevice& device);
+
+// UsbPrinter.cpp
+bool usbPrinterClaim(UsbDevice& device);
 
 // UsbSerial.cpp
 bool usbSerialClaim(UsbDevice& device);

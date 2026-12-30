@@ -89,6 +89,7 @@ void fillInfo(const UsbDevice& device, UsbDeviceInfo& out) {
     out.mass_storage = device.claim == UsbClaim::MassStorage;
     out.serial = device.claim == UsbClaim::Serial;
     out.cdc_acm = out.serial && !device.serial_ftdi;
+    out.printer = device.claim == UsbClaim::Printer;
     out.storage_block_size = device.storage_block_size;
     out.storage_block_count = device.storage_block_count;
 }
@@ -222,6 +223,10 @@ UsbClaim classify(UsbDevice& device, int32_t& interface_index) {
              device.product_id == 0x6015)) { // FTDI FT232/FT2232/FT4232/FT-X
             interface_index = static_cast<int32_t>(i);
             return UsbClaim::Serial;
+        }
+        if (iface.class_code == 7 && iface.subclass == 1) { // printer
+            interface_index = static_cast<int32_t>(i);
+            return UsbClaim::Printer;
         }
         if (iface.class_code == 3 && iface.protocol == 1) {
             interface_index = static_cast<int32_t>(i);
@@ -619,6 +624,9 @@ int32_t usbEnumerate(int32_t controller_index, int32_t parent, uint8_t port,
         break;
     case UsbClaim::Serial:
         claimed = usbSerialClaim(device);
+        break;
+    case UsbClaim::Printer:
+        claimed = usbPrinterClaim(device);
         break;
     case UsbClaim::None:
         break;
