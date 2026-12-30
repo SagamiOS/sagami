@@ -2011,6 +2011,15 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("api-ms-win-appmodel-runtime-l1-1-3", "GetStagedPackagePathByFullName2", w32_GetStagedPackagePathByFullName2),
     W32_SYM("ext-ms-win-shell32-shellfolders-l1-1-0", "SHGetFolderPathAndSubDirW", w32_SHGetFolderPathAndSubDirW),
     W32_SYM("ext-ms-win-shell32-shellfolders-l1-1-0", "SHGetFolderLocation", w32_SHGetFolderLocation),
+    W32_SYM("kernel32", "InitializeConditionVariable", w32_InitializeConditionVariable),
+    W32_SYM("kernel32", "WakeConditionVariable", w32_WakeConditionVariable),
+    W32_SYM("kernel32", "WakeAllConditionVariable", w32_WakeAllConditionVariable),
+    W32_SYM("kernel32", "SleepConditionVariableCS", w32_SleepConditionVariableCS),
+    W32_SYM("kernel32", "SleepConditionVariableSRW", w32_SleepConditionVariableSRW),
+    W32_SYM("ntdll", "RtlRegisterFeatureConfigurationChangeNotification", w32_RtlRegisterFeatureConfigurationChangeNotification),
+    W32_SYM("ntdll", "RtlQueryFeatureConfiguration", w32_RtlQueryFeatureConfiguration),
+    W32_SYM("ntdll", "RtlDllShutdownInProgress", w32_RtlDllShutdownInProgress),
+    W32_SYM("ntdll", "RtlDisownModuleHeapAllocation", w32_RtlDisownModuleHeapAllocation),
 };
 #undef W32_SYM
 

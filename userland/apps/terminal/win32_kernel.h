@@ -748,8 +748,6 @@ static W32_API int w32_FreeLibrary(void* module) {
     return 1;
 }
 static W32_API void* w32_GetProcAddress(void* module, const char* name) {
-    if (name && (unsigned long)name >= 0x10000) print(name);
-    print("\n");
     (void)module;
     if (!name) return (void*)0;
     if ((unsigned long)name < 0x10000) {
@@ -757,7 +755,12 @@ static W32_API void* w32_GetProcAddress(void* module, const char* name) {
         return (void*)0;
     }
     void* address = w32_lookup_symbol("kernel32", name);
-    if (!address) w32_last_error = 127;
+    if (!address) {
+        w32_last_error = 127;
+        print("win32: GetProcAddress unresolved: ");
+        print(name);
+        print("\n");
+    }
     return address;
 }
 static W32_API void* w32_SetUnhandledExceptionFilter(void* filter) {
