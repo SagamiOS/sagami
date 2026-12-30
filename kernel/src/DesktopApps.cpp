@@ -374,7 +374,7 @@ void Desktop::drawAbout(Framebuffer& framebuffer, const WindowModel& window) {
     y += BitmapFont::line_height;
     font.drawText(framebuffer, x, y, "WM     : Sagami Desktop", {225, 225, 225, 255});
     y += BitmapFont::line_height;
-    font.drawText(framebuffer, x, y, "Arch   : i386", {225, 225, 225, 255});
+    font.drawText(framebuffer, x, y, "Arch   : x86_64", {225, 225, 225, 255});
     y += BitmapFont::line_height * 2;
     font.drawText(framebuffer, window.frame.x + 28, y + 6, "A tiny graphical operating system suite.", {210, 210, 210, 255});
 }
