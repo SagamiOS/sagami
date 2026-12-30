@@ -2,6 +2,8 @@
 #include "sagami/kernel/Cursor.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/Rtc.hpp"
+#include "sagami/kernel/MaterialIcon.hpp"
+#include "sagami/kernel/WindowChrome.hpp"
 #include "sagami/kernel/generated/WallpaperData.hpp"
 
 #ifndef SAGAMI_BUILD_ID
@@ -451,17 +453,29 @@ void Framebuffer::drawDesktop(Rect clip, Rgba topbar, Rgba topbar_text, Rgba men
     }
 
     BitmapFont font;
-    const Rect topbar_rect {0, 0, static_cast<int32_t>(width_), 26};
+    const Rect topbar_rect {0, 0, static_cast<int32_t>(width_), chrome::kTopbarHeight};
     if (rectsIntersect(clip, topbar_rect)) {
         fillRect(topbar_rect, topbar);
-        font.drawText(*this, 10, 6, "Applications", topbar_text);
-        font.drawText(*this, 128, 6, "Terminal", menu_text);
-        font.drawText(*this, 234, 6, "Files", menu_text);
-        font.drawText(*this, 316, 6, "Settings", menu_text);
-        font.drawText(*this, 444, 6, "About", menu_text);
+        const int32_t icon_y = (chrome::kTopbarHeight - chrome::kTopbarIconSize) / 2;
+        const int32_t text_y = (chrome::kTopbarHeight - BitmapFont::line_height) / 2;
+        const auto menu_item = [&](chrome::TopbarItem item, MaterialIcon icon,
+                                   const char* label, Rgba color) {
+            drawMaterialIcon(*this, icon, item.x + 6, icon_y, chrome::kTopbarIconSize, color);
+            font.drawText(*this, item.x + 6 + chrome::kTopbarIconSize + 6, text_y, label, color);
+        };
+        menu_item(chrome::kTopbarApplications, MaterialIcon::Apps, "Applications", topbar_text);
+        menu_item(chrome::kTopbarTerminal, MaterialIcon::Terminal, "Terminal", menu_text);
+        menu_item(chrome::kTopbarFiles, MaterialIcon::Folder, "Files", menu_text);
+        menu_item(chrome::kTopbarSettings, MaterialIcon::Settings, "Settings", menu_text);
+        menu_item(chrome::kTopbarAbout, MaterialIcon::Info, "About", menu_text);
         char date_time_text[24];
         formatDateTime(readRtcDateTime(), date_time_text, sizeof(date_time_text));
-        font.drawText(*this, static_cast<int32_t>(width_) - 210, 6, date_time_text, topbar_text);
+        const int32_t date_width = textWidth(date_time_text);
+        const int32_t date_x = static_cast<int32_t>(width_) - 12 - date_width;
+        drawMaterialIcon(*this, MaterialIcon::Schedule,
+                         date_x - chrome::kTopbarIconSize - 6, icon_y,
+                         chrome::kTopbarIconSize, topbar_text);
+        font.drawText(*this, date_x, text_y, date_time_text, topbar_text);
     }
 
 
@@ -476,7 +490,7 @@ void Framebuffer::drawDesktop(Rect clip, Rgba topbar, Rgba topbar_text, Rgba men
     }
 }
 
-void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color, uint8_t alpha) {
+void Framebuffer::drawWindow(Rect frame, const char* title_text, MaterialIcon icon, bool focused, bool maximized, Rgba border, Rgba title_bar, Rgba client_bg, Rgba title_color, uint8_t alpha, int32_t hover_button) {
     const int32_t radius = 8;
     if (alpha == 0) {
         return;
@@ -506,8 +520,7 @@ void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, R
     // Main window background with slight gradient effect
     fillRoundedRect(frame, radius, client_bg, alpha);
 
-    // Title bar area (top part, height 28) - more distinct appearance
-    const int32_t title_bar_height = 28;
+    const int32_t title_bar_height = chrome::kTitlebarHeight;
     Rect title_bar_rect {frame.x, frame.y, frame.width, title_bar_height};
     fillRoundedRect(title_bar_rect, radius, title_bar, alpha);
 
@@ -517,42 +530,57 @@ void Framebuffer::drawWindow(Rect frame, const char* title_text, bool focused, R
     Rgba separator_color {0, 0, 0, separator_alpha};
     fillRect(separator_rect, separator_color);
 
-    // Title Text (Centered with better spacing)
+    // Window icon and title, left aligned. The title is truncated
+    // so it can never run under the window buttons.
     BitmapFont font;
-    // Compute text width to center
-    int32_t text_width = 0;
-    while (title_text[text_width] != '\0') {
-        ++text_width;
+    const int32_t icon_y = frame.y + (title_bar_height - chrome::kTitleIconSize) / 2;
+    drawMaterialIcon(*this, icon, frame.x + chrome::kTitleIconX, icon_y,
+                     chrome::kTitleIconSize, title_color, alpha);
+    const int32_t title_max_width = frame.width - chrome::kTitleTextX - chrome::kButtonsWidth - 4;
+    char title_buffer[64];
+    int32_t title_chars = 0;
+    while (title_text[title_chars] != '\0' && title_chars < 63) {
+        title_buffer[title_chars] = title_text[title_chars];
+        ++title_chars;
     }
-    text_width *= BitmapFont::advance;
-    int32_t text_x = frame.x + (frame.width - text_width) / 2;
-    if (text_x < frame.x + 12) {
-        text_x = frame.x + 12; // minimum padding
+    if (title_chars * BitmapFont::advance > title_max_width && title_max_width >= BitmapFont::advance * 4) {
+        title_chars = title_max_width / BitmapFont::advance;
+        title_buffer[title_chars - 3] = '.';
+        title_buffer[title_chars - 2] = '.';
+        title_buffer[title_chars - 1] = '.';
     }
-    font.drawText(*this, text_x, frame.y + 7, title_text, title_color); // Slower Y for better centering
+    title_buffer[title_chars] = '\0';
+    font.drawText(*this, frame.x + chrome::kTitleTextX,
+                  frame.y + (title_bar_height - BitmapFont::line_height) / 2,
+                  title_buffer, title_color);
 
-    // Window controls (close, maximize, minimize) placed on the right side of title bar
-    const int32_t control_size = 12;
-    const int32_t control_spacing = 8;
-    int32_t control_x = frame.x + frame.width - 12 - control_size; // start from right with padding
-
-    // Draw close button (X) - red
-    {
-        const Rgba close_color {255, 95, 86, 255}; // #ff5f56
-        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "X", close_color);
-        control_x -= control_size + control_spacing;
-    }
-    // Draw maximize button (M) - yellow
-    {
-        const Rgba max_color {255, 187, 45, 255}; // #ffbb2d
-        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "M", max_color);
-        control_x -= control_size + control_spacing;
-    }
-    // Draw minimize button (-) - green
-    {
-        const Rgba min_color {40, 201, 64, 255}; // #28c940
-        font.drawText(*this, control_x, frame.y + (title_bar_height - BitmapFont::line_height) / 2, "-", min_color);
-        // control_x -= control_size + control_spacing; // not needed after last
+    // Window buttons: Material icons (minimize / maximize or
+    // restore / close) on rounded tiles. Rects come from
+    // WindowChrome.hpp so hit testing matches the drawing.
+    const MaterialIcon button_icons[3] = {
+        MaterialIcon::Close,
+        maximized ? MaterialIcon::Restore : MaterialIcon::Maximize,
+        MaterialIcon::Minimize,
+    };
+    for (int32_t index = 0; index < 3; ++index) {
+        const Rect button {frame.x + chrome::buttonX(frame.width, index),
+                           frame.y + chrome::kButtonTop,
+                           chrome::kButtonSize, chrome::kButtonSize};
+        const bool is_close = index == 0;
+        Rgba tile = is_close ? Rgba {199, 81, 70, 255}
+                             : mix(title_bar, title_color, focused ? 48 : 24, 255);
+        if (index == hover_button) {
+            tile = is_close ? Rgba {224, 90, 78, 255}
+                            : mix(title_bar, title_color, 96, 255);
+        }
+        if (!focused && !is_close) {
+            tile = mix(tile, {20, 20, 20, 255}, 60, 255);
+        }
+        fillRoundedRect(button, 6, tile, alpha);
+        const int32_t glyph_inset = (chrome::kButtonSize - chrome::kButtonIconSize) / 2;
+        drawMaterialIcon(*this, button_icons[index],
+                         button.x + glyph_inset, button.y + glyph_inset,
+                         chrome::kButtonIconSize, {255, 255, 255, 255}, alpha);
     }
 }
 

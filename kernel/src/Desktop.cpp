@@ -23,7 +23,7 @@ Desktop::Desktop(uint32_t screen_width, uint32_t screen_height)
           WindowModel {{360, 198, 560, 360}, {360, 198, 560, 360}, {}, 0, "Files", WindowKind::Files, false, false, false, false},
           WindowModel {{340, 130, 600, 430}, {340, 130, 600, 430}, {}, 0, "Settings", WindowKind::Settings, false, false, false, true},
           WindowModel {{320, 170, 420, 210}, {320, 170, 420, 210}, {}, 0, "About SagamiOS", WindowKind::About, false, false, false, true},
-          WindowModel {{2, 12, 700, 420}, {2, 12, 700, 420}, {}, 0, "Terminal", WindowKind::Terminal, true, false, false, true},
+          WindowModel {{150, 44, 700, 420}, {150, 44, 700, 420}, {}, 0, "Terminal", WindowKind::Terminal, true, false, false, true},
 
           WindowModel {{200, 120, 420, 270}, {200, 120, 420, 270}, {}, 0, "System Monitor", WindowKind::TaskManager, false, false, false, false},
           WindowModel {{250, 150, 320, 280}, {250, 150, 320, 280}, {}, 0, "Minesweeper", WindowKind::Minesweeper, false, false, false, false},
@@ -199,16 +199,16 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
 
         if (!hit_window) {
             if (cursor_y_ < kTopbarMenuHeight) {
-                if (menuHit(cursor_x_, cursor_y_, 128, 8)) {
+                if (menuHit(cursor_x_, cursor_y_, chrome::kTopbarTerminal)) {
                     focusWindowByKind(WindowKind::Terminal);
                     return true;
-                } else if (menuHit(cursor_x_, cursor_y_, 234, 5)) {
+                } else if (menuHit(cursor_x_, cursor_y_, chrome::kTopbarFiles)) {
                     focusWindowByKind(WindowKind::Files);
                     return true;
-                } else if (menuHit(cursor_x_, cursor_y_, 316, 8)) {
+                } else if (menuHit(cursor_x_, cursor_y_, chrome::kTopbarSettings)) {
                     focusWindowByKind(WindowKind::Settings);
                     return true;
-                } else if (menuHit(cursor_x_, cursor_y_, 444, 5)) {
+                } else if (menuHit(cursor_x_, cursor_y_, chrome::kTopbarAbout)) {
                     focusWindowByKind(WindowKind::About);
                     return true;
                 }

@@ -55,9 +55,9 @@ HitTarget Desktop::hitTest(const WindowModel& window) const {
         return HitTarget::None;
     }
 
-    const Rect close_button {frame.x + frame.width - 24, frame.y + 10, kButtonSize, kButtonSize};
-    const Rect max_button {close_button.x - kButtonGap - kButtonSize, frame.y + 10, kButtonSize, kButtonSize};
-    const Rect min_button {max_button.x - kButtonGap - kButtonSize, frame.y + 10, kButtonSize, kButtonSize};
+    const Rect close_button {frame.x + chrome::buttonX(frame.width, 0), frame.y + chrome::kButtonTop, kButtonSize, kButtonSize};
+    const Rect max_button {frame.x + chrome::buttonX(frame.width, 1), frame.y + chrome::kButtonTop, kButtonSize, kButtonSize};
+    const Rect min_button {frame.x + chrome::buttonX(frame.width, 2), frame.y + chrome::kButtonTop, kButtonSize, kButtonSize};
 
     if (rectContains(close_button)) return HitTarget::ButtonClose;
     if (rectContains(max_button)) return HitTarget::ButtonMaximize;
@@ -228,7 +228,8 @@ void Desktop::toggleMaximized(WindowModel& window) {
     }
 
     window.restore_frame = window.frame;
-    window.frame = {0, 28, static_cast<int32_t>(screen_width_), static_cast<int32_t>(screen_height_) - 28};
+    window.frame = {0, chrome::kTopbarHeight, static_cast<int32_t>(screen_width_),
+                    static_cast<int32_t>(screen_height_) - chrome::kTopbarHeight - kTaskbarHeight};
     window.maximized = true;
     window.snapped = false;
 }
@@ -324,8 +325,8 @@ Rect Desktop::snapFrameForCursor(bool& should_snap, bool& maximize) const {
     should_snap = false;
     maximize = false;
 
-    const int32_t work_top = 28;
-    const int32_t work_height = static_cast<int32_t>(screen_height_) - work_top;
+    const int32_t work_top = chrome::kTopbarHeight;
+    const int32_t work_height = static_cast<int32_t>(screen_height_) - work_top - kTaskbarHeight;
     const int32_t screen_width = static_cast<int32_t>(screen_width_);
     if (cursor_y_ <= work_top + kSnapThreshold) {
         should_snap = true;
@@ -365,7 +366,9 @@ void Desktop::updateDrag() {
 
         // Keep window within screen bounds
         window.frame.x = clampInt(window.frame.x, 0, maxInt(0, static_cast<int32_t>(screen_width_) - window.frame.width));
-        window.frame.y = clampInt(window.frame.y, 28, maxInt(28, static_cast<int32_t>(screen_height_) - window.frame.height));
+        window.frame.y = clampInt(window.frame.y, chrome::kTopbarHeight,
+                                  maxInt(chrome::kTopbarHeight,
+                                         static_cast<int32_t>(screen_height_) - kTaskbarHeight - window.frame.height));
 
         updateSnapPreview();
         drag_damage_pending_ = true;
@@ -441,6 +444,17 @@ void Desktop::applyResize(WindowModel& window) {
     }
     if (frame.height < kMinWindowHeight) {
         frame.height = kMinWindowHeight;
+    }
+    // Keep the frame inside the work area (below the topbar,
+    // above the taskbar).
+    if (frame.x < 0) frame.x = 0;
+    if (frame.y < chrome::kTopbarHeight) frame.y = chrome::kTopbarHeight;
+    if (frame.x + frame.width > static_cast<int32_t>(screen_width_)) {
+        frame.width = static_cast<int32_t>(screen_width_) - frame.x;
+    }
+    const int32_t work_bottom = static_cast<int32_t>(screen_height_) - kTaskbarHeight;
+    if (frame.y + frame.height > work_bottom) {
+        frame.height = work_bottom - frame.y;
     }
 
     window.frame = frame;

@@ -480,14 +480,14 @@ bool Desktop::activateTaskbarItem() {
         return false;
     }
 
-    int32_t x = 84;
+    int32_t x = chrome::kTaskbarFirstButtonX;
     for (uint32_t i = 0; i < window_count; ++i) {
         const WindowModel& window = windows_[i];
         if ((!window.visible && !window.minimized) || window.closing) {
             continue;
         }
 
-        const Rect rect {x, y + 5, kTaskbarButtonWidth, 24};
+        const Rect rect {x, y + (kTaskbarHeight - chrome::kTaskbarButtonHeight) / 2, kTaskbarButtonWidth, chrome::kTaskbarButtonHeight};
         if (containsPoint(rect, cursor_x_, cursor_y_)) {
             focusWindow(i);
             return true;

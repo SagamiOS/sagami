@@ -3,16 +3,18 @@
 #include "sagami/kernel/Desktop.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
+#include "sagami/kernel/MaterialIcon.hpp"
+#include "sagami/kernel/WindowChrome.hpp"
 
 #include <stdint.h>
 
 // Shared constants, state and helpers for the Desktop implementation files.
 namespace sagami::kernel::desktop_internal {
 
-inline constexpr int32_t kTitlebarHeight = 34;
+inline constexpr int32_t kTitlebarHeight = chrome::kTitlebarHeight;
 inline constexpr int32_t kBorderWidth = 6;
-inline constexpr int32_t kButtonSize = 12;
-inline constexpr int32_t kButtonGap = 14;
+inline constexpr int32_t kButtonSize = chrome::kButtonSize;
+inline constexpr int32_t kButtonGap = chrome::kButtonGap;
 inline constexpr int32_t kMinWindowWidth = 180;
 inline constexpr int32_t kMinWindowHeight = 120;
 inline constexpr int32_t kTerminalPadding = 10;
@@ -25,11 +27,11 @@ inline constexpr int32_t kSettingsSidebarWidth = 116;
 inline constexpr int32_t kSnapThreshold = 18;
 inline constexpr int32_t kCursorRightLimitPadding = 20;
 inline constexpr int32_t kTopbarMenuY = 0;
-inline constexpr int32_t kTopbarMenuHeight = 28;
+inline constexpr int32_t kTopbarMenuHeight = chrome::kTopbarHeight;
 inline constexpr int32_t kTopbarMenuPaddingX = 8;
-inline constexpr int32_t kTaskbarHeight = 34;
-inline constexpr int32_t kTaskbarButtonWidth = 138;
-inline constexpr int32_t kTaskbarButtonGap = 6;
+inline constexpr int32_t kTaskbarHeight = chrome::kTaskbarHeight;
+inline constexpr int32_t kTaskbarButtonWidth = chrome::kTaskbarButtonWidth;
+inline constexpr int32_t kTaskbarButtonGap = chrome::kTaskbarButtonGap;
 
 inline constexpr uint32_t kWindowOpenAnimationTicks = 14;
 
@@ -177,14 +179,25 @@ inline bool rectsIntersect(Rect a, Rect b) {
            a.y + a.height > b.y;
 }
 
-inline bool menuHit(int32_t cursor_x, int32_t cursor_y, int32_t label_x, int32_t label_chars) {
-    const Rect rect {
-        label_x - kTopbarMenuPaddingX,
-        kTopbarMenuY,
-        label_chars * BitmapFont::advance + kTopbarMenuPaddingX * 2,
-        kTopbarMenuHeight,
-    };
-    return containsPoint(rect, cursor_x, cursor_y);
+inline bool menuHit(int32_t cursor_x, int32_t cursor_y, chrome::TopbarItem item) {
+    return containsPoint({item.x, kTopbarMenuY, item.width, kTopbarMenuHeight},
+                         cursor_x, cursor_y);
+}
+
+// Material icon for each window kind, shared by the titlebar,
+// taskbar, desktop icons and context menu.
+inline MaterialIcon iconForWindowKind(WindowKind kind) {
+    switch (kind) {
+    case WindowKind::Terminal: return MaterialIcon::Terminal;
+    case WindowKind::Files: return MaterialIcon::Folder;
+    case WindowKind::Settings: return MaterialIcon::Settings;
+    case WindowKind::About: return MaterialIcon::Info;
+    case WindowKind::TaskManager: return MaterialIcon::Monitor;
+    case WindowKind::Minesweeper: return MaterialIcon::Apps;
+    case WindowKind::Paint: return MaterialIcon::Brush;
+    case WindowKind::Doom: return MaterialIcon::SportsEsports;
+    }
+    return MaterialIcon::Apps;
 }
 
 

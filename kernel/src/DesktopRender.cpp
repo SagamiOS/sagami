@@ -5,6 +5,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/Rtc.hpp"
 
 
 namespace sagami::kernel {
@@ -124,12 +125,23 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
         return;
     }
 
+    int32_t hover_button = -1;
+    if (rendered_window.focused) {
+        for (int32_t index = 0; index < 3; ++index) {
+            const Rect button {rendered_window.frame.x + chrome::buttonX(rendered_window.frame.width, index),
+                               rendered_window.frame.y + chrome::kButtonTop,
+                               chrome::kButtonSize, chrome::kButtonSize};
+            if (containsPoint(button, cursor_x_, cursor_y_)) {
+                hover_button = index;
+            }
+        }
+    }
     if (theme_ == AppTheme::Light) {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, rendered_window.focused, {200, 208, 220, 255}, {250, 251, 253, 255}, {255, 255, 255, 255}, {32, 41, 56, 255});
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {200, 208, 220, 255}, {250, 251, 253, 255}, {255, 255, 255, 255}, {32, 41, 56, 255}, 255, hover_button);
     } else if (theme_ == AppTheme::Blue) {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, rendered_window.focused, {84, 139, 214, 255}, {34, 92, 170, 255}, {5, 12, 24, 255}, {238, 246, 255, 255});
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {84, 139, 214, 255}, {34, 92, 170, 255}, {5, 12, 24, 255}, {238, 246, 255, 255}, 255, hover_button);
     } else {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, rendered_window.focused, {82, 88, 104, 255}, {44, 48, 58, 255}, {10, 12, 16, 255}, {236, 239, 244, 255});
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {82, 88, 104, 255}, {44, 48, 58, 255}, {10, 12, 16, 255}, {236, 239, 244, 255}, 255, hover_button);
     }
 
     if (rendered_window.kind == WindowKind::Terminal) {
@@ -199,188 +211,145 @@ void Desktop::drawOpeningWindowPreview(Framebuffer& framebuffer, const WindowMod
 
     framebuffer.blendRect({window.frame.x + 8, window.frame.y + 10, window.frame.width, window.frame.height}, {0, 0, 0, 255}, shadow_alpha);
     framebuffer.blendRect({window.frame.x + 1, window.frame.y + 1, window.frame.width - 2, window.frame.height - 2}, body, alpha);
-    framebuffer.blendRect({window.frame.x + 1, window.frame.y + 1, window.frame.width - 2, 30}, title, alpha);
+    framebuffer.blendRect({window.frame.x + 1, window.frame.y + 1, window.frame.width - 2, kTitlebarHeight}, title, alpha);
     blendRectBorder(framebuffer, window.frame, border, alpha);
+    const Rgba glyph = theme_ == AppTheme::Light ? Rgba {32, 41, 56, 255} : Rgba {236, 239, 244, 255};
+    drawMaterialIcon(framebuffer, iconForWindowKind(window.kind),
+                     window.frame.x + chrome::kTitleIconX,
+                     window.frame.y + (kTitlebarHeight - chrome::kTitleIconSize) / 2,
+                     chrome::kTitleIconSize, glyph, alpha);
+    const MaterialIcon button_icons[3] = {
+        MaterialIcon::Close,
+        window.maximized ? MaterialIcon::Restore : MaterialIcon::Maximize,
+        MaterialIcon::Minimize,
+    };
+    for (int32_t index = 0; index < 3; ++index) {
+        const int32_t inset = (chrome::kButtonSize - chrome::kButtonIconSize) / 2;
+        drawMaterialIcon(framebuffer, button_icons[index],
+                         window.frame.x + chrome::buttonX(window.frame.width, index) + inset,
+                         window.frame.y + chrome::kButtonTop + inset,
+                         chrome::kButtonIconSize, glyph, alpha);
+    }
 }
 
 void Desktop::drawDesktopIcons(Framebuffer& framebuffer) {
     BitmapFont font;
     const Rgba text_color = (theme_ == AppTheme::Light) ? Rgba {30, 38, 52, 255} : Rgba {245, 245, 245, 255};
-
-    // 1. Monitor Icon
-    const int32_t ix1 = 40 + (80 - 32) / 2;
-    const int32_t iy1 = 60 + 5;
-    bool hover1 = containsPoint({40, 60, 80, 70}, cursor_x_, cursor_y_);
-    if (hover1) {
-        framebuffer.blendRect({40, 60, 80, 70}, {255, 255, 255, 30}, 255);
-        framebuffer.drawRect({40, 60, 80, 70}, {255, 255, 255, 50});
+    struct DesktopIcon {
+        int32_t y;
+        MaterialIcon icon;
+        const char* label;
+        Rgba tile;
+    };
+    const DesktopIcon icons[3] = {
+        {60, MaterialIcon::Monitor, "Monitor", {51, 80, 110, 255}},
+        {160, MaterialIcon::Brush, "Paint", {139, 26, 26, 255}},
+        {260, MaterialIcon::Apps, "Mines", {46, 125, 91, 255}},
+    };
+    for (const DesktopIcon& entry : icons) {
+        const Rect cell {40, entry.y, 80, 70};
+        if (containsPoint(cell, cursor_x_, cursor_y_)) {
+            framebuffer.blendRect(cell, {255, 255, 255, 30}, 255);
+            framebuffer.drawRect(cell, {255, 255, 255, 50});
+        }
+        constexpr int32_t kTileSize = 40;
+        const int32_t tile_x = cell.x + (cell.width - kTileSize) / 2;
+        const int32_t tile_y = cell.y + 4;
+        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9, entry.tile);
+        constexpr int32_t kGlyphSize = 28;
+        drawMaterialIcon(framebuffer, entry.icon,
+                         tile_x + (kTileSize - kGlyphSize) / 2,
+                         tile_y + (kTileSize - kGlyphSize) / 2,
+                         kGlyphSize, {255, 255, 255, 255});
+        // Label with a soft shadow so it stays readable on wallpaper.
+        const int32_t label_x = cell.x + (cell.width - stringWidth(entry.label)) / 2;
+        font.drawText(framebuffer, label_x + 1, cell.y + 53, entry.label, {0, 0, 0, 255});
+        font.drawText(framebuffer, label_x, cell.y + 52, entry.label, text_color);
     }
-    // Monitor Frame
-    framebuffer.fillRect({ix1, iy1, 32, 22}, {15, 20, 28, 255});
-    framebuffer.drawRect({ix1, iy1, 32, 22}, {100, 120, 160, 255});
-    // Stand
-    framebuffer.fillRect({ix1 + 14, iy1 + 22, 4, 4}, {100, 120, 160, 255});
-    framebuffer.fillRect({ix1 + 8, iy1 + 26, 16, 2}, {100, 120, 160, 255});
-    // Screen Wave (ECG/CPU wave)
-    framebuffer.fillRect({ix1 + 3, iy1 + 10, 6, 1}, {80, 255, 120, 255});
-    framebuffer.fillRect({ix1 + 9, iy1 + 4, 1, 12}, {80, 255, 120, 255});
-    framebuffer.fillRect({ix1 + 10, iy1 + 16, 1, 4}, {80, 255, 120, 255});
-    framebuffer.fillRect({ix1 + 10, iy1 + 4, 3, 1}, {80, 255, 120, 255});
-    framebuffer.fillRect({ix1 + 13, iy1 + 4, 1, 10}, {80, 255, 120, 255});
-    framebuffer.fillRect({ix1 + 14, iy1 + 14, 14, 1}, {80, 255, 120, 255});
-    // Label
-    font.drawText(framebuffer, 40 + (80 - stringWidth("Monitor")) / 2, 60 + 52, "Monitor", text_color);
-
-    // 2. Paint Icon
-    const int32_t ix2 = 40 + (80 - 32) / 2;
-    const int32_t iy2 = 160 + 5;
-    bool hover2 = containsPoint({40, 160, 80, 70}, cursor_x_, cursor_y_);
-    if (hover2) {
-        framebuffer.blendRect({40, 160, 80, 70}, {255, 255, 255, 30}, 255);
-        framebuffer.drawRect({40, 160, 80, 70}, {255, 255, 255, 50});
-    }
-    // Wood palette shape
-    framebuffer.fillRect({ix2 + 4, iy2 + 6, 24, 18}, {180, 130, 70, 255});
-    framebuffer.fillRect({ix2 + 8, iy2 + 3, 16, 3}, {180, 130, 70, 255});
-    framebuffer.fillRect({ix2 + 8, iy2 + 24, 16, 3}, {180, 130, 70, 255});
-    framebuffer.fillRect({ix2 + 1, iy2 + 9, 3, 12}, {180, 130, 70, 255});
-    framebuffer.fillRect({ix2 + 28, iy2 + 9, 3, 12}, {180, 130, 70, 255});
-    // Thumb hole
-    framebuffer.fillRect({ix2 + 6, iy2 + 12, 4, 4}, {32, 35, 42, 255});
-    // Color blobs
-    framebuffer.fillRect({ix2 + 12, iy2 + 7, 4, 4}, {255, 80, 80, 255}); // Red
-    framebuffer.fillRect({ix2 + 20, iy2 + 9, 4, 4}, {80, 220, 100, 255}); // Green
-    framebuffer.fillRect({ix2 + 20, iy2 + 16, 4, 4}, {255, 210, 80, 255}); // Yellow
-    framebuffer.fillRect({ix2 + 12, iy2 + 18, 4, 4}, {80, 150, 255, 255}); // Blue
-    // Diagonal brush
-    for (int d = 0; d < 12; ++d) {
-        framebuffer.fillRect({ix2 + 6 + d, iy2 + 22 - d, 2, 2}, {220, 220, 220, 255});
-    }
-    framebuffer.fillRect({ix2 + 18, iy2 + 10, 3, 3}, {100, 70, 40, 255});
-    // Label
-    font.drawText(framebuffer, 40 + (80 - stringWidth("Paint")) / 2, 160 + 52, "Paint", text_color);
-
-    // 3. Minesweeper Icon
-    const int32_t ix3 = 40 + (80 - 32) / 2;
-    const int32_t iy3 = 260 + 5;
-    bool hover3 = containsPoint({40, 260, 80, 70}, cursor_x_, cursor_y_);
-    if (hover3) {
-        framebuffer.blendRect({40, 260, 80, 70}, {255, 255, 255, 30}, 255);
-        framebuffer.drawRect({40, 260, 80, 70}, {255, 255, 255, 50});
-    }
-    // Spikes
-    framebuffer.fillRect({ix3 + 15, iy3 + 2, 2, 28}, {90, 95, 105, 255});
-    framebuffer.fillRect({ix3 + 2, iy3 + 15, 28, 2}, {90, 95, 105, 255});
-    for (int d = 0; d < 8; ++d) {
-        framebuffer.fillRect({ix3 + 6 + d, iy3 + 6 + d, 2, 2}, {90, 95, 105, 255});
-        framebuffer.fillRect({ix3 + 24 - d, iy3 + 6 + d, 2, 2}, {90, 95, 105, 255});
-    }
-    // Mine Body
-    framebuffer.fillRect({ix3 + 8, iy3 + 8, 16, 16}, {50, 55, 65, 255});
-    framebuffer.fillRect({ix3 + 10, iy3 + 6, 12, 20}, {50, 55, 65, 255});
-    framebuffer.fillRect({ix3 + 6, iy3 + 10, 20, 12}, {50, 55, 65, 255});
-    // Highlight
-    framebuffer.fillRect({ix3 + 10, iy3 + 10, 4, 4}, {120, 125, 135, 255});
-    // Blinker
-    framebuffer.fillRect({ix3 + 15, iy3 + 15, 2, 2}, {255, 60, 60, 255});
-    // Fuse
-    framebuffer.fillRect({ix3 + 20, iy3 + 4, 3, 3}, {140, 110, 70, 255});
-    framebuffer.fillRect({ix3 + 23, iy3 + 1, 2, 2}, {255, 220, 80, 255});
-    // Label
-    font.drawText(framebuffer, 40 + (80 - stringWidth("Mines")) / 2, 260 + 52, "Mines", text_color);
-
-
 }
 
 void Desktop::drawTaskbar(Framebuffer& framebuffer) {
     BitmapFont font;
     const int32_t y = static_cast<int32_t>(screen_height_) - kTaskbarHeight;
     const bool light = theme_ == AppTheme::Light;
-
-    // Enhanced taskbar background with gradient-like appearance
-    const Rgba bar_start = light ? Rgba {240, 242, 248, 250} : Rgba {30, 32, 38, 250};
+    const Rgba bar = light ? Rgba {240, 242, 248, 250} : Rgba {30, 32, 38, 250};
     const Rgba border = light ? Rgba {200, 205, 215, 255} : Rgba {60, 65, 75, 255};
+    const Rgba text = light ? Rgba {30, 38, 52, 255} : Rgba {232, 238, 248, 255};
 
-    // Draw taskbar background
-    framebuffer.blendRect({0, y, static_cast<int32_t>(screen_width_), kTaskbarHeight}, bar_start, 250);
+    framebuffer.blendRect({0, y, static_cast<int32_t>(screen_width_), kTaskbarHeight}, bar, 250);
     framebuffer.fillRect({0, y, static_cast<int32_t>(screen_width_), 1}, border);
 
-    // Draw "Sagami" logo/text on left
-    font.drawText(framebuffer, 12, y + 10, "Sagami", light ? Rgba {30, 38, 52, 255} : Rgba {232, 238, 248, 255});
+    // Start area: apps icon + name.
+    drawMaterialIcon(framebuffer, MaterialIcon::Apps, 12,
+                     y + (kTaskbarHeight - chrome::kTaskbarIconSize) / 2,
+                     chrome::kTaskbarIconSize, text);
+    font.drawText(framebuffer, 12 + chrome::kTaskbarIconSize + 6,
+                  y + (kTaskbarHeight - BitmapFont::line_height) / 2, "Sagami", text);
 
-    int32_t x = 80;
+    int32_t x = chrome::kTaskbarFirstButtonX;
     for (uint32_t i = 0; i < window_count; ++i) {
         const WindowModel& window = windows_[i];
         if ((!window.visible && !window.minimized) || window.closing) {
             continue;
         }
-
-        // Enhanced taskbar button with better proportions and hover-like effects
-        const int32_t button_width = 100;
-        const int32_t button_height = 28;
-        const int32_t button_spacing = 8;
-        const Rect rect {x, y + (kTaskbarHeight - button_height) / 2, button_width, button_height};
-
-        // Button background
-        Rgba button_bg = window.focused ?
-            (theme_ == AppTheme::Blue ? Rgba {36, 101, 190, 255} : Rgba {72, 88, 116, 255}) : // Active
-            (theme_ == AppTheme::Light ? Rgba {248, 250, 253, 200} : Rgba {43, 48, 58, 200}); // Inactive
-
-        // Button border
-        const Rgba button_border = window.focused ?
-            (theme_ == AppTheme::Blue ? Rgba {36, 101, 190, 255} : Rgba {72, 88, 116, 255}) :
-            (theme_ == AppTheme::Light ? Rgba {200, 205, 215, 100} : Rgba {60, 65, 75, 100});
-
-        framebuffer.fillRect(rect, button_bg);
-        framebuffer.drawRect(rect, button_border);
-
-        // Window icon placeholder (small colored square)
-        const int32_t icon_size = 16;
-        const Rect icon_rect {rect.x + 8, rect.y + (button_height - icon_size) / 2, icon_size, icon_size};
-        framebuffer.fillRect(icon_rect, window.focused ?
-            (theme_ == AppTheme::Blue ? Rgba {255, 255, 255, 255} : Rgba {200, 220, 255, 255}) :
-            (theme_ == AppTheme::Light ? Rgba {100, 120, 150, 180} : Rgba {180, 190, 210, 180}));
-
-        // Window title text
-        const int32_t text_x = icon_rect.x + icon_size + 6;
-        const int32_t max_text_width = rect.width - icon_size - 16; // Leave room for icon and padding
-        const int32_t text_width = stringWidth(window.title) * BitmapFont::advance;
-        const char* display_title = window.title;
-
-        // Truncate title if too long
-        if (text_width > max_text_width) {
-            // Simple truncation - in a real implementation we'd add "..."
-            // For now, we'll just limit drawing
-        }
-
-        font.drawText(framebuffer, text_x, rect.y + 8, display_title,
-            window.focused ? Rgba {255, 255, 255, 255} :
-            (theme_ == AppTheme::Light ? Rgba {30, 38, 52, 255} : Rgba {232, 238, 248, 255}));
-
-        // Minimized indicator (small dot)
-        if (window.minimized) {
-            const int32_t dot_size = 4;
-            const Rect dot_rect {rect.x + rect.width - dot_size - 4, rect.y + rect.height - dot_size - 4, dot_size, dot_size};
-            framebuffer.fillRect(dot_rect, window.focused ?
-                (theme_ == AppTheme::Blue ? Rgba {255, 255, 255, 255} : Rgba {200, 220, 255, 255}) :
-                (theme_ == AppTheme::Light ? Rgba {100, 120, 150, 180} : Rgba {180, 190, 210, 180}));
-        }
-
-        x += button_width + button_spacing;
-        if (x + button_width > static_cast<int32_t>(screen_width_) - 12) {
+        if (x + kTaskbarButtonWidth > static_cast<int32_t>(screen_width_) - 108) {
             break;
         }
+        const Rect rect {x, y + (kTaskbarHeight - chrome::kTaskbarButtonHeight) / 2,
+                         kTaskbarButtonWidth, chrome::kTaskbarButtonHeight};
+        const bool hover = containsPoint(rect, cursor_x_, cursor_y_);
+        Rgba button_bg = window.focused
+            ? (theme_ == AppTheme::Blue ? Rgba {36, 101, 190, 255} : Rgba {72, 88, 116, 255})
+            : (light ? Rgba {248, 250, 253, 200} : Rgba {43, 48, 58, 200});
+        if (hover && !window.focused) {
+            button_bg = light ? Rgba {232, 238, 248, 255} : Rgba {56, 62, 74, 255};
+        }
+        framebuffer.drawRoundedRect(rect, 6, button_bg);
+        const Rgba content = window.focused ? Rgba {255, 255, 255, 255} : text;
+        drawMaterialIcon(framebuffer, iconForWindowKind(window.kind),
+                         rect.x + 8,
+                         rect.y + (rect.height - chrome::kTaskbarIconSize) / 2,
+                         chrome::kTaskbarIconSize, content);
+        // Title, truncated with an ellipsis to fit the button.
+        const int32_t text_x = rect.x + 8 + chrome::kTaskbarIconSize + 6;
+        const int32_t max_chars = (rect.x + rect.width - 6 - text_x) / BitmapFont::advance;
+        char title_buffer[32];
+        int32_t chars = 0;
+        while (window.title[chars] != '\0' && chars < 31) {
+            title_buffer[chars] = window.title[chars];
+            ++chars;
+        }
+        if (chars > max_chars && max_chars >= 4) {
+            chars = max_chars;
+            title_buffer[chars - 3] = '.';
+            title_buffer[chars - 2] = '.';
+            title_buffer[chars - 1] = '.';
+        }
+        title_buffer[chars] = '\0';
+        font.drawText(framebuffer, text_x,
+                      rect.y + (rect.height - BitmapFont::line_height) / 2,
+                      title_buffer, content);
+        if (window.minimized) {
+            framebuffer.fillRect({rect.x + rect.width / 2 - 6, rect.y + rect.height - 3, 12, 2}, content);
+        }
+        x += kTaskbarButtonWidth + kTaskbarButtonGap;
     }
 
-    // System tray area on right (placeholder for clock, etc.)
-    const int32_t tray_width = 100;
-    const Rect tray_rect {static_cast<int32_t>(screen_width_) - tray_width - 8, y + 4, tray_width, kTaskbarHeight - 8};
-    framebuffer.fillRect(tray_rect, light ? Rgba {240, 242, 248, 100} : Rgba {35, 40, 50, 100});
-    framebuffer.drawRect(tray_rect, light ? Rgba {200, 205, 215, 150} : Rgba {50, 55, 65, 150});
-
-    // Clock placeholder
-    font.drawText(framebuffer, tray_rect.x + 8, tray_rect.y + 6, "12:00",
-        light ? Rgba {30, 38, 52, 255} : Rgba {232, 238, 248, 255});
+    // Tray: real RTC clock with a schedule icon (was a fixed
+    // "12:00" placeholder).
+    const DateTime now = readRtcDateTime();
+    char clock_text[6] = {
+        static_cast<char>('0' + now.hour / 10), static_cast<char>('0' + now.hour % 10), ':',
+        static_cast<char>('0' + now.minute / 10), static_cast<char>('0' + now.minute % 10), '\0',
+    };
+    const int32_t clock_width = stringWidth(clock_text);
+    const int32_t clock_x = static_cast<int32_t>(screen_width_) - 12 - clock_width;
+    drawMaterialIcon(framebuffer, MaterialIcon::Schedule,
+                     clock_x - chrome::kTaskbarIconSize - 6,
+                     y + (kTaskbarHeight - chrome::kTaskbarIconSize) / 2,
+                     chrome::kTaskbarIconSize, text);
+    font.drawText(framebuffer, clock_x,
+                  y + (kTaskbarHeight - BitmapFont::line_height) / 2, clock_text, text);
 }
 
 void Desktop::drawContextMenu(Framebuffer& framebuffer) {
@@ -390,13 +359,19 @@ void Desktop::drawContextMenu(Framebuffer& framebuffer) {
     framebuffer.drawRect(context_menu_frame_, {100, 100, 100, 255});
 
     const char* labels[kContextMenuItems] = {"Open Terminal", "Open Files", "Open Settings", "About SagamiOS"};
+    const MaterialIcon icons[kContextMenuItems] = {
+        MaterialIcon::Terminal, MaterialIcon::Folder,
+        MaterialIcon::Settings, MaterialIcon::Info,
+    };
     for (uint32_t i = 0; i < kContextMenuItems; ++i) {
         const int32_t item_y = context_menu_frame_.y + static_cast<int32_t>(i) * kContextMenuItemHeight;
         if (cursor_x_ >= context_menu_frame_.x && cursor_x_ < context_menu_frame_.x + context_menu_frame_.width &&
             cursor_y_ >= item_y && cursor_y_ < item_y + kContextMenuItemHeight) {
             framebuffer.fillRect({context_menu_frame_.x + 1, item_y + 1, context_menu_frame_.width - 2, kContextMenuItemHeight - 2}, {55, 80, 120, 255});
         }
-        font.drawText(framebuffer, context_menu_frame_.x + 10, item_y + 6, labels[i], {245, 245, 245, 255});
+        drawMaterialIcon(framebuffer, icons[i], context_menu_frame_.x + 8,
+                         item_y + (kContextMenuItemHeight - 16) / 2, 16, {245, 245, 245, 255});
+        font.drawText(framebuffer, context_menu_frame_.x + 32, item_y + 5, labels[i], {245, 245, 245, 255});
     }
 }
 
