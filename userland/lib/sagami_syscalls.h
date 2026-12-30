@@ -185,3 +185,9 @@ static inline int sagami_python_app_launch(void) {
 static inline int sagami_mprotect(void* address, int length, int prot) {
     return (int)sagami_syscall3(38, (long)address, length, prot);
 }
+
+// Set this process's user GS base (0 clears it). The Win32 runtime
+// points GS at a TEB block while a PE program runs.
+static inline int sagami_set_user_gs_base(void* address) {
+    return (int)sagami_syscall3(39, (long)address, 0, 0);
+}

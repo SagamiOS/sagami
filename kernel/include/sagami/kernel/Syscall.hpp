@@ -48,6 +48,12 @@ enum class SyscallNumber : uint32_t {
     // Writable pages stay non-executable (W^X). The Win32 loader uses
     // this to make PE code pages executable after loading them.
     Mprotect = 38,
+    // Set the calling process's user GS base (0 clears it). The
+    // Win32 runtime points GS at a TEB block so real Windows
+    // programs can read gs:0x30 (TEB self) and gs:0x60 (PEB) the
+    // way their CRT startup does. Per-process, restored on every
+    // task switch like the FS base.
+    SetUserGsBase = 39,
 };
 
 struct KernelSystemInfo {

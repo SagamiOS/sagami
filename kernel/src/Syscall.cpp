@@ -104,6 +104,24 @@ uintptr_t sysMprotect(SyscallRegisters& registers) {
     return 0;
 }
 
+uintptr_t sysSetUserGsBase(SyscallRegisters& registers) {
+    const uintptr_t value = registers.rbx;
+    if (value != 0 && (value < kUserBase || value >= kUserLimit)) {
+        return static_cast<uintptr_t>(-22); // EINVAL
+    }
+    UserProcess* current = currentProcess();
+    if (current == nullptr) {
+        return static_cast<uintptr_t>(-1); // EPERM
+    }
+    current->gs_base = value;
+    // Kernel GS is active here, so the user GS base lives in
+    // KERNEL_GS_BASE; swapgs on the way back to ring 3 installs it.
+    asm volatile("wrmsr" : : "c"(0xC0000102u),
+                 "a"(static_cast<uint32_t>(value)),
+                 "d"(static_cast<uint32_t>(value >> 32)));
+    return 0;
+}
+
 uintptr_t sysRead(SyscallRegisters& registers) {
     const uint32_t fd = static_cast<uint32_t>(registers.rbx);
     if (registers.rdx > kMaxIoLength) {
@@ -584,6 +602,8 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::PythonAppLaunch)] =
         sysPythonAppLaunch;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mprotect)] = sysMprotect;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::SetUserGsBase)] =
+        sysSetUserGsBase;
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {

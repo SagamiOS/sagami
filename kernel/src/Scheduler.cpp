@@ -38,6 +38,15 @@ void writeFsBase(uintptr_t value) {
                  "d"(static_cast<uint32_t>(value >> 32)));
 }
 
+// User GS base (Win32 TEB) is per-process state too. The scheduler
+// runs with kernel GS active, so the incoming task's user GS goes
+// into KERNEL_GS_BASE and swapgs installs it on ring-3 resume.
+void writeUserGsBase(uintptr_t value) {
+    asm volatile("wrmsr" : : "c"(0xC0000102u),
+                 "a"(static_cast<uint32_t>(value)),
+                 "d"(static_cast<uint32_t>(value >> 32)));
+}
+
 } // namespace
 
 void initializeScheduler() {
@@ -98,6 +107,9 @@ uintptr_t schedule(InterruptFrame* frame) {
         writeFsBase(g_tasks[next].process != nullptr
                         ? g_tasks[next].process->fs_base
                         : 0);
+        writeUserGsBase(g_tasks[next].process != nullptr
+                            ? g_tasks[next].process->gs_base
+                            : 0);
         if (g_tasks[next].process != nullptr && !g_logged_user_switch) {
             g_logged_user_switch = true;
             serialWrite("scheduler: switching to user task\n");

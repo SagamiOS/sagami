@@ -642,16 +642,26 @@ uintptr_t linuxArchPrctl(SyscallRegisters& registers) {
         }
         return 0;
     case kArchGetGs: {
-        // User GS base is 0; the kernel per-CPU block lives in
-        // KERNEL_GS_BASE and is not user-visible.
-        const uint64_t zero = 0;
-        if (!copyToUser(registers.rsi, &zero, sizeof(zero))) {
+        // The kernel per-CPU block lives in KERNEL_GS_BASE while in
+        // the kernel and is not user-visible; the user GS base is
+        // per-process state (0 unless set).
+        const uint64_t value = process->gs_base;
+        if (!copyToUser(registers.rsi, &value, sizeof(value))) {
             return error(kEFAULT);
         }
         return 0;
     }
-    case kArchSetGs:
-        return error(kEPERM);
+    case kArchSetGs: {
+        const uintptr_t value = registers.rsi;
+        if (value != 0 && (value < kUserBase || value >= kUserLimit)) {
+            return error(kEPERM);
+        }
+        process->gs_base = value;
+        asm volatile("wrmsr" : : "c"(0xC0000102u),
+                     "a"(static_cast<uint32_t>(value)),
+                     "d"(static_cast<uint32_t>(value >> 32)));
+        return 0;
+    }
     default:
         return error(kEINVAL);
     }

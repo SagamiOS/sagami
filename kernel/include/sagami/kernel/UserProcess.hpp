@@ -66,6 +66,7 @@ struct UserProcess {
     uintptr_t brk_current = 0;
     uintptr_t mmap_next = 0; // bump pointer for anonymous mappings
     uintptr_t fs_base = 0;   // arch_prctl ARCH_SET_FS value
+    uintptr_t gs_base = 0;   // user GS base (Win32 TEB; 0 = none)
     uintptr_t clear_child_tid = 0;
     uintptr_t robust_list = 0;
     uint64_t signal_mask = 0;
