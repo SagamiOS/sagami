@@ -16,7 +16,7 @@
 
 #define W32_IMAGE_ADDRESS 0x45000000ul
 #define W32_IMAGE_MAX (32u * 1024u * 1024u)
-#define W32_MAX_STUBS 256
+#define W32_MAX_STUBS 1024 // a shell binary misses hundreds of APIs
 
 static int w32_stub_count;
 static char w32_stub_names[W32_MAX_STUBS][64];
@@ -192,9 +192,10 @@ static int w32_resolve_imports(unsigned char* image,
                                const struct W32PeInfo* info,
                                int* missing_count) {
     *missing_count = 0;
-    if (!info->import_rva) return 1;
-    const unsigned char* desc = image + info->import_rva;
-    for (int d = 0; d < 256; ++d, desc += 20) {
+    const unsigned char* desc =
+        info->import_rva ? image + info->import_rva
+                         : (const unsigned char*)0;
+    for (int d = 0; desc && d < 256; ++d, desc += 20) {
         w32_u32 name_rva = w32_pe_u32(desc + 12);
         w32_u32 first_thunk = w32_pe_u32(desc + 16);
         if (!name_rva && !first_thunk) break;
@@ -240,9 +241,17 @@ static int w32_resolve_imports(unsigned char* image,
     if (info->delay_rva) {
         const unsigned char* desc2 = image + info->delay_rva;
         for (int d = 0; d < 64; ++d, desc2 += 32) {
+            w32_u32 attributes = w32_pe_u32(desc2);
             w32_u32 name_rva = w32_pe_u32(desc2 + 4);
             w32_u32 iat_rva = w32_pe_u32(desc2 + 12);
             w32_u32 int_rva = w32_pe_u32(desc2 + 16);
+            if (!(attributes & 1)) {
+                // Legacy VA-based descriptor: fields are virtual
+                // addresses at the preferred image base.
+                name_rva -= (w32_u32)info->image_base;
+                iat_rva -= (w32_u32)info->image_base;
+                int_rva -= (w32_u32)info->image_base;
+            }
             if (!name_rva && !iat_rva) break;
             const char* dll = (const char*)(image + name_rva);
             const unsigned char* lookup = image + int_rva;
@@ -313,6 +322,8 @@ static void w32_reset_runtime(void) {
         w32_menu_items[i].used = 0;
     w32_menu_close();
     w32_shell_reset();
+    w32_explorer_reset();
+    w32_explorer_user_reset();
     w32_menu_owner = -1;
     w32_menu_track = 0;
     w32_menu_loop_active = 0;
