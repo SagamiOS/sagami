@@ -19,12 +19,13 @@ AS := gcc
 
 # Same freestanding flags as the top-level userland build, plus the
 # shim headers ahead of any system headers and doomgeneric's defines.
-# FEATURE_SOUND / FEATURE_MULTIPLAYER stay off (upstream defaults in
-# doomfeatures.h), so i_sound.c compiles to its dummy backend.
+# FEATURE_SOUND is enabled: platform/sound_sagami.c provides the
+# DG_sound_module/DG_music_module that i_sound.c then expects,
+# feeding /dev/dsp. FEATURE_MULTIPLAYER stays off.
 CFLAGS := -m64 -mcmodel=large -mno-red-zone -O2 -std=c11 \
 	-ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib \
 	-fno-builtin -Wall -Wextra \
-	-DNORMALUNIX -DLINUX \
+	-DNORMALUNIX -DLINUX -DFEATURE_SOUND \
 	-Ishim/include -I$(DOOM_SRC) -I$(REPO_ROOT)/userland/lib -Ishim
 ASFLAGS := -m64 -mcmodel=large -mno-red-zone -ffreestanding -fno-pic -fno-pie
 
@@ -47,11 +48,16 @@ DOOM_SOURCES := dummy.c am_map.c doomdef.c doomstat.c dstrings.c \
 
 DOOM_OBJECTS := $(addprefix $(BUILD_DIR)/,$(DOOM_SOURCES:.c=.o))
 LOCAL_OBJECTS := $(BUILD_DIR)/doomgeneric_sagami.o \
-	$(BUILD_DIR)/input_sagami.o \
+	$(BUILD_DIR)/input_sagami.o $(BUILD_DIR)/sound_sagami.o \
+	$(BUILD_DIR)/mixer_sagami.o $(BUILD_DIR)/mus_sagami.o \
 	$(BUILD_DIR)/libc.o $(BUILD_DIR)/stdio.o $(BUILD_DIR)/start.o
 
 .PHONY: all clean check-sources
 all: $(BUILD_DIR)/doom.elf
+
+# Rebuild everything when flags in this file change (object rules do
+# not track header/flag changes otherwise).
+$(DOOM_OBJECTS) $(LOCAL_OBJECTS): Makefile
 
 check-sources:
 	@test -f "$(DOOM_SRC)/doomgeneric.h" || { \
@@ -69,6 +75,15 @@ $(BUILD_DIR)/doomgeneric_sagami.o: platform/doomgeneric_sagami.c platform/input_
 	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
 
 $(BUILD_DIR)/input_sagami.o: platform/input_sagami.c platform/input_sagami.h | $(BUILD_DIR) check-sources
+	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
+
+$(BUILD_DIR)/sound_sagami.o: platform/sound_sagami.c platform/mixer_sagami.h platform/mus_sagami.h | $(BUILD_DIR) check-sources
+	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
+
+$(BUILD_DIR)/mixer_sagami.o: platform/mixer_sagami.c platform/mixer_sagami.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
+
+$(BUILD_DIR)/mus_sagami.o: platform/mus_sagami.c platform/mus_sagami.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iplatform -c $< -o $@
 
 $(BUILD_DIR)/libc.o: shim/libc.c | $(BUILD_DIR)
