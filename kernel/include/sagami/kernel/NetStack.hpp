@@ -124,4 +124,16 @@ int32_t netDhcpAcquire(uint32_t timeout_ms);
 // (no such name/record), -101 (no DNS configured) or -110 (timeout).
 int32_t dnsResolve(const char* hostname, Ipv4Address& out, uint32_t timeout_ms);
 
+// Minimal TCP client. Handles are small integers, not file descriptors.
+// tcpConnect returns a handle or a negative errno (-110 timeout,
+// -111 refused, -101 unreachable). tcpSend blocks while the peer
+// window is full. tcpReceive returns bytes read, 0 on peer close,
+// -11 on timeout and -104 on reset.
+int32_t tcpConnect(Ipv4Address destination, uint16_t port, uint32_t timeout_ms);
+bool tcpIsConnected(int32_t handle);
+int32_t tcpSend(int32_t handle, const uint8_t* data, uint32_t length);
+int32_t tcpReceive(int32_t handle, uint8_t* out, uint32_t capacity,
+                   uint32_t timeout_ms);
+int32_t tcpClose(int32_t handle);
+
 } // namespace sagami::kernel

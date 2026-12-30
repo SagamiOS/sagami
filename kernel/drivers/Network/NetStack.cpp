@@ -144,6 +144,7 @@ void netStackInitialize() {
     netdetail::udpReset();
     netdetail::dhcpInitialize();
     netdetail::dnsReset();
+    netdetail::tcpReset();
 }
 
 void netStackPoll() {
@@ -161,6 +162,7 @@ void netStackPoll() {
         dispatchFrame(g_rx_frame, static_cast<uint32_t>(length));
     }
     netdetail::dhcpTick();
+    netdetail::tcpTick();
     g_polling = false;
 }
 

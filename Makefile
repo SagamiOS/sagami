@@ -153,6 +153,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Network/Udp.cpp \
 	kernel/drivers/Network/Dhcp.cpp \
 	kernel/drivers/Network/Dns.cpp \
+	kernel/drivers/Network/Tcp.cpp \
 	kernel/drivers/Storage/Ata.cpp \
 	kernel/drivers/Storage/Fat32.cpp \
 	kernel/drivers/Video/Bga.cpp \

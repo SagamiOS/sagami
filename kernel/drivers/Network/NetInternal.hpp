@@ -133,4 +133,10 @@ void dhcpTick();
 // Dns.cpp
 void dnsReset();
 
+// Tcp.cpp
+void tcpReset();
+void tcpTick();
+void tcpHandle(Ipv4Address source, Ipv4Address destination,
+               const uint8_t* payload, uint32_t length);
+
 } // namespace sagami::kernel::netdetail
