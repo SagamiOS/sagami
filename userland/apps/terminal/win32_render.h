@@ -44,16 +44,26 @@ typedef long long w32_i64;
 #define W32_MENUBAR_H 24
 #define W32_MENU_ITEM_H 24
 #define W32_MENU_SEP_H 9
-#define W32_MAX_MENUS 32
-#define W32_MAX_MENU_ITEMS 64
-#define W32_MENU_MAX_DEPTH 4
-// MF_* item flags.
+#define W32_MAX_MENUS 64
+#define W32_MAX_MENU_ITEMS 256
+#define W32_MENU_MAX_DEPTH 8
+// MF_* / MFT_* / MFS_* item flags (standard Win32 values).
 #define W32_MF_GRAYED 0x0001u
 #define W32_MF_DISABLED 0x0002u
+#define W32_MF_BITMAP 0x0004u
 #define W32_MF_CHECKED 0x0008u
 #define W32_MF_POPUP 0x0010u
+#define W32_MF_MENUBARBREAK 0x0020u
+#define W32_MF_MENUBREAK 0x0040u
+#define W32_MF_HILITE 0x0080u
+#define W32_MF_OWNERDRAW 0x0100u
+#define W32_MFT_RADIOCHECK 0x0200u
 #define W32_MF_SEPARATOR 0x0800u
+#define W32_MFS_DEFAULT 0x1000u
 #define W32_MF_BYPOSITION 0x0400u
+// SagamiOS extension (not a Windows flag): item stays in the menu
+// but is skipped by layout, hit-testing and keyboard navigation.
+#define W32_MENU_HIDDEN 0x00010000u
 
 enum W32ControlKind {
     W32_CTRL_NONE = 0,
@@ -118,7 +128,12 @@ static struct W32Class w32_classes[W32_MAX_CLASSES];
 struct W32Menu {
     int used;
     int is_popup;
+    w32_u32 style;      // MENUINFO dwStyle (MNS_*)
+    void* bg_brush;     // MENUINFO hbrBack (recorded, not painted)
+    w32_u32 help_id;    // MENUINFO dwContextHelpID
+    w32_u64 menu_data;  // MENUINFO dwMenuData
 };
+#define W32_MENU_ICON 16
 struct W32MenuItem {
     int used;
     int menu;    // owning menu index
@@ -126,6 +141,10 @@ struct W32MenuItem {
     int submenu; // menu index or -1
     w32_u32 flags;
     w32_u64 id;
+    w32_u64 data;       // MENUITEMINFO dwItemData
+    void* bitmap;       // hbmpItem / MF_BITMAP handle, if any
+    int has_icon;       // icon[] holds a 16x16 copy of the bitmap
+    w32_u32 icon[W32_MENU_ICON * W32_MENU_ICON];
     char text[64];
 };
 static struct W32Menu w32_menus[W32_MAX_MENUS];
@@ -148,6 +167,9 @@ static int w32_menu_track = 0;    // TrackPopupMenu modal loop active
 static int w32_menu_track_return = 0; // TPM_RETURNCMD
 static int w32_menu_track_done = 0;
 static int w32_menu_track_result = 0;
+static w32_u32 w32_menu_track_flags = 0; // TPM_* of the tracked popup
+static int w32_menu_kbd_bar = -1; // keyboard-focused bar item or -1
+static int w32_menu_loop_active = 0; // WM_ENTERMENULOOP delivered
 
 static int w32_menu_index_of(void* hmenu) {
     w32_u64 v = (w32_u64)(unsigned long)hmenu;
@@ -177,6 +199,9 @@ static int w32_menu_item_at(int menu, int pos) {
 static int w32_menu_item_enabled(struct W32MenuItem* item) {
     return item && !(item->flags & (W32_MF_GRAYED | W32_MF_DISABLED));
 }
+static int w32_menu_item_visible(struct W32MenuItem* item) {
+    return item && !(item->flags & W32_MENU_HIDDEN);
+}
 // Height the menu bar takes from the client area (0 = no bar).
 static int w32_menu_bar_height(struct W32Window* win) {
     if (!win || win->parent >= 0) return 0;
@@ -188,6 +213,7 @@ static void w32_menu_close(void) {
     w32_menu_depth = 0;
     w32_menu_bar_pos = -1;
     w32_menu_press = 0;
+    w32_menu_kbd_bar = -1;
 }
 static sagami_window_t w32_frame;
 static int w32_frame_open;
@@ -903,6 +929,10 @@ static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
         int at = w32_menu_item_at(menu, i);
         if (at < 0) return 0;
         struct W32MenuItem* item = &w32_menu_items[at];
+        if (!w32_menu_item_visible(item)) {
+            if (i == pos) return 0;
+            continue;
+        }
         int iw = w32_menu_label_width(item->text, '\t') +
                  W32_MENU_PAD * 2;
         if (i == pos) {
@@ -937,6 +967,7 @@ static void w32_menu_popup_size(int menu, int* w, int* h) {
         int at = w32_menu_item_at(menu, i);
         if (at < 0) continue;
         struct W32MenuItem* item = &w32_menu_items[at];
+        if (!w32_menu_item_visible(item)) continue;
         height += w32_menu_item_height(item);
         if (item->flags & W32_MF_SEPARATOR) continue;
         int iw = W32_MENU_GUTTER +
@@ -946,6 +977,11 @@ static void w32_menu_popup_size(int menu, int* w, int* h) {
             iw += 24 + w32_menu_label_width(shortcut, '\0');
         if (iw > width) width = iw;
     }
+    // Long labels are ellipsized at draw time instead of letting
+    // the popup grow past the frame.
+    if (w32_frame_open && width > (int)w32_frame.width - 8)
+        width = (int)w32_frame.width - 8;
+    if (width < 60) width = 60;
     *w = width;
     *h = height;
 }
@@ -980,6 +1016,10 @@ static int w32_menu_level_item_rect(int level, int pos, int* x, int* y,
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(lv->menu, i);
         if (at < 0) return 0;
+        if (!w32_menu_item_visible(&w32_menu_items[at])) {
+            if (i == pos) return 0;
+            continue;
+        }
         int ih = w32_menu_item_height(&w32_menu_items[at]);
         if (i == pos) {
             *x = lv->x + 2;
@@ -1042,6 +1082,8 @@ static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
                    w32_menu_depth > 0;
         int hover = w32_menu_hover_bar_window == index &&
                     w32_menu_hover_bar_pos == i;
+        if (w32_menu_owner == index && w32_menu_kbd_bar == i)
+            hover = 1;
         if ((open || hover) && w32_menu_item_enabled(item)) {
             w32_fill_rect(c, x, y + 1, iw, ih - 2,
                           w32_rgb(204, 232, 255));
@@ -1092,14 +1134,84 @@ static void w32_draw_menu_popups(void) {
             }
             w32_u32 color = enabled ? w32_rgb(0, 0, 0)
                                     : w32_rgb(141, 141, 141);
-            if (item->flags & W32_MF_CHECKED) {
-                int cx = x + 8, cy = y + h / 2;
-                w32_line(&c, cx, cy, cx + 4, cy + 5, color, 2);
-                w32_line(&c, cx + 4, cy + 5, cx + 11, cy - 6, color, 2);
+            if (item->has_icon) {
+                // 16x16 copy of hbmpItem / the MF_BITMAP bitmap,
+                // stored as COLORREF pixels when the item was set.
+                int ix = x + (W32_MENU_GUTTER - W32_MENU_ICON) / 2;
+                int iy = y + (h - W32_MENU_ICON) / 2;
+                for (int py = 0; py < W32_MENU_ICON; ++py)
+                    for (int px = 0; px < W32_MENU_ICON; ++px) {
+                        w32_u32 p =
+                            item->icon[py * W32_MENU_ICON + px];
+                        if ((p >> 24) == 0) continue;
+                        w32_canvas_put(
+                            &c, ix + px, iy + py,
+                            w32_rgb((int)(p & 0xFF),
+                                    (int)((p >> 8) & 0xFF),
+                                    (int)((p >> 16) & 0xFF)));
+                    }
+            } else if (item->flags & W32_MF_CHECKED) {
+                // Windows 7 style: highlighted box in the gutter.
+                if (enabled && lv->hover != i) {
+                    w32_fill_rect(&c, x + 3, y + 2,
+                                  W32_MENU_GUTTER - 6, h - 4,
+                                  w32_rgb(204, 232, 255));
+                    w32_frame_rect(&c, x + 3, y + 2,
+                                   W32_MENU_GUTTER - 6, h - 4,
+                                   w32_rgb(153, 209, 255));
+                }
+                if (item->flags & W32_MFT_RADIOCHECK) {
+                    int cx = x + W32_MENU_GUTTER / 2, cy = y + h / 2;
+                    for (int dy = -4; dy <= 4; ++dy)
+                        for (int dx = -4; dx <= 4; ++dx)
+                            if (dx * dx + dy * dy <= 16)
+                                w32_canvas_put(&c, cx + dx, cy + dy,
+                                               color);
+                } else {
+                    int cx = x + 8, cy = y + h / 2;
+                    w32_line(&c, cx, cy, cx + 4, cy + 5, color, 2);
+                    w32_line(&c, cx + 4, cy + 5, cx + 11, cy - 6,
+                             color, 2);
+                }
             }
             int ty = y + (h - W32_MENU_FONT_H) / 2 - 1;
-            w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
-                                item->text, '\t', color);
+            int label_max = w - W32_MENU_GUTTER - 24;
+            const char* sc0 = w32_menu_shortcut(item->text);
+            if (sc0)
+                label_max -= 24 + w32_menu_label_width(sc0, '\0');
+            if (w32_menu_label_width(item->text, '\t') > label_max &&
+                label_max > 24) {
+                // Ellipsize: draw what fits, then "...".
+                char clipped[64];
+                int used = 0, ci = 0;
+                for (int k = 0; item->text[k] && item->text[k] != '\t' &&
+                                ci + 4 < (int)sizeof(clipped);
+                     ++k) {
+                    int adv = sagami_font_char_advance(
+                                  (unsigned char)item->text[k]) *
+                              W32_MENU_FONT_H / 17;
+                    if (item->text[k] != '&' &&
+                        used + adv > label_max - 18)
+                        break;
+                    if (item->text[k] != '&') used += adv;
+                    clipped[ci++] = item->text[k];
+                }
+                clipped[ci++] = '.';
+                clipped[ci++] = '.';
+                clipped[ci++] = '.';
+                clipped[ci] = '\0';
+                w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
+                                    clipped, '\0', color);
+                if (item->flags & W32_MFS_DEFAULT)
+                    w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 5,
+                                        ty, clipped, '\0', color);
+            } else {
+                w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 4, ty,
+                                    item->text, '\t', color);
+                if (item->flags & W32_MFS_DEFAULT)
+                    w32_menu_draw_label(&c, x + W32_MENU_GUTTER + 5,
+                                        ty, item->text, '\t', color);
+            }
             const char* shortcut = w32_menu_shortcut(item->text);
             if (shortcut) {
                 int sw = w32_menu_label_width(shortcut, '\0');

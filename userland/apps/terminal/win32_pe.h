@@ -308,7 +308,13 @@ static void w32_reset_runtime(void) {
     for (int i = 0; i < W32_MAX_CLASSES; ++i) w32_classes[i].used = 0;
     for (int i = 0; i < W32_MAX_TIMERS; ++i) w32_timers[i].used = 0;
     for (int i = 0; i < W32_MAX_GDI; ++i) w32_gdi[i].used = 0;
-    for (int i = 0; i < 64; ++i) w32_menu_items[i].used = 0;
+    for (int i = 0; i < W32_MAX_MENUS; ++i) w32_menus[i].used = 0;
+    for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
+        w32_menu_items[i].used = 0;
+    w32_menu_close();
+    w32_menu_owner = -1;
+    w32_menu_track = 0;
+    w32_menu_loop_active = 0;
     w32_queue_head = w32_queue_tail = 0;
     w32_top_index = -1;
     w32_focus_index = -1;
