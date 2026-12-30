@@ -68,6 +68,26 @@ static void py_tk_oval(int x, int y, int w, int h, unsigned int fill,
     }
 }
 
+static void py_tk_blend_pixel(int x, int y, unsigned int color, int alpha) {
+    if (py_tk_pixels == PY_NONE || alpha <= 0) return;
+    if (x < 0 || x >= py_tk_frame_w || y < 0 || y >= py_tk_frame_h) return;
+    if (py_tk_clip_w > 0 &&
+        (x < py_tk_clip_x || x >= py_tk_clip_x + py_tk_clip_w ||
+         y < py_tk_clip_y || y >= py_tk_clip_y + py_tk_clip_h)) {
+        return;
+    }
+    unsigned int dst = py_tk_pixels[y * py_tk_frame_w + x];
+    int inv = 255 - alpha;
+    int r = ((int)((color >> 16) & 0xFF) * alpha +
+             (int)((dst >> 16) & 0xFF) * inv) / 255;
+    int g = ((int)((color >> 8) & 0xFF) * alpha +
+             (int)((dst >> 8) & 0xFF) * inv) / 255;
+    int b = ((int)(color & 0xFF) * alpha + (int)(dst & 0xFF) * inv) / 255;
+    py_tk_pixels[y * py_tk_frame_w + x] =
+        0xFF000000u | ((unsigned int)r << 16) | ((unsigned int)g << 8) |
+        (unsigned int)b;
+}
+
 static void py_tk_draw_text(int x, int y, const char* text, int length,
                             unsigned int color) {
     if (py_tk_pixels == PY_NONE) return;
@@ -80,18 +100,16 @@ static void py_tk_draw_text(int x, int y, const char* text, int length,
             cursor_y += SAGAMI_FONT_HEIGHT;
             continue;
         }
-        if (c < SAGAMI_FONT_FIRST || c > SAGAMI_FONT_LAST) c = '?';
-        const unsigned short* glyph =
-            sagami_font_glyphs[c - SAGAMI_FONT_FIRST];
         for (int row = 0; row < SAGAMI_FONT_HEIGHT; ++row) {
-            unsigned short bits = glyph[row];
             for (int col = 0; col < SAGAMI_FONT_WIDTH; ++col) {
-                if (bits & (1u << (10 - col))) {
-                    py_tk_fill(cursor_x + col, cursor_y + row, 1, 1, color);
+                int alpha = sagami_font_pixel(c, row, col);
+                if (alpha > 0) {
+                    py_tk_blend_pixel(cursor_x + col, cursor_y + row, color,
+                                      alpha);
                 }
             }
         }
-        cursor_x += SAGAMI_FONT_ADVANCE;
+        cursor_x += sagami_font_char_advance(c);
     }
 }
 
@@ -216,7 +234,8 @@ static void py_tk_draw_dropdown(struct PyTkOpenMenu* open) {
             item.o->items[5].o->length > 0) {
             int accel_len = item.o->items[5].o->length;
             py_tk_draw_text(open->x + open->w - 18 -
-                                accel_len * SAGAMI_FONT_ADVANCE,
+                                sagami_font_text_width(
+                                    item.o->items[5].o->text, accel_len),
                             y + 3, item.o->items[5].o->text, accel_len,
                             disabled ? PY_TK_DISABLED : PY_TK_MUTED);
         }
@@ -528,17 +547,22 @@ static void py_tk_draw_widget(struct PyObj* obj) {
                 shown = masked;
                 shown_len = n;
             }
-            int visible = (w - 14) / SAGAMI_FONT_ADVANCE;
             int start = 0;
-            if (obj->gui_cursor > visible) start = obj->gui_cursor - visible;
+            while (start < obj->gui_cursor &&
+                   sagami_font_text_width(shown + start,
+                                          obj->gui_cursor - start) >
+                       w - 14) {
+                ++start;
+            }
             if (start > shown_len) start = shown_len;
-            int draw_len = shown_len - start;
-            if (draw_len > visible) draw_len = visible;
+            int draw_len = sagami_font_fit_chars(shown + start,
+                                                 shown_len - start, w - 14);
             py_tk_draw_text(x + 7, y + (h - SAGAMI_FONT_HEIGHT) / 2,
                             shown + start, draw_len, fg);
             if ((obj->gui_state & PY_TK_FOCUSED) && !disabled) {
-                int caret_x = x + 7 + (obj->gui_cursor - start) *
-                                          SAGAMI_FONT_ADVANCE;
+                int caret_x = x + 7 + sagami_font_text_width(
+                                          shown + start,
+                                          obj->gui_cursor - start);
                 py_tk_fill(caret_x, y + 5, 1, h - 10, PY_TK_FG);
             }
             break;
@@ -594,7 +618,9 @@ static void py_tk_draw_widget(struct PyObj* obj) {
                     cursor_line < offset + visible) {
                     int col = at - line_start - offset_x;
                     if (col >= 0 && col <= visible_x) {
-                        py_tk_fill(x + 7 + col * SAGAMI_FONT_ADVANCE,
+                        py_tk_fill(x + 7 + sagami_font_text_width(
+                                               shown + line_start + offset_x,
+                                               col),
                                    y + 6 + (cursor_line - offset) *
                                                SAGAMI_FONT_HEIGHT,
                                    1, SAGAMI_FONT_HEIGHT - 2, PY_TK_FG);

@@ -465,14 +465,14 @@ static void py_tk_menu_size(struct PyObj* menu, int* width, int* height) {
     for (int i = 0; i < py_tk_menu_count(menu); ++i) {
         PyValue item = py_tk_menu_item(menu, i);
         int label_len = 0;
-        py_tk_menu_item_label(item, &label_len);
-        int accel_len = 0;
+        const char* label = py_tk_menu_item_label(item, &label_len);
+        int accel_w = 0;
         if (item.o->count > 5 && item.o->items[5].type == PY_T_STR) {
-            accel_len = item.o->items[5].o->length;
+            accel_w = sagami_font_text_width(item.o->items[5].o->text,
+                                             item.o->items[5].o->length);
         }
-        int item_w = 28 + label_len * SAGAMI_FONT_ADVANCE +
-                     (accel_len > 0 ? 16 + accel_len * SAGAMI_FONT_ADVANCE
-                                    : 0) +
+        int item_w = 28 + sagami_font_text_width(label, label_len) +
+                     (accel_w > 0 ? 16 + accel_w : 0) +
                      (py_streq(py_tk_menu_item_type(item), "cascade") ? 14
                                                                       : 0);
         if (item_w > w) w = item_w;
@@ -505,8 +505,8 @@ static int py_tk_menu_item_y(struct PyObj* menu, int index) {
 static int py_tk_menubar_entry_w(PyValue item) {
     if (py_streq(py_tk_menu_item_type(item), "separator")) return 10;
     int label_len = 0;
-    py_tk_menu_item_label(item, &label_len);
-    return label_len * SAGAMI_FONT_ADVANCE + 20;
+    const char* label = py_tk_menu_item_label(item, &label_len);
+    return sagami_font_text_width(label, label_len) + 20;
 }
 
 // ---- colors ----
@@ -607,11 +607,11 @@ static void py_tk_text_metrics(const char* text, int length, int* width,
             line = 0;
             ++lines;
         } else {
-            ++line;
+            line += sagami_font_char_advance((unsigned char)text[i]);
         }
     }
     if (line > max_line) max_line = line;
-    *width = max_line * SAGAMI_FONT_ADVANCE;
+    *width = max_line;
     *height = lines * SAGAMI_FONT_HEIGHT;
 }
 
