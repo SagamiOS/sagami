@@ -328,6 +328,8 @@ bool Desktop::activateMinesweeperControl(const WindowModel& window) {
                 }
             }
             g_suite.mines.initialized = true;
+            g_suite.mines.started_tick = timerTicks();
+            g_suite.mines.finished_tick = 0;
         }
         
         int cell_idx = cy * 8 + cx;
@@ -337,6 +339,7 @@ bool Desktop::activateMinesweeperControl(const WindowModel& window) {
             if (!(g_suite.mines.grid[cell_idx] & 4) && !(g_suite.mines.grid[cell_idx] & 2)) {
                 if (g_suite.mines.grid[cell_idx] & 1) {
                     g_suite.mines.game_over = true;
+                    g_suite.mines.finished_tick = timerTicks();
                 } else {
                     revealCell(cx, cy);
                     bool win = true;
@@ -348,6 +351,7 @@ bool Desktop::activateMinesweeperControl(const WindowModel& window) {
                     }
                     if (win) {
                         g_suite.mines.won = true;
+                        g_suite.mines.finished_tick = timerTicks();
                     }
                 }
             }
@@ -367,6 +371,8 @@ bool Desktop::activateMinesweeperControl(const WindowModel& window) {
         g_suite.mines.game_over = false;
         g_suite.mines.won = false;
         g_suite.mines.initialized = false;
+        g_suite.mines.started_tick = 0;
+        g_suite.mines.finished_tick = 0;
         render_requested_ = true;
         return true;
     }
