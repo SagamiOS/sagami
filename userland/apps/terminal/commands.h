@@ -199,3 +199,15 @@ static void command_basename(const char* args) {
     print(base);
     print("\n");
 }
+
+static void command_dirname(const char* args) {
+    args = skip_spaces(args);
+    int last_slash = -1;
+    for (int i = 0; args[i] != '\0'; ++i) {
+        if (args[i] == '/') last_slash = i;
+    }
+    if (last_slash < 0) { print(".\n"); return; }
+    if (last_slash == 0) { print("/\n"); return; }
+    printn(args, last_slash);
+    print("\n");
+}
