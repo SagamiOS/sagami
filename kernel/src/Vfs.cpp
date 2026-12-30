@@ -402,6 +402,17 @@ File* createLoadavgFile() {
     return &slot->file;
 }
 
+File* createInterruptsFile() {
+    VirtualFileSlot* slot = allocateVirtualFileSlot();
+    if (slot == nullptr) return nullptr;
+    uint32_t index = 0;
+    appendText(slot->content, index, sizeof(slot->content), "           CPU0\n 32: ");
+    appendUint(slot->content, index, sizeof(slot->content), static_cast<uint32_t>(timerTicks()));
+    appendText(slot->content, index, sizeof(slot->content), "  timer\n");
+    slot->length = index;
+    return &slot->file;
+}
+
 File* createMeminfoFile() {
     VirtualFileSlot* slot = allocateVirtualFileSlot();
     if (slot == nullptr) {
@@ -566,6 +577,9 @@ File* vfsOpen(const char* path, uint32_t) {
     }
     if (stringEquals(path, "/proc/loadavg")) {
         return createLoadavgFile();
+    }
+    if (stringEquals(path, "/proc/interrupts")) {
+        return createInterruptsFile();
     }
     if (stringEquals(path, "/etc/motd")) {
         return createStaticVirtualFile("Welcome to SagamiOS.\nType help for commands.\n");
@@ -732,7 +746,7 @@ bool vfsReadDir(const char* path, uint32_t index, VfsDirEntry& out) {
     const char* dev_input_names[] = {"event0"};
     const char* etc_names[] = {"motd", "os-release", "passwd", "group", "hostname", "shells"};
     const char* home_names[] = {"local", "guest"};
-    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo", "cmdline", "mounts", "filesystems", "hostname", "loadavg"};
+    const char* proc_names[] = {"acpi", "audio", "devices", "meminfo", "net", "processes", "version", "uptime", "cpuinfo", "cmdline", "mounts", "filesystems", "hostname", "loadavg", "interrupts"};
     const char* iso_names[] = {"boot"};
     const char* iso_boot_names[] = {"grub", "sagami-os.elf"};
     const char* iso_boot_grub_names[] = {"grub.cfg"};
