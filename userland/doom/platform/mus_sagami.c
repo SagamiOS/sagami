@@ -419,7 +419,9 @@ void sagami_mus_render(struct sagami_mus* mus, int32_t* accum,
     if (mus->playing) {
         /* Walk the score in slices so events land near their tick. */
         uint32_t done = 0;
-        while (done < frames) {
+        /* Also process an event that falls exactly on the end of
+         * the buffer, so score-end/loop is not deferred a frame. */
+        while (done < frames || mus->samples_until_event <= 0) {
             if (mus->samples_until_event <= 0) {
                 int delay = process_events(mus, output_rate);
                 if (delay < 0) {
@@ -436,6 +438,9 @@ void sagami_mus_render(struct sagami_mus* mus, int32_t* accum,
                 if (mus->samples_until_event <= 0) {
                     continue;
                 }
+            }
+            if (done >= frames) {
+                break;
             }
             uint32_t slice = frames - done;
             if ((double)slice > mus->samples_until_event) {

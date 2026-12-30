@@ -2,7 +2,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "sagami_libc.h"
+static int signal_seen = 0;
+static void on_signal(int signum) { signal_seen = signum; }
+static char persisted_name[64];
+static size_t persisted_length = 0;
+static void persist_hook(const char* name, const unsigned char* data, size_t length) {
+    (void)data;
+    strcpy(persisted_name, name);
+    persisted_length = length;
+}
 void _exit(int);
 static unsigned char wad[100000];
 int main(void) {
@@ -54,6 +66,55 @@ int main(void) {
     if (fabs(sin(0.5) - 0.4794255386) > 1e-9) fails++;
     if (fabs(tan(0.5) - 0.5463024898) > 1e-9) fails++;
     if (fabs(atan(2.0) - 1.1071487178) > 1e-9) fails++;
+    /* shim additions: env, signal, strerror, math, dirs, stdio */
+    if (setenv("DOOM_TEST", "yes", 1) != 0) fails++;
+    if (!getenv("DOOM_TEST") || strcmp(getenv("DOOM_TEST"), "yes")) fails++;
+    if (setenv("DOOM_TEST", "no", 0) != 0) fails++;
+    if (strcmp(getenv("DOOM_TEST"), "yes")) fails++;
+    unsetenv("DOOM_TEST");
+    if (getenv("DOOM_TEST")) fails++;
+    signal(SIGTERM, on_signal);
+    if (raise(SIGTERM) != 0 || signal_seen != SIGTERM) fails++;
+    if (strcmp(strerror(2), "No such file or directory")) fails++;
+    if (fabs(log(2.718281828459045) - 1.0) > 1e-9) fails++;
+    if (fabs(exp(1.0) - 2.718281828459045) > 1e-9) fails++;
+    if (fabs(pow(2.0, 0.5) - 1.4142135623730951) > 1e-9) fails++;
+    if (fabs(log10(1000.0) - 3.0) > 1e-9) fails++;
+    if (mkdir(".savegame", 0755) != 0) fails++;
+    struct stat st;
+    if (stat(".savegame", &st) != 0 || !S_ISDIR(st.st_mode)) fails++;
+    if (mkdir(".savegame", 0755) == 0) fails++; /* EEXIST */
+    if (chdir(".savegame") != 0) fails++;
+    char cwd[64];
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/.savegame")) fails++;
+    if (chdir("/") != 0) fails++;
+    if (chdir("no-such-dir") == 0) fails++;
+    /* ungetc + tmpfile */
+    FILE* t = tmpfile();
+    if (!t) fails++;
+    else {
+        fputs("abc", t);
+        fseek(t, 0, SEEK_SET);
+        if (fgetc(t) != 'a') fails++;
+        if (ungetc('a', t) != 'a') fails++;
+        if (ftell(t) != 0) fails++;
+        if (fgetc(t) != 'a' || fgetc(t) != 'b') fails++;
+        fclose(t);
+    }
+    /* persist hook + register_memfile round-trip */
+    sagami_libc_set_persist_hook(persist_hook);
+    FILE* sv = fopen("doomsav0.dsg", "wb");
+    fwrite("save-data", 1, 9, sv);
+    fclose(sv);
+    if (strcmp(persisted_name, "doomsav0.dsg") || persisted_length != 9) fails++;
+    sagami_libc_register_memfile("doomsav1.dsg", "restored", 8);
+    FILE* rs = fopen("doomsav1.dsg", "rb");
+    if (!rs) fails++;
+    else {
+        char data[16] = {0};
+        if (fread(data, 1, 8, rs) != 8 || strcmp(data, "restored")) fails++;
+        fclose(rs);
+    }
     printf(fails ? "FAILURES: %d\n" : "ALL OK\n", fails);
     _exit(fails ? 1 : 0);
     return 0;

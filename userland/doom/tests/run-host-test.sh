@@ -13,3 +13,10 @@ for src in shim/libc.c shim/stdio.c tests/shim_host_test.c; do
 done
 gcc "$OUT/shim_host_test.o" "$OUT/libc.o" "$OUT/stdio.o" -o "$OUT/test"
 "$OUT/test"
+
+# Pure platform logic (input/mixer/MUS) against the host libc.
+gcc -O1 -Wall -Wextra -DSAGAMI_INPUT_HOST_TEST -Iplatform \
+    tests/platform_host_test.c platform/input_sagami.c \
+    platform/mixer_sagami.c platform/mus_sagami.c \
+    -o "$OUT/platform-test"
+"$OUT/platform-test"
