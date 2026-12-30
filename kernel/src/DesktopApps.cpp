@@ -168,25 +168,27 @@ void Desktop::drawFiles(Framebuffer& framebuffer, const WindowModel& window) {
         count = 1;
     }
 
-    // /tmp contents are dynamic (ramfs), so list them from the VFS
-    // instead of the static tables above.
-    char tmp_names[16][32] {};
-    const char* tmp_name_ptrs[16] {};
-    const char* tmp_type_ptrs[16] {};
-    if (file_browser_location_ == 10) {
+    // List from the real VFS (ramfs /tmp is dynamic, and /proc, /dev
+    // and /etc grow over time); only the FAT32 disk locations keep
+    // their static tables because vfsReadDir has no /disk backend.
+    char tmp_names[24][32] {};
+    const char* tmp_name_ptrs[24] {};
+    const char* tmp_type_ptrs[24] {};
+    if (file_browser_location_ < 7 || file_browser_location_ == 10) {
         count = 0;
-        for (uint32_t i = 0; i < 16; ++i) {
+        for (uint32_t i = 0; i < 24; ++i) {
             VfsDirEntry entry;
-            if (!vfsReadDir("/tmp", i, entry)) break;
+            if (!vfsReadDir(path, i, entry)) break;
             for (uint32_t j = 0; j < sizeof(tmp_names[i]); ++j) tmp_names[i][j] = entry.name[j];
             tmp_name_ptrs[i] = tmp_names[i];
-            tmp_type_ptrs[i] = entry.type == VfsNodeType::Directory ? "Folder" : "Text";
+            tmp_type_ptrs[i] = entry.type == VfsNodeType::Directory ? "Folder" :
+                entry.type == VfsNodeType::Device ? "Device" : "Text";
             ++count;
         }
         names = tmp_name_ptrs;
         types = tmp_type_ptrs;
         if (count == 0) {
-            font.drawText(framebuffer, main_x + 10, y + 5, "(empty - create files with touch / echo >)", muted);
+            font.drawText(framebuffer, main_x + 10, y + 5, file_browser_location_ == 10 ? "(empty - create files with touch / echo >)" : "(empty)", muted);
         }
     }
 
