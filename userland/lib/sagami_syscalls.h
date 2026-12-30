@@ -118,3 +118,7 @@ static inline int sagami_stat(const char* path, struct sagami_stat* out) {
 static inline int sagami_readdir(const char* path, int index, struct sagami_dir_entry* out) {
     return (int)sagami_syscall3(22, (long)path, index, (long)out);
 }
+
+static inline int sagami_mkdir(const char* path) {
+    return (int)sagami_syscall3(24, (long)path, 0, 0);
+}

@@ -13,6 +13,7 @@
 #include "sagami/kernel/UserAccess.hpp"
 #include "sagami/kernel/UserProcess.hpp"
 #include "sagami/kernel/Vfs.hpp"
+#include "sagami/kernel/RamFs.hpp"
 #include "sagami/kernel/Io.hpp"
 
 namespace sagami::kernel {
@@ -328,9 +329,17 @@ uintptr_t sysShutdown(SyscallRegisters&) {
     }
 }
 
+
+uintptr_t sysMkdir(SyscallRegisters& registers) {
+    char path[128] {};
+    if (!copyUserString(registers.rbx, path, sizeof(path))) return static_cast<uintptr_t>(-14);
+    if (!(path[0] == '/' && path[1] == 't' && path[2] == 'm' && path[3] == 'p')) return static_cast<uintptr_t>(-13);
+    return static_cast<uintptr_t>(ramfsMkdir(path));
+}
+
 using Handler = uintptr_t (*)(SyscallRegisters&);
 
-Handler g_handlers[24] {};
+Handler g_handlers[64] {};
 
 struct PerCpu {
     uint64_t kernel_rsp = 0;
@@ -401,11 +410,12 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Stat)] = sysStat;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ReadDir)] = sysReadDir;
     g_handlers[static_cast<uint32_t>(SyscallNumber::ClockMs)] = sysClockMs;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::Mkdir)] = sysMkdir;
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {
     const uint32_t number = static_cast<uint32_t>(registers.rax);
-    if (number >= 24 || g_handlers[number] == nullptr) {
+    if (number >= 64 || g_handlers[number] == nullptr) {
         return static_cast<uintptr_t>(-38);
     }
 
