@@ -36,3 +36,13 @@ static void command_hostname(void) {
         print("sagamios\n");
     }
 }
+
+static void command_touch(const char* args) {
+    char path[64];
+    args = skip_spaces(args);
+    if (*args == '\0') { print("usage: touch path\n"); return; }
+    resolve_path(args, path, sizeof(path));
+    int fd = sagami_open(path, 0100); // O_CREAT
+    if (fd < 0) { print("touch: cannot create (writable: /tmp)\n"); return; }
+    sagami_close(fd);
+}
