@@ -10,6 +10,7 @@
 
 typedef void* HANDLE;
 typedef void* HFONT;
+typedef struct { long cx, cy; } SIZE;
 typedef long HRESULT;
 typedef unsigned int UINT32;
 
@@ -83,6 +84,26 @@ __declspec(dllimport) void* GetClipboardData(UINT);
 __declspec(dllimport) BOOL IsClipboardFormatAvailable(UINT);
 __declspec(dllimport) BOOL SetWindowTextW(HWND, const unsigned short*);
 __declspec(dllimport) int GetWindowTextW(HWND, unsigned short*, int);
+__declspec(dllimport) BOOL CreateCaret(HWND, void*, int, int);
+__declspec(dllimport) BOOL DestroyCaret(void);
+__declspec(dllimport) BOOL SetCaretPos(int, int);
+__declspec(dllimport) BOOL GetCaretPos(POINT*);
+__declspec(dllimport) BOOL ShowCaret(HWND);
+__declspec(dllimport) BOOL HideCaret(HWND);
+__declspec(dllimport) UINT GetCaretBlinkTime(void);
+__declspec(dllimport) BOOL SetCaretBlinkTime(UINT);
+__declspec(dllimport) HDC GetDC(HWND);
+__declspec(dllimport) int ReleaseDC(HWND, HDC);
+__declspec(dllimport) BOOL GetTextExtentPoint32A(HDC, LPCSTR, int, SIZE*);
+__declspec(dllimport) BOOL GetTextExtentPoint32W(HDC,
+                                                const unsigned short*,
+                                                int, SIZE*);
+__declspec(dllimport) BOOL DeleteObject(void*);
+#define WM_SETFONT 0x0030
+#define WM_GETFONT 0x0031
+#define EM_POSFROMCHAR 0x00D7
+#define EM_CHARFROMPOS 0x00D8
+#define EM_GETFIRSTVISIBLELINE 0x00CE
 #define WM_CUT 0x0300
 #define WM_COPY 0x0301
 #define WM_PASTE 0x0302
@@ -238,6 +259,76 @@ static void run_checks(HWND hwnd, HINSTANCE instance) {
         0x3053, 0x3093, 0x306B, 0x3061, 0x306F, 0x3001,
         0x30B5, 0x30AC, 0x30DF, 0xFF01, 0};
     check(SetWindowTextW(g_edit, japanese_line));
+
+    // Font scaling, selection geometry and the caret.
+    {
+        HDC dc = GetDC(hwnd);
+        check(dc != NULL);
+        HFONT small = CreateFontA(-12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0,
+                                  0, 0, "M PLUS 1");
+        HFONT large = CreateFontA(-30, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0,
+                                  0, 0, "M PLUS 1");
+        check(small != NULL && large != NULL);
+        SIZE size_small = {0, 0}, size_large = {0, 0};
+        SelectObject(dc, small);
+        check(GetTextExtentPoint32A(dc, "hello sagami", 12,
+                                    &size_small));
+        SelectObject(dc, large);
+        check(GetTextExtentPoint32A(dc, "hello sagami", 12,
+                                    &size_large));
+        // Wider and taller at the larger size, roughly in
+        // proportion (30/12 = 2.5x, allow rounding).
+        check(size_large.cx > size_small.cx * 2);
+        check(size_large.cy == 30 && size_small.cy == 12);
+        // Kana measures as real glyphs through the W API.
+        static const unsigned short kana[] = {0x3053, 0x3093, 0x306B,
+                                              0x3061, 0x306F, 0};
+        SIZE size_kana = {0, 0};
+        check(GetTextExtentPoint32W(dc, kana, 5, &size_kana));
+        check(size_kana.cx > 40);
+        ReleaseDC(hwnd, dc);
+
+        // WM_SETFONT reaches the EDIT and WM_GETFONT returns it;
+        // selection geometry follows the new font size.
+        SetWindowTextA(g_edit, "hello sagami\nsecond line");
+        SendMessageA(g_edit, WM_SETFONT, (WPARAM)large, 1);
+        check((HFONT)SendMessageA(g_edit, WM_GETFONT, 0, 0) == large);
+        LRESULT pos = SendMessageA(g_edit, EM_POSFROMCHAR, 5, 0);
+        int pos_x = (short)(pos & 0xFFFF);
+        int pos_y = (short)((pos >> 16) & 0xFFFF);
+        check(pos_x > 40 && pos_y >= 0 && pos_y < 40);
+        LRESULT at = SendMessageA(
+            g_edit, EM_CHARFROMPOS, 0,
+            (LPARAM)(((pos_y + 4) << 16) | (pos_x & 0xFFFF)));
+        check((at & 0xFFFF) == 5);
+        check(SendMessageA(g_edit, EM_GETFIRSTVISIBLELINE, 0, 0) ==
+              0);
+        // Selection still round-trips at the large font.
+        SendMessageA(g_edit, EM_SETSEL, 0, 5);
+        DWORD s0 = 0, s1 = 0;
+        SendMessageA(g_edit, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+        check(s0 == 0 && s1 == 5);
+        SendMessageA(g_edit, WM_SETFONT, (WPARAM)small, 1);
+        check((HFONT)SendMessageA(g_edit, WM_GETFONT, 0, 0) == small);
+        DeleteObject(large);
+        DeleteObject(small);
+
+        // Application caret lifecycle.
+        check(CreateCaret(hwnd, NULL, 2, 18));
+        check(SetCaretPos(30, 40));
+        POINT caret = {0, 0};
+        check(GetCaretPos(&caret));
+        check(caret.x == 30 && caret.y == 40);
+        check(ShowCaret(hwnd));
+        check(HideCaret(hwnd));
+        check(SetCaretBlinkTime(600));
+        check(GetCaretBlinkTime() == 600);
+        check(SetCaretBlinkTime(530));
+        check(DestroyCaret());
+        // Leave a visible selection + caret for the screenshot.
+        SetWindowTextA(g_edit, "hello sagami\nnotepad works");
+        SendMessageA(g_edit, EM_SETSEL, 0, 5);
+    }
 
     // Status bar with parts.
     g_status = CreateStatusWindowA(WS_CHILD | WS_VISIBLE, "Ready", hwnd,
