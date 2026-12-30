@@ -63,6 +63,20 @@ void pushStdin(char c) {
     g_stdin_write = g_stdin_write + 1;
 }
 
+namespace {
+volatile int32_t g_pending_python_app = -1;
+} // namespace
+
+void requestPythonAppLaunch(int32_t index) {
+    g_pending_python_app = index;
+}
+
+int32_t consumePythonAppLaunch() {
+    const int32_t index = g_pending_python_app;
+    g_pending_python_app = -1;
+    return index;
+}
+
 void FileDescriptorTable::initializeStandardFiles() {
     files_[0] = &g_stdin;
     files_[1] = &g_stdout;

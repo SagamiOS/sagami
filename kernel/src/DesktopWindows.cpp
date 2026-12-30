@@ -188,10 +188,29 @@ bool Desktop::activateContextMenuItem() {
         return true;
     }
     const int32_t item = (cursor_y_ - context_menu_frame_.y) / kContextMenuItemHeight;
-    if (item >= 0 && item < kContextMenuItems) {
+    if (item >= 0 && item < 8) {
         focusWindowByKind(kAppEntries[item].kind);
+    } else if (item >= 8 && item < kContextMenuItems) {
+        launchPythonApp(item - 8);
     }
     return true;
+}
+
+void Desktop::launchPythonApp(int32_t index) {
+    if (index < 0 || index >= kPythonAppCount) {
+        return;
+    }
+    // One client window is shared by DOOM and Python GUI programs;
+    // if it is already open, bring it forward instead of queueing a
+    // second GUI program behind it.
+    const int32_t client = findWindowByKind(WindowKind::Doom);
+    if (client >= 0 && windows_[client].visible &&
+        !windows_[client].closing) {
+        focusWindowByKind(WindowKind::Doom);
+        return;
+    }
+    requestPythonAppLaunch(index);
+    focusWindowByKind(WindowKind::Terminal);
 }
 
 void Desktop::focusWindowByKind(WindowKind kind) {

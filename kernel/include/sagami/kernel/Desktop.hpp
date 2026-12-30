@@ -166,6 +166,7 @@ private:
     [[nodiscard]] Rect animatedWindowFrame(const WindowModel& window) const;
     [[nodiscard]] uint8_t animatedWindowAlpha(const WindowModel& window) const;
     bool activateContextMenuItem();
+    void launchPythonApp(int32_t index);
     void toggleMaximized(WindowModel& window);
     void minimizeWindow(WindowModel& window);
     void beginDrag(uint32_t index, HitTarget target);

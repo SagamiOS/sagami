@@ -170,3 +170,12 @@ static inline int sagami_lseek(int fd, int offset, int whence) {
 static inline int sagami_pipe(int fds[2]) {
     return (int)sagami_syscall3(36, (long)fds, 0, 0);
 }
+
+static inline long sagami_clock_ms(void) {
+    return sagami_syscall3(23, 0, 0, 0);
+}
+
+// Pending desktop launch of a bundled Python app: app index or -1.
+static inline int sagami_python_app_launch(void) {
+    return (int)sagami_syscall3(37, 0, 0, 0);
+}

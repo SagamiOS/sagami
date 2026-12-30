@@ -55,4 +55,12 @@ bool createPipe(File*& read_end, File*& write_end);
 
 void pushStdin(char c);
 
+// Pending bundled Python app launch requested from the desktop
+// (icon / context menu). The shell polls consumePythonAppLaunch()
+// at its prompt, so a launch never injects keystrokes into whatever
+// program happens to be reading stdin; it runs when the prompt is
+// next reached. Index order matches the shell app table.
+void requestPythonAppLaunch(int32_t index);
+int32_t consumePythonAppLaunch();
+
 } // namespace sagami::kernel

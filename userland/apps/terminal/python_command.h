@@ -130,9 +130,7 @@ static int python_poll_interrupt(void* ctx) {
 
 static double python_now_seconds(void* ctx) {
     (void)ctx;
-    struct sagami_system_info info;
-    sagami_system_info(&info);
-    return (double)info.uptime_seconds;
+    return (double)sagami_clock_ms() / 1000.0;
 }
 
 static void python_sleep_ms(void* ctx, int milliseconds) {

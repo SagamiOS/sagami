@@ -245,6 +245,11 @@ uintptr_t sysClockMs(SyscallRegisters&) {
     return static_cast<uintptr_t>(timerTicks() * 1000u / 120u);
 }
 
+uintptr_t sysPythonAppLaunch(SyscallRegisters&) {
+    return static_cast<uintptr_t>(
+        static_cast<intptr_t>(consumePythonAppLaunch()));
+}
+
 uintptr_t sysKill(SyscallRegisters& registers) {
     return killProcess(static_cast<uint32_t>(registers.rbx), -9) ? 0 : static_cast<uintptr_t>(-3);
 }
@@ -535,6 +540,8 @@ void initializeSyscalls() {
     g_handlers[static_cast<uint32_t>(SyscallNumber::Rename)] = sysRename;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Unlink)] = sysUnlink;
     g_handlers[static_cast<uint32_t>(SyscallNumber::Mkdir)] = sysMkdir;
+    g_handlers[static_cast<uint32_t>(SyscallNumber::PythonAppLaunch)] =
+        sysPythonAppLaunch;
 }
 
 uintptr_t dispatchSyscall(SyscallRegisters& registers) {

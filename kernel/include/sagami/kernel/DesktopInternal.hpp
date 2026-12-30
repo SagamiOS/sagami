@@ -21,9 +21,9 @@ inline constexpr int32_t kMinWindowHeight = 120;
 inline constexpr int32_t kTerminalPadding = 10;
 
 inline constexpr int32_t kScrollbarSize = 12;
-inline constexpr int32_t kContextMenuWidth = 180;
+inline constexpr int32_t kContextMenuWidth = 230;
 inline constexpr int32_t kContextMenuItemHeight = 26;
-inline constexpr int32_t kContextMenuItems = 8;
+inline constexpr int32_t kContextMenuItems = 13; // 8 native + 5 Python
 inline constexpr int32_t kSettingsSidebarWidth = 116;
 inline constexpr int32_t kSnapThreshold = 18;
 inline constexpr int32_t kCursorRightLimitPadding = 20;
@@ -286,6 +286,27 @@ inline constexpr AppEntry kAppEntries[8] {
     {WindowKind::Minesweeper, "Mines", {46, 125, 91, 255}},
     {WindowKind::Doom, "DOOM", {120, 32, 32, 255}},
 };
+// Bundled tkinter apps (userland/python/apps/). Order must match
+// the shell app table generated from the Makefile app list; the
+// desktop only queues a launch request for the shell.
+struct PythonAppEntry {
+    const char* label;
+    MaterialIcon icon;
+    Rgba tile;
+};
+inline constexpr PythonAppEntry kPythonAppEntries[5] {
+    {"Notepad", MaterialIcon::Brush, {32, 122, 160, 255}},
+    {"Calculator", MaterialIcon::Apps, {90, 70, 160, 255}},
+    {"Todo", MaterialIcon::Settings, {36, 140, 110, 255}},
+    {"Clock", MaterialIcon::Schedule, {170, 110, 30, 255}},
+    {"PyFiles", MaterialIcon::Folder, {150, 60, 110, 255}},
+};
+inline constexpr int32_t kPythonAppCount = 5;
+// Python app icons sit in a row above the taskbar.
+inline Rect pythonIconRect(int32_t index, int32_t screen_height) {
+    return {28 + index * 88, screen_height - kTaskbarHeight - 92, 80, 76};
+}
+
 inline Rect desktopIconRect(int32_t index) {
     const int32_t col = index / 4;
     const int32_t row = index % 4;

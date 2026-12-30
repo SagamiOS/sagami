@@ -41,6 +41,9 @@ enum class SyscallNumber : uint32_t {
     Umask = 34,
     Lseek = 35,
     Pipe = 36,
+    // Desktop -> shell: consume a pending bundled Python app launch
+    // request (index into the shell app table, or -1 when none).
+    PythonAppLaunch = 37,
 };
 
 struct KernelSystemInfo {

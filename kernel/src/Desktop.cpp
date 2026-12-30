@@ -143,9 +143,9 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                     break;
                 }
             }
-            if (!over_window && cursor_x_ < 216 && cursor_y_ >= 28 &&
+            if (!over_window && cursor_x_ < 500 && cursor_y_ >= 28 &&
                 cursor_y_ < static_cast<int32_t>(screen_height_) - kTaskbarHeight) {
-                requestRender({16, band_y, 192, band_h});
+                requestRender({16, band_y, 484, band_h});
             }
         }
         (void)old_cursor_x;
@@ -278,6 +278,18 @@ bool Desktop::handleMouse(int32_t dx, int32_t dy, int32_t wheel, bool left_butto
                         focusWindowByKind(kAppEntries[icon].kind);
                         clicked_icon = true;
                         break;
+                    }
+                }
+                if (!clicked_icon) {
+                    for (int32_t icon = 0; icon < kPythonAppCount; ++icon) {
+                        if (containsPoint(pythonIconRect(
+                                              icon,
+                                              static_cast<int32_t>(screen_height_)),
+                                          cursor_x_, cursor_y_)) {
+                            launchPythonApp(icon);
+                            clicked_icon = true;
+                            break;
+                        }
                     }
                 }
 

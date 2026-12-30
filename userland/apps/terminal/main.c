@@ -1070,8 +1070,24 @@ int main(void) {
     int esc_state = 0;
 
     while (1) {
+        // Desktop icon / context-menu launch of a bundled tkinter
+        // app. Polled only at the prompt, so it queues behind a
+        // running program instead of injecting keystrokes into it.
+        int launch = sagami_python_app_launch();
+        if (launch >= 0 && launch < sagami_python_app_count) {
+            print(sagami_python_apps[launch].name);
+            print("\n");
+            python_platform.cwd = current_directory;
+            python_run_job(1, sagami_python_apps[launch].source,
+                           sagami_python_apps[launch].name,
+                           (const char* const*)0, 0);
+            input_len = 0;
+            print("$ ");
+            continue;
+        }
         int bytes = sagami_read(0, buffer, sizeof(buffer));
         if (bytes <= 0) {
+            sagami_yield();
             continue;
         }
 

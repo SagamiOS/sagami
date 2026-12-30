@@ -267,6 +267,36 @@ void Desktop::drawDesktopIcons(Framebuffer& framebuffer) {
         }
         font.drawText(framebuffer, label_x, cell.y + 52, kAppEntries[i].label, text_color);
     }
+    // Bundled tkinter apps, in a row above the taskbar.
+    for (int32_t i = 0; i < kPythonAppCount; ++i) {
+        const Rect cell = pythonIconRect(
+            i, static_cast<int32_t>(screen_height_));
+        if (cell.y < 28) {
+            continue;
+        }
+        if (containsPoint(cell, cursor_x_, cursor_y_)) {
+            framebuffer.blendRect(cell, {255, 255, 255, 30}, 255);
+            framebuffer.drawRect(cell, {255, 255, 255, 50});
+        }
+        constexpr int32_t kTileSize = 40;
+        const int32_t tile_x = cell.x + (cell.width - kTileSize) / 2;
+        const int32_t tile_y = cell.y + 4;
+        framebuffer.drawRoundedRect({tile_x, tile_y, kTileSize, kTileSize}, 9,
+                                    kPythonAppEntries[i].tile);
+        constexpr int32_t kGlyphSize = 28;
+        drawMaterialIcon(framebuffer, kPythonAppEntries[i].icon,
+                         tile_x + (kTileSize - kGlyphSize) / 2,
+                         tile_y + (kTileSize - kGlyphSize) / 2,
+                         kGlyphSize, {255, 255, 255, 255});
+        const int32_t label_x =
+            cell.x + (cell.width - stringWidth(kPythonAppEntries[i].label)) / 2;
+        if (!light) {
+            font.drawText(framebuffer, label_x + 1, cell.y + 53,
+                          kPythonAppEntries[i].label, {0, 0, 0, 255});
+        }
+        font.drawText(framebuffer, label_x, cell.y + 52,
+                      kPythonAppEntries[i].label, text_color);
+    }
 }
 
 void Desktop::drawTaskbar(Framebuffer& framebuffer) {
@@ -375,12 +405,21 @@ void Desktop::drawContextMenu(Framebuffer& framebuffer) {
                                   context_menu_frame_.width - 2,
                                   kContextMenuItemHeight - 2}, pal.selected);
         }
-        drawMaterialIcon(framebuffer, iconForWindowKind(kAppEntries[i].kind),
+        const MaterialIcon icon =
+            i < 8 ? iconForWindowKind(kAppEntries[i].kind)
+                  : kPythonAppEntries[i - 8].icon;
+        drawMaterialIcon(framebuffer, icon,
                          context_menu_frame_.x + 8,
                          item_y + (kContextMenuItemHeight - 16) / 2, 16, pal.muted);
-        char label[32];
+        char label[40];
         int32_t index = appendText(label, sizeof(label), 0, "Open ");
-        appendText(label, sizeof(label), index, kAppEntries[i].label);
+        if (i < 8) {
+            appendText(label, sizeof(label), index, kAppEntries[i].label);
+        } else {
+            index = appendText(label, sizeof(label), index,
+                               kPythonAppEntries[i - 8].label);
+            appendText(label, sizeof(label), index, " (Python)");
+        }
         font.drawText(framebuffer, context_menu_frame_.x + 32, item_y + 5, label, pal.text);
     }
 }
