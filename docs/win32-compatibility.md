@@ -5,8 +5,11 @@ through a Win32 compatibility runtime in the terminal userland. The
 program's own machine code executes; its imports of `user32.dll`,
 `gdi32.dll` and `kernel32.dll` are resolved to a compatibility layer
 that creates real window objects, runs the message loop, and draws
-the window — including a Windows 7 Aero style frame (glass caption,
-caption buttons, rounded corners with real alpha) — into the
+the window — including a Windows 7 Aero frame (pale glass caption and side
+frame, equal-width caption buttons inset from the top and right
+edges with the Aero glass-band gradient, rounded corners) whose
+colours and proportions were sampled from a reference Aero
+window — into the
 desktop client window. It is the same idea as Wine: the application
 is genuine, the system DLLs are reimplemented.
 
