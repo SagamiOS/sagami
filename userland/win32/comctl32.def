@@ -8,3 +8,7 @@ ImageList_Destroy
 ImageList_Draw
 ImageList_GetImageCount
 ImageList_Remove
+CreateStatusWindowW
+CreateStatusWindowA
+DefSubclassProc
+SetWindowSubclass

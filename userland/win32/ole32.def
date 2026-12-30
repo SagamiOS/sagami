@@ -29,3 +29,12 @@ OleSetClipboard
 OleGetClipboard
 OleIsCurrentClipboard
 CoLockObjectExternal
+CoCreateGuid
+PropVariantClear
+CoWaitForMultipleHandles
+RoInitialize
+RoUninitialize
+WindowsCreateString
+WindowsGetStringRawBuffer
+WindowsGetStringLen
+WindowsDeleteString

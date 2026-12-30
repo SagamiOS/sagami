@@ -170,3 +170,5 @@ ExcludeClipRect
 GetClipRgn
 GetObjectW
 IntersectClipRect
+GetTextFaceW
+EnumFontsW

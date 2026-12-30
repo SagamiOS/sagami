@@ -1,0 +1,11 @@
+LIBRARY comdlg32
+EXPORTS
+CommDlgExtendedError
+GetOpenFileNameW
+GetSaveFileNameW
+GetFileTitleW
+FindTextW
+ReplaceTextW
+ChooseFontW
+PrintDlgExW
+PageSetupDlgW

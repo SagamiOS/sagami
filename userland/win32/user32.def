@@ -279,3 +279,17 @@ GetWindowLongPtrW
 SetWindowLongPtrW
 GetClassLongPtrW
 SetClassLongPtrW
+LoadAcceleratorsW
+TranslateAcceleratorW
+CreateDialogParamW
+DialogBoxParamW
+IsDialogMessageW
+GetSystemMenu
+DrawTextExW
+LoadImageW
+GetWindowLongW
+SetWindowLongW
+GetDlgCtrlID
+SetDlgItemTextW
+GetDlgItemTextW
+SendDlgItemMessageW
