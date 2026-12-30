@@ -17,7 +17,8 @@ namespace sagami::kernel {
 
 namespace {
 
-constexpr uint32_t kUserStackPage = kUserStackTop - kPageSize;
+constexpr uint32_t kUserStackPages = 4;
+constexpr uint32_t kUserStackBase = kUserStackTop - kUserStackPages * kPageSize;
 UserProcess g_init_process;
 
 void clearPage(uint8_t* page) {
@@ -62,6 +63,12 @@ void runEmbeddedInitProcess() {
 
         for (uintptr_t address = start; address < end; address += kPageSize) {
             const uintptr_t page = allocatePage();
+            if (page == 0) {
+                serialWrite("init: out of memory loading segment\n");
+                for (;;) {
+                    asm volatile("hlt");
+                }
+            }
             clearPage(reinterpret_cast<uint8_t*>(page));
 
             for (uint32_t byte = 0; byte < kPageSize; ++byte) {
@@ -88,18 +95,65 @@ void runEmbeddedInitProcess() {
             if ((segment.flags & 0x1u) != 0 && (segment.flags & 0x2u) == 0) {
                 page_flags = 0; // read + execute
             }
-            mapUserPage(address, page, page_flags);
+            if (!mapUserPage(address, page, page_flags)) {
+                serialWrite("init: segment outside user window\n");
+                for (;;) {
+                    asm volatile("hlt");
+                }
+            }
         }
     }
 
-    const uintptr_t stack_page = allocatePage();
-    clearPage(reinterpret_cast<uint8_t*>(stack_page));
-    mapUserPage(kUserStackPage, stack_page, PageWritable | PageNoExecute);
+    // Four stack pages with an unmapped guard page below them, so a
+    // stack overflow faults instead of running into other mappings.
+    unmapUserPage(kUserStackBase - kPageSize);
+    uintptr_t stack_top_page = 0;
+    for (uint32_t i = 0; i < kUserStackPages; ++i) {
+        const uintptr_t stack_page = allocatePage();
+        if (stack_page == 0) {
+            serialWrite("init: out of memory for user stack\n");
+            for (;;) {
+                asm volatile("hlt");
+            }
+        }
+        clearPage(reinterpret_cast<uint8_t*>(stack_page));
+        mapUserPage(kUserStackBase + i * kPageSize, stack_page,
+                    PageWritable | PageNoExecute);
+        stack_top_page = stack_page;
+    }
+
+    // Initial stack: argc, argv pointers, NULL, envp NULL, then the
+    // program name string. rsp points at argc, 16-byte aligned.
+    const char* program_name = SAGAMI_INIT_PROGRAM_NAME;
+    uint32_t name_length = 0;
+    while (program_name[name_length] != '\0') {
+        ++name_length;
+    }
+    uint8_t* stack_bytes = reinterpret_cast<uint8_t*>(stack_top_page);
+    const uint32_t string_offset = kPageSize - (name_length + 1);
+    for (uint32_t i = 0; i <= name_length; ++i) {
+        stack_bytes[string_offset + i] = static_cast<uint8_t>(program_name[i]);
+    }
+    const uintptr_t name_address = kUserStackTop - (name_length + 1);
+    const uintptr_t argv_address = (name_address - 4 * sizeof(uintptr_t)) &
+                                   ~static_cast<uintptr_t>(15);
+    auto* stack_words = reinterpret_cast<uintptr_t*>(
+        stack_bytes + (argv_address - (kUserStackTop - kPageSize)));
+    stack_words[0] = 1;             // argc
+    stack_words[1] = name_address;  // argv[0]
+    stack_words[2] = 0;             // argv[1] = NULL
+    stack_words[3] = 0;             // envp[0] = NULL
 
     serialWrite("init: setup task\n");
     // Four pages: the interrupt stub keeps an FXSAVE area below the
     // frame and syscall handlers run on this stack.
     const uintptr_t kernel_stack_base = allocateFrames(4);
+    if (kernel_stack_base == 0) {
+        serialWrite("init: out of memory for kernel stack\n");
+        for (;;) {
+            asm volatile("hlt");
+        }
+    }
     uint8_t* kernel_stack_top = reinterpret_cast<uint8_t*>(kernel_stack_base + 4 * kPageSize);
 
     auto* frame = reinterpret_cast<InterruptFrame*>(kernel_stack_top) - 1;
@@ -123,7 +177,7 @@ void runEmbeddedInitProcess() {
     frame->rip = image.entry;
     frame->cs = 0x23;
     frame->rflags = 0x202; // IF = 1
-    frame->rsp = kUserStackTop - 16;
+    frame->rsp = argv_address;
     frame->ss = 0x1B;
 
     // Initial FXSAVE area below the frame, as the interrupt stub

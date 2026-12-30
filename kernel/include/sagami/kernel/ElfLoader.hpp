@@ -26,6 +26,8 @@ enum class ElfLoadResult {
     UnsupportedMachine,
     TooManySegments,
     Truncated,
+    InvalidSegment,
+    EntryOutsideSegments,
 };
 
 ElfLoadResult parseElfImage(const uint8_t* image, size_t size, ElfImage& out_image);
