@@ -304,7 +304,16 @@ static W32_API void w32_crt_o__invalid_parameter_noinfo_noreturn(void) {
     w32_ExitProcess(3);
 }
 static W32_API void w32_crt_std_terminate(void) {
-    print("win32: std::terminate called; ending the program\n");
+    unsigned long caller =
+        (unsigned long)__builtin_return_address(0);
+    unsigned long base = (unsigned long)w32_image_base;
+    print("win32: std::terminate called caller_rva=0x");
+    unsigned long rva = caller >= base ? caller - base : caller;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        char digit[2] = {"0123456789abcdef"[(rva >> shift) & 15], 0};
+        print(digit);
+    }
+    print("; ending the program\n");
     w32_ExitProcess(3);
 }
 // __CxxFrameHandler4 lives in win32_seh.h.

@@ -1887,6 +1887,10 @@ static W32_API w32_hresult w32_CloseThemeData(void* theme) {
     return W32_S_OK;
 }
 static W32_API int w32_IsThemeActive(void) { return w32_theme_active; }
+// Undocumented dark-mode ordinals (Windows 10 1809+): the runtime
+// theme is light, so the Should* queries answer FALSE for real.
+static W32_API int w32_ShouldSystemUseDarkMode(void) { return 0; }
+static W32_API int w32_ShouldAppsUseDarkMode(void) { return 0; }
 static W32_API int w32_IsAppThemed(void) { return w32_theme_active; }
 static W32_API int w32_IsCompositionActive(void) {
     return 1; // the frame is composited with Aero glass

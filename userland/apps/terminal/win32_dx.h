@@ -2275,6 +2275,7 @@ W32_DX_API int w32_dx_multithread_get(void* self) {
 W32_DX_API w32_hresult w32_dx_register_device_removed(
     void* self, void* event, w32_u32* cookie) {
     (void)self;
+    print("win32 trace: RegisterDeviceRemovedEvent\n");
     if (!event || !cookie) return W32_E_INVALIDARG;
     *cookie = 1;
     return W32_S_OK;

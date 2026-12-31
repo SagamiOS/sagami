@@ -218,7 +218,24 @@ static W32_API void w32_crt_exit_process(int code) {
     w32_ExitProcess((w32_u32)code);
 }
 static W32_API void w32_crt__terminate(void) {
-    print("win32: std::terminate called; ending the program\n");
+    unsigned long base = (unsigned long)w32_image_base;
+    unsigned long* stack = (unsigned long*)__builtin_frame_address(0);
+    print("win32: std::terminate called stack_rvas=");
+    int printed = 0;
+    for (int i = 0; i < 512 && printed < 24; ++i) {
+        unsigned long value = stack[i];
+        if (value > base && value < base + 0x800000) {
+            print(" 0x");
+            unsigned long rva = value - base;
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                char digit[2] = {
+                    "0123456789abcdef"[(rva >> shift) & 15], 0};
+                print(digit);
+            }
+            ++printed;
+        }
+    }
+    print("; ending the program\n");
     w32_ExitProcess(3);
 }
 static W32_API void w32_crt__purecall(void) {

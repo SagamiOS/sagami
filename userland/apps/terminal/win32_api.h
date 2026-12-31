@@ -739,7 +739,18 @@ static unsigned short w32_register_class(const char* name, void* proc,
                                          unsigned long menu_name,
                                          int cls_extra, int wnd_extra) {
     print("win32 trace: RegisterClass ");
-    print(name ? name : "(null)"); print("\n");
+    print(name ? name : "(null)");
+    print(" proc_rva=0x");
+    {
+        unsigned long rva =
+            (unsigned long)proc - (unsigned long)w32_image_base;
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            char digit[2] = {"0123456789abcdef"[(rva >> shift) & 15],
+                             0};
+            print(digit);
+        }
+    }
+    print("\n");
     if (!name || !name[0]) {
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return 0;
