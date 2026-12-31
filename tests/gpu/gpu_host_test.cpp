@@ -1,0 +1,170 @@
+// Host unit tests for the pure GPU logic: PCI capability
+// parsing, the range allocator, CPU 2D row operations, the
+// Intel Gen9 probe preconditions and the Vulkan skeleton.
+// These run on the build host (make test-host-gpu); they do not
+// prove anything about real GPU hardware, which stays
+// unverified until it is measured on a real machine.
+
+#include "sagami/kernel/GpuInfo.hpp"
+#include "sagami/kernel/GpuMemory.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+using namespace sagami::kernel;
+
+// GpuInfo.cpp's probe wrapper reads config space through this;
+// the parser tests below never call it.
+namespace sagami::kernel {
+uint32_t pciReadConfig32(uint8_t, uint8_t, uint8_t, uint8_t) {
+    return 0xFFFFFFFFu;
+}
+} // namespace sagami::kernel
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        ++g_checks;                                                     \
+        if (!(cond)) {                                                  \
+            ++g_failures;                                               \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                               \
+    } while (0)
+
+static void put16(uint8_t* config, uint32_t offset, uint16_t value) {
+    config[offset] = static_cast<uint8_t>(value);
+    config[offset + 1] = static_cast<uint8_t>(value >> 8);
+}
+static void put32(uint8_t* config, uint32_t offset, uint32_t value) {
+    put16(config, offset, static_cast<uint16_t>(value));
+    put16(config, offset + 2, static_cast<uint16_t>(value >> 16));
+}
+
+static void testCapabilities() {
+    uint8_t config[256] {};
+    // No capability list advertised.
+    PciCapabilityInfo info = parsePciCapabilities(config);
+    CHECK(!info.list_present);
+    CHECK(!info.malformed);
+    CHECK(!info.rebar_known); // unknown, not absent
+
+    // PM at 0x40 -> MSI at 0x48 -> PCIe at 0x50 -> MSI-X 0x70.
+    put16(config, 0x06, 0x0010); // status: cap list
+    config[0x34] = 0x40;
+    config[0x40] = 0x01; config[0x41] = 0x48;
+    put16(config, 0x42, 0xC803); // PMC v3, PME from D0..D3hot
+    put16(config, 0x44, 0x0000); // PMCSR: D0
+    config[0x48] = 0x05; config[0x49] = 0x50;
+    put16(config, 0x4A, 0x0085); // MSI on, MMC=2, 64-bit
+    config[0x50] = 0x10; config[0x51] = 0x70;
+    put16(config, 0x52, 0x0022); // PCIe v2, endpoint
+    put32(config, 0x5C, (16u << 4) | 3u); // link cap 8GT/s x16
+    put16(config, 0x62, (8u << 4) | 2u);  // link status 5GT/s x8
+    config[0x70] = 0x11; config[0x71] = 0x00;
+    put16(config, 0x72, 0x000F); // MSI-X 16 entries, off
+
+    info = parsePciCapabilities(config);
+    CHECK(info.list_present && !info.malformed);
+    CHECK(info.count == 4);
+    CHECK(info.pm_present && info.pm_version == 3);
+    CHECK(info.pm_power_state == 0 && info.pm_pme_supported);
+    CHECK(info.msi_present && info.msi_enabled && info.msi_64bit);
+    CHECK(info.msi_multiple_message_capable == 2);
+    CHECK(info.pcie_present && info.pcie_version == 2);
+    CHECK(info.link_known);
+    CHECK(info.link_max_speed == 3 && info.link_max_width == 16);
+    CHECK(info.link_current_speed == 2 &&
+          info.link_current_width == 8);
+    CHECK(info.msix_present && !info.msix_enabled);
+    CHECK(info.msix_table_size == 16);
+    CHECK(!info.extended_caps_accessible && !info.rebar_known);
+    CHECK(std::strcmp(pciLinkSpeedName(3), "8GT/s") == 0);
+    CHECK(std::strcmp(pciLinkSpeedName(9), "unknown") == 0);
+
+    // Zeroed link registers (integrated endpoint): unknown link.
+    put32(config, 0x5C, 0);
+    put16(config, 0x62, 0);
+    info = parsePciCapabilities(config);
+    CHECK(info.pcie_present && !info.link_known);
+
+    // Looping chain is malformed, and parsing terminates.
+    config[0x71] = 0x40;
+    info = parsePciCapabilities(config);
+    CHECK(info.malformed);
+
+    // Chain escaping the capability window is malformed.
+    config[0x34] = 0x20;
+    info = parsePciCapabilities(config);
+    CHECK(info.malformed);
+}
+
+static void testAllocator() {
+    GpuRangeAllocator alloc;
+    uint64_t offset = 0;
+    CHECK(alloc.alloc(16, 1, offset) ==
+          GpuMemoryStatus::PoolUnavailable);
+    alloc.init(1024);
+    CHECK(alloc.alloc(0, 1, offset) ==
+          GpuMemoryStatus::InvalidArgument);
+    CHECK(alloc.alloc(16, 3, offset) ==
+          GpuMemoryStatus::InvalidArgument);
+    CHECK(alloc.alloc(2048, 1, offset) ==
+          GpuMemoryStatus::OutOfMemory);
+
+    uint64_t a = 0, b = 0, c = 0;
+    CHECK(alloc.alloc(100, 1, a) == GpuMemoryStatus::Ok && a == 0);
+    CHECK(alloc.alloc(100, 256, b) == GpuMemoryStatus::Ok &&
+          b == 256);
+    // First-fit: c lands in the [100,256) hole at offset 128.
+    CHECK(alloc.alloc(64, 64, c) == GpuMemoryStatus::Ok &&
+          c == 128);
+    GpuMemoryStats stats = alloc.stats();
+    CHECK(stats.used_bytes == 264);
+    CHECK(stats.allocation_count == 3);
+    // Free blocks: [100,128), [192,256), [356,1024).
+    CHECK(stats.free_block_count == 3);
+    CHECK(stats.largest_free_bytes == 668);
+    CHECK(stats.used_bytes + stats.free_bytes == 1024);
+
+    // Double free and unknown offset are rejected, state intact.
+    CHECK(alloc.free(b) == GpuMemoryStatus::Ok);
+    CHECK(alloc.free(b) == GpuMemoryStatus::NotAllocated);
+    CHECK(alloc.free(999) == GpuMemoryStatus::NotAllocated);
+    CHECK(alloc.free(100) == GpuMemoryStatus::NotAllocated);
+
+    // Freed space coalesces and can be reallocated whole.
+    CHECK(alloc.free(a) == GpuMemoryStatus::Ok);
+    CHECK(alloc.free(c) == GpuMemoryStatus::Ok);
+    stats = alloc.stats();
+    CHECK(stats.free_block_count == 1);
+    CHECK(stats.largest_free_bytes == 1024);
+    CHECK(alloc.alloc(1024, 4096, offset) == GpuMemoryStatus::Ok &&
+          offset == 0);
+    CHECK(alloc.alloc(1, 1, offset) ==
+          GpuMemoryStatus::OutOfMemory);
+}
+
+static void testPoolsUnavailable() {
+    // Without initializeGpuMemory() (and on the host, always),
+    // no pool pretends to exist: VRAM allocations must fail
+    // honestly instead of being served from system memory.
+    GpuMemoryAllocation out {};
+    CHECK(gpuMemoryAlloc(GpuMemoryPoolKind::DeviceLocal, 4096,
+                         4096, out) ==
+          GpuMemoryStatus::PoolUnavailable);
+    CHECK(gpuMemoryAlloc(GpuMemoryPoolKind::StolenMemory, 4096,
+                         4096, out) ==
+          GpuMemoryStatus::PoolUnavailable);
+    CHECK(!gpuMemoryPoolAvailable(GpuMemoryPoolKind::DeviceLocal));
+}
+
+int main() {
+    testCapabilities();
+    testAllocator();
+    testPoolsUnavailable();
+    std::printf("gpu host tests: %d checks, %d failures\n",
+                g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

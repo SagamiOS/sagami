@@ -1,6 +1,7 @@
 #include "sagami/kernel/Hardware.hpp"
 
 #include "sagami/kernel/Ahci.hpp"
+#include "sagami/kernel/GpuMemory.hpp"
 #include "sagami/kernel/Hda.hpp"
 #include "sagami/kernel/IntelGpu.hpp"
 #include "sagami/kernel/NvidiaGpu.hpp"
@@ -355,6 +356,7 @@ void initializeHardwareDevices() {
     // static model table.
     initializeIntelGpus();
     initializeNvidiaGpus();
+    initializeGpuMemory();
     pciScan(scanCallback, nullptr);
     serialWrite("hardware: pci device scan complete\n");
 }

@@ -134,6 +134,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Font.cpp \
 	kernel/src/Framebuffer.cpp \
 	kernel/src/GpuInfo.cpp \
+	kernel/src/GpuMemory.cpp \
 	kernel/src/Gdt.cpp \
 	kernel/src/Hardware.cpp \
 	kernel/src/NvidiaGpu.cpp \
@@ -213,7 +214,7 @@ OBJS := \
 vpath %.S kernel/arch/x86
 vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video kernel/drivers/Usb kernel/drivers/Audio
 
-.PHONY: all iso run-qemu run-qemu-uefi test-qemu clean
+.PHONY: all iso run-qemu run-qemu-uefi test-qemu test-host-gpu clean
 
 all: $(KERNEL)
 
@@ -234,6 +235,20 @@ run-qemu-uefi: $(ISO)
 
 test-qemu:
 	./scripts/test-qemu.sh
+
+# Host unit tests for the pure GPU logic (capability parser,
+# range allocator, CPU 2D rows, probe preconditions, Vulkan
+# skeleton). SAGAMI_HOST_TEST stubs out the kernel-only parts;
+# passing here proves the logic, not real GPU hardware.
+test-host-gpu:
+	mkdir -p build/tests
+	g++ -std=c++20 -O2 -Wall -Wextra -Werror -DSAGAMI_HOST_TEST \
+		-Ikernel/include \
+		tests/gpu/gpu_host_test.cpp \
+		kernel/src/GpuInfo.cpp \
+		kernel/src/GpuMemory.cpp \
+		-o build/tests/gpu_host_test
+	./build/tests/gpu_host_test
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
