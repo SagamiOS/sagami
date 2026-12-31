@@ -1087,6 +1087,7 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shcore", "#162", w32_SHQueueUserWorkItem),
     W32_SYM("shcore", "SHQueueUserWorkItem", w32_SHQueueUserWorkItem),
     W32_SYM("shlwapi", "SHQueueUserWorkItem", w32_SHQueueUserWorkItem),
+    W32_SYM("shcore", "#121", w32_SHRegSetValue),
     W32_SYM("shcore", "#123", w32_SHRegGetBoolValueFromHKCUHKLM),
     W32_SYM("shlwapi", "SHRegGetBoolValueFromHKCUHKLM",
             w32_SHRegGetBoolValueFromHKCUHKLM),

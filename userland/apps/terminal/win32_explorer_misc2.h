@@ -878,6 +878,16 @@ W32_M2_API int w32_SHRegGetValueFromHKCUHKLM(
     if (status != 0 && size && *size == 0) *size = saved_size;
     return status;
 }
+// shcore #121 SHRegSetValue (published ordinal list, next to
+// #122/#123): same contract as RegSetKeyValueW.
+W32_M2_API int w32_SHRegSetValue(void* key,
+                                 const unsigned short* sub_key,
+                                 const unsigned short* value,
+                                 w32_u32 type, const void* data,
+                                 w32_u32 size) {
+    return w32_RegSetKeyValueW(key, sub_key, value, type, data,
+                               size);
+}
 // shcore #123 SHRegGetBoolValueFromHKCUHKLM (published ordinal list):
 // HKCU first, then HKLM; missing/unreadable value yields fDefault.
 W32_M2_API int w32_SHRegGetBoolValueFromHKCUHKLM(
