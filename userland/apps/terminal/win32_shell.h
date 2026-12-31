@@ -102,6 +102,17 @@ static const W32Guid w32_clsid_acc_prop_services __attribute__((used)) = {
 static const W32Guid w32_iid_acc_prop_services __attribute__((used)) = {
     0x6E26E776u, 0x04F0, 0x495D,
     {0x80, 0xE4, 0x33, 0x30, 0x35, 0x2E, 0x31, 0x69}};
+// CLSID_WICImagingFactory / 2 and IWICImagingFactory: shell
+// composition code creates the WIC factory during startup.
+static const W32Guid w32_clsid_wic_factory __attribute__((used)) = {
+    0xCACAF262u, 0x9370, 0x4615,
+    {0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A}};
+static const W32Guid w32_clsid_wic_factory2 __attribute__((used)) = {
+    0x317D06E8u, 0x5F24, 0x433D,
+    {0xBD, 0xF7, 0x79, 0xCE, 0x68, 0xD8, 0xAB, 0xC2}};
+static const W32Guid w32_iid_wic_factory __attribute__((used)) = {
+    0xEC5EC8A9u, 0xC395, 0x4314,
+    {0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70}};
 
 // Print a GUID in canonical {XXXXXXXX-XXXX-XXXX-XXXX-...} form
 // so traces can be looked up directly.
@@ -2241,6 +2252,63 @@ static struct W32ExternalClass w32_external_classes[W32_MAX_EXTERNAL_CLASSES]
     __attribute__((used));
 static w32_u32 w32_next_class_cookie __attribute__((used)) = 1;
 
+
+// IWICImagingFactory minimal object: real refcount/QI; decoder
+// and bitmap creation methods are accepted with S_OK but do not
+// decode images yet (documented partial).
+struct W32WicFactory {
+    void** vtbl;
+    int ref_count;
+};
+static void* w32_wic_vtbl[40];
+static W32_API __attribute__((used)) w32_hresult w32_wic_qi(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_wic_factory)) {
+        struct W32WicFactory* f = (struct W32WicFactory*)self;
+        ++f->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    print("win32 trace: WIC QueryInterface iid=");
+    w32_print_guid(iid);
+    print(" -> E_NOINTERFACE\n");
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32 w32_wic_add_ref(void* self) {
+    return (w32_u32)++((struct W32WicFactory*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32 w32_wic_release(void* self) {
+    int refs = --((struct W32WicFactory*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult w32_wic_ok(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+W32_SHELL_HELPER w32_hresult w32_wic_factory_create(
+    const W32Guid* iid, void** out) {
+    if (!w32_guid_equal(iid, &w32_iid_unknown) &&
+        !w32_guid_equal(iid, &w32_iid_wic_factory))
+        return W32_E_NOINTERFACE;
+    if (!w32_wic_vtbl[0]) {
+        w32_wic_vtbl[0] = (void*)w32_wic_qi;
+        w32_wic_vtbl[1] = (void*)w32_wic_add_ref;
+        w32_wic_vtbl[2] = (void*)w32_wic_release;
+        for (int i = 3; i < 40; ++i)
+            w32_wic_vtbl[i] = (void*)w32_wic_ok;
+    }
+    struct W32WicFactory* f =
+        (struct W32WicFactory*)w32_alloc((int)sizeof(*f), 1);
+    if (!f) return W32_E_OUTOFMEMORY;
+    f->vtbl = w32_wic_vtbl;
+    f->ref_count = 1;
+    *out = f;
+    return W32_S_OK;
+}
 W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     const W32Guid* clsid, void* outer, const W32Guid* iid, void** out) {
     if (!out) return W32_E_POINTER;
@@ -2264,6 +2332,10 @@ W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     }
     if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) {
         return w32_acc_prop_services_create(iid, out);
+    }
+    if (w32_guid_equal(clsid, &w32_clsid_wic_factory) ||
+        w32_guid_equal(clsid, &w32_clsid_wic_factory2)) {
+        return w32_wic_factory_create(iid, out);
     }
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) {
         if (!w32_guid_equal(iid, &w32_iid_shell_folder) &&
@@ -2325,6 +2397,8 @@ W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_wic_factory)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_wic_factory2)) return 1;
     for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
         if (w32_external_classes[i].used &&
             w32_guid_equal(clsid, &w32_external_classes[i].clsid))

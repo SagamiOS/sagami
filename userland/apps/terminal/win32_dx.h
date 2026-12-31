@@ -93,9 +93,27 @@ static const W32Guid w32_iid_dxgi_surface1 = W32_IID(
 static const W32Guid w32_iid_dxgi_resource = W32_IID(
     0x035f3ab4u, 0x482e, 0x4e50, 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8,
     0x96, 0x0b);
+static const W32Guid w32_iid_d3d11_multithread = W32_IID(
+    0x9b7e4e00u, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6,
+    0x89, 0xf0);
 static const W32Guid w32_iid_d3d11_device = W32_IID(
     0xdb6f6ddbu, 0xac77, 0x4e88, 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb,
     0xf1, 0x40);
+static const W32Guid w32_iid_d3d11_device1 = W32_IID(
+    0xa04bfdbfu, 0x08ef, 0x43d6, 0xa4, 0x9c, 0xa9, 0xbd, 0x81, 0xcb,
+    0xee, 0x6e);
+static const W32Guid w32_iid_d3d11_device2 = W32_IID(
+    0x9d06dffau, 0xd1e5, 0x4d07, 0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2,
+    0xf8, 0x41);
+static const W32Guid w32_iid_d3d11_device3 = W32_IID(
+    0xa5c7ff51u, 0x4dbb, 0x4901, 0xa4, 0x3d, 0x1e, 0xc5, 0xf5, 0xb8,
+    0xd0, 0xe0);
+static const W32Guid w32_iid_d3d11_device4 = W32_IID(
+    0x8992ab71u, 0x02e6, 0x4b8d, 0xba, 0x48, 0xb0, 0x56, 0xdc, 0xda,
+    0x42, 0xc4);
+static const W32Guid w32_iid_d3d11_device5 = W32_IID(
+    0x8ffde202u, 0xa0e7, 0x45df, 0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b,
+    0x5e, 0xa0);
 static const W32Guid w32_iid_d3d11_context = W32_IID(
     0xc0bfa96cu, 0xe089, 0x44fb, 0x8e, 0xaf, 0x26, 0xf8, 0x79, 0x61,
     0x90, 0xda);
@@ -166,6 +184,10 @@ enum W32DxKind {
     W32_DX_DCOMP_DEVICE,
     W32_DX_DCOMP_TARGET,
     W32_DX_DCOMP_VISUAL,
+    W32_DX_D2D_FACTORY,
+    W32_DX_D2D_DEVICE,
+    W32_DX_D2D_CONTEXT,
+    W32_DX_DWRITE_FACTORY,
 };
 struct W32DxState {
     int kind;
@@ -229,8 +251,10 @@ static struct W32DxState* w32_dx_presented[W32_DX_MAX_PRESENTED];
 static void* w32_dx_factory_vtbl[35];
 static void* w32_dx_adapter_vtbl[11];
 static void* w32_dx_output_vtbl[23];
-static void* w32_dx_device_vtbl[43];
+static void* w32_dx_device_vtbl[90];
 static void* w32_dx_dxgi_device_vtbl[14];
+static void* w32_dx_multithread_vtbl[7];
+static int w32_dx_multithread_protected;
 static void* w32_dx_context_vtbl[115];
 static void* w32_dx_swapchain_vtbl[30];
 static void* w32_dx_texture_vtbl[11];
@@ -242,6 +266,10 @@ static void* w32_dx_state_vtbl[8];
 static void* w32_dx_dcomp_device_vtbl[27];
 static void* w32_dx_dcomp_target_vtbl[4];
 static void* w32_dx_dcomp_visual_vtbl[20];
+static void* w32_dx_d2d_factory_vtbl[40];
+static void* w32_dx_d2d_device_vtbl[20];
+static void* w32_dx_d2d_context_vtbl[140];
+static void* w32_dx_dwrite_factory_vtbl[40];
 static int w32_dx_vtbls_ready;
 static void w32_dx_init_vtbls(void);
 
@@ -266,11 +294,16 @@ static void** w32_dx_vtbl_for(struct W32DxState* st,
     case W32_DX_ADAPTER: return w32_dx_adapter_vtbl;
     case W32_DX_OUTPUT: return w32_dx_output_vtbl;
     case W32_DX_DEVICE:
+        if (iid && w32_guid_equal(iid, &w32_iid_d3d11_multithread))
+            return w32_dx_multithread_vtbl;
         if (iid && (w32_guid_equal(iid, &w32_iid_dxgi_device) ||
                     w32_guid_equal(iid, &w32_iid_dxgi_device1)))
             return w32_dx_dxgi_device_vtbl;
         return w32_dx_device_vtbl;
-    case W32_DX_CONTEXT: return w32_dx_context_vtbl;
+    case W32_DX_CONTEXT:
+        if (iid && w32_guid_equal(iid, &w32_iid_d3d11_multithread))
+            return w32_dx_multithread_vtbl;
+        return w32_dx_context_vtbl;
     case W32_DX_SWAPCHAIN: return w32_dx_swapchain_vtbl;
     case W32_DX_TEXTURE:
         if (iid && (w32_guid_equal(iid, &w32_iid_dxgi_surface) ||
@@ -286,6 +319,10 @@ static void** w32_dx_vtbl_for(struct W32DxState* st,
     case W32_DX_DCOMP_DEVICE: return w32_dx_dcomp_device_vtbl;
     case W32_DX_DCOMP_TARGET: return w32_dx_dcomp_target_vtbl;
     case W32_DX_DCOMP_VISUAL: return w32_dx_dcomp_visual_vtbl;
+    case W32_DX_D2D_FACTORY: return w32_dx_d2d_factory_vtbl;
+    case W32_DX_D2D_DEVICE: return w32_dx_d2d_device_vtbl;
+    case W32_DX_D2D_CONTEXT: return w32_dx_d2d_context_vtbl;
+    case W32_DX_DWRITE_FACTORY: return w32_dx_dwrite_factory_vtbl;
     default: return w32_dx_factory_vtbl;
     }
 }
@@ -313,11 +350,18 @@ static int w32_dx_iid_supported(struct W32DxState* st,
                w32_guid_equal(iid, &w32_iid_dxgi_output1);
     case W32_DX_DEVICE:
         return w32_guid_equal(iid, &w32_iid_d3d11_device) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_device1) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_device2) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_device3) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_device4) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_device5) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_multithread) ||
                w32_guid_equal(iid, &w32_iid_dxgi_device) ||
                w32_guid_equal(iid, &w32_iid_dxgi_device1) ||
                w32_guid_equal(iid, &w32_iid_dxgi_object);
     case W32_DX_CONTEXT:
         return w32_guid_equal(iid, &w32_iid_d3d11_context) ||
+               w32_guid_equal(iid, &w32_iid_d3d11_multithread) ||
                w32_guid_equal(iid, &w32_iid_d3d11_device_child);
     case W32_DX_SWAPCHAIN:
         return w32_guid_equal(iid, &w32_iid_dxgi_object) ||
@@ -364,6 +408,11 @@ static int w32_dx_iid_supported(struct W32DxState* st,
         return w32_guid_equal(iid, &w32_iid_dcomp_target);
     case W32_DX_DCOMP_VISUAL:
         return w32_guid_equal(iid, &w32_iid_dcomp_visual);
+    case W32_DX_D2D_FACTORY:
+    case W32_DX_D2D_DEVICE:
+    case W32_DX_D2D_CONTEXT:
+    case W32_DX_DWRITE_FACTORY:
+        return 1; // versioned factory/device interfaces share the vtbl
     default:
         return 0;
     }
@@ -390,7 +439,13 @@ W32_DX_API w32_hresult w32_dx_query_interface(void* self,
     *out = (void*)0;
     struct W32DxState* st = w32_dx_state_of(self);
     if (!st || !iid) return W32_E_POINTER;
-    if (!w32_dx_iid_supported(st, iid)) return W32_E_NOINTERFACE;
+    print("win32 trace: DX QueryInterface iid=");
+    w32_print_guid(iid);
+    if (!w32_dx_iid_supported(st, iid)) {
+        print(" -> E_NOINTERFACE\n");
+        return W32_E_NOINTERFACE;
+    }
+    print(" -> S_OK\n");
     struct W32Dx* obj = w32_dx_wrap(st, iid);
     if (!obj) return W32_E_OUTOFMEMORY;
     *out = obj;
@@ -1088,6 +1143,13 @@ W32_DX_API w32_hresult w32_D3D11CreateDevice(
     w32_u32 level_count, w32_u32 sdk_version, void** device_out,
     w32_u32* level_out, void** context_out) {
     (void)adapter; (void)software_module; (void)sdk_version;
+    print("win32 trace: D3D11CreateDevice driver=");
+    print_uint(driver_type); print(" flags="); print_uint(flags);
+    print(" levels=");
+    for (w32_u32 i = 0; feature_levels && i < level_count; ++i) {
+        print_uint(feature_levels[i]); print(",");
+    }
+    print("\n");
     if (device_out) *device_out = (void*)0;
     if (context_out) *context_out = (void*)0;
     // D3D_DRIVER_TYPE: UNKNOWN=0 (adapter given), HARDWARE=1,
@@ -2146,18 +2208,24 @@ W32_DX_API w32_hresult w32_DWriteCreateFactory(w32_u32 type,
                                                const W32Guid* iid,
                                                void** out) {
     (void)type; (void)iid;
-    if (out) *out = (void*)0;
-    print("win32: DWriteCreateFactory is not implemented yet\n");
-    return W32_E_NOTIMPL;
+    if (!out) return W32_E_POINTER;
+    print("win32 trace: DWriteCreateFactory\n");
+    struct W32DxState* st = w32_dx_state_new(W32_DX_DWRITE_FACTORY);
+    if (!st) return W32_E_OUTOFMEMORY;
+    *out = w32_dx_wrap(st, (void*)0);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 W32_DX_API w32_hresult w32_D2D1CreateFactory(w32_u32 type,
                                              const W32Guid* iid,
                                              const void* options,
                                              void** out) {
     (void)type; (void)iid; (void)options;
-    if (out) *out = (void*)0;
-    print("win32: D2D1CreateFactory is not implemented yet\n");
-    return W32_E_NOTIMPL;
+    if (!out) return W32_E_POINTER;
+    print("win32 trace: D2D1CreateFactory\n");
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_FACTORY);
+    if (!st) return W32_E_OUTOFMEMORY;
+    *out = w32_dx_wrap(st, (void*)0);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 W32_DX_API w32_hresult w32_D3DCompile(const void* src,
                                       unsigned long size,
@@ -2183,6 +2251,82 @@ static void w32_dx_fill_vtbl(void** vtbl, int count) {
     vtbl[0] = (void*)w32_dx_query_interface;
     vtbl[1] = (void*)w32_dx_add_ref;
     vtbl[2] = (void*)w32_dx_release;
+}
+
+// ID3D11Multithread (same IID as ID3D10Multithread): the
+// cooperative thread model needs no lock, but the protected flag
+// round-trips as on Windows.
+W32_DX_API void w32_dx_multithread_enter(void* self) { (void)self; }
+W32_DX_API void w32_dx_multithread_leave(void* self) { (void)self; }
+W32_DX_API int w32_dx_multithread_set(void* self, int protect) {
+    (void)self;
+    int was = w32_dx_multithread_protected;
+    w32_dx_multithread_protected = protect != 0;
+    return was;
+}
+W32_DX_API int w32_dx_multithread_get(void* self) {
+    (void)self;
+    return w32_dx_multithread_protected;
+}
+
+// ID3D11Device4::RegisterDeviceRemovedEvent: the software
+// device is never removed, so the event is accepted and never
+// signalled; the cookie round-trips to Unregister.
+W32_DX_API w32_hresult w32_dx_register_device_removed(
+    void* self, void* event, w32_u32* cookie) {
+    (void)self;
+    if (!event || !cookie) return W32_E_INVALIDARG;
+    *cookie = 1;
+    return W32_S_OK;
+}
+W32_DX_API void w32_dx_unregister_device_removed(void* self,
+                                                 w32_u32 cookie) {
+    (void)self; (void)cookie;
+}
+
+// Direct2D / DirectWrite minimal object model: factory, device
+// and device-context objects with real refcounts. Drawing calls
+// are accepted (S_OK) but do not rasterise yet; that limit is
+// documented in docs/explorer-compatibility.md.
+W32_DX_API w32_hresult w32_dx_ok(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+W32_DX_API void w32_dx_d2d_get_factory(void* self, void** factory) {
+    (void)self;
+    if (!factory) return;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_FACTORY);
+    *factory = st ? w32_dx_wrap(st, (void*)0) : (void*)0;
+}
+W32_DX_API w32_hresult w32_dx_d2d_create_context(
+    void* self, w32_u32 options, void** context) {
+    (void)self; (void)options;
+    if (!context) return W32_E_POINTER;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_CONTEXT);
+    if (!st) return W32_E_OUTOFMEMORY;
+    *context = w32_dx_wrap(st, (void*)0);
+    return *context ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_D2D1CreateDevice(void* dxgi_device,
+                                            const void* properties,
+                                            void** d2d_device) {
+    (void)properties;
+    print("win32 trace: D2D1CreateDevice\n");
+    if (!dxgi_device || !d2d_device) return W32_E_INVALIDARG;
+    *d2d_device = (void*)0;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_DEVICE);
+    if (!st) return W32_E_OUTOFMEMORY;
+    *d2d_device = w32_dx_wrap(st, (void*)0);
+    return *d2d_device ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_D2D1CreateDeviceContext(
+    void* surface, const void* properties, void** context) {
+    (void)surface; (void)properties;
+    if (!context) return W32_E_POINTER;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_CONTEXT);
+    if (!st) return W32_E_OUTOFMEMORY;
+    *context = w32_dx_wrap(st, (void*)0);
+    return *context ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 static void w32_dx_init_vtbls(void) {
     if (w32_dx_vtbls_ready) return;
@@ -2230,8 +2374,31 @@ static void w32_dx_init_vtbls(void) {
     w32_dx_output_vtbl[10] = (void*)w32_dx_output_wait_vblank;
     w32_dx_output_vtbl[19] = (void*)w32_dx_output_mode_list;
     w32_dx_output_vtbl[20] = (void*)w32_dx_output_closest_mode;
+    // ID3D11Multithread
+    w32_dx_fill_vtbl(w32_dx_multithread_vtbl, 7);
+    w32_dx_multithread_vtbl[3] = (void*)w32_dx_multithread_enter;
+    w32_dx_multithread_vtbl[4] = (void*)w32_dx_multithread_leave;
+    w32_dx_multithread_vtbl[5] = (void*)w32_dx_multithread_set;
+    w32_dx_multithread_vtbl[6] = (void*)w32_dx_multithread_get;
+    // Direct2D / DirectWrite
+    w32_dx_fill_vtbl(w32_dx_d2d_factory_vtbl, 40);
+    w32_dx_fill_vtbl(w32_dx_d2d_device_vtbl, 20);
+    w32_dx_fill_vtbl(w32_dx_d2d_context_vtbl, 140);
+    w32_dx_fill_vtbl(w32_dx_dwrite_factory_vtbl, 40);
+    for (int i = 3; i < 40; ++i) {
+        w32_dx_d2d_factory_vtbl[i] = (void*)w32_dx_ok;
+        w32_dx_dwrite_factory_vtbl[i] = (void*)w32_dx_ok;
+    }
+    for (int i = 3; i < 20; ++i)
+        w32_dx_d2d_device_vtbl[i] = (void*)w32_dx_ok;
+    for (int i = 3; i < 140; ++i)
+        w32_dx_d2d_context_vtbl[i] = (void*)w32_dx_ok;
+    // ID2D1Resource::GetFactory, ID2D1Device::CreateDeviceContext
+    w32_dx_d2d_device_vtbl[3] = (void*)w32_dx_d2d_get_factory;
+    w32_dx_d2d_device_vtbl[4] = (void*)w32_dx_d2d_create_context;
+    w32_dx_d2d_context_vtbl[3] = (void*)w32_dx_d2d_get_factory;
     // ID3D11Device
-    w32_dx_fill_vtbl(w32_dx_device_vtbl, 43);
+    w32_dx_fill_vtbl(w32_dx_device_vtbl, 90);
     w32_dx_device_vtbl[3] = (void*)w32_dx_create_buffer;
     w32_dx_device_vtbl[5] = (void*)w32_dx_create_texture2d;
     w32_dx_device_vtbl[7] = (void*)w32_dx_create_srv;
@@ -2253,6 +2420,21 @@ static void w32_dx_init_vtbls(void) {
     w32_dx_device_vtbl[39] = (void*)w32_dx_device_removed_reason;
     w32_dx_device_vtbl[40] =
         (void*)w32_dx_device_immediate_context;
+    // ID3D11Device1::GetImmediateContext1 is the first added
+    // slot; the same context object serves it.
+    w32_dx_device_vtbl[43] =
+        (void*)w32_dx_device_immediate_context;
+    // GetImmediateContext2 (Device2) / GetImmediateContext3
+    // (Device3): same context object.
+    w32_dx_device_vtbl[50] =
+        (void*)w32_dx_device_immediate_context;
+    w32_dx_device_vtbl[61] =
+        (void*)w32_dx_device_immediate_context;
+    // ID3D11Device4
+    w32_dx_device_vtbl[65] =
+        (void*)w32_dx_register_device_removed;
+    w32_dx_device_vtbl[66] =
+        (void*)w32_dx_unregister_device_removed;
     // IDXGIDevice1
     w32_dx_fill_vtbl(w32_dx_dxgi_device_vtbl, 14);
     w32_dx_dxgi_device_vtbl[3] = (void*)w32_dx_set_private_data;

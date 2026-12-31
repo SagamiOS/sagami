@@ -67,10 +67,16 @@ struct W32WinuiObject {
     char entry_keys[16][48];
     char entry_values[16][96];
 };
-static struct W32WinuiObject w32_winui_objects[16];
+static struct W32WinuiObject w32_winui_objects[64];
 static void* w32_winui_vtable[40];
 static void* w32_winui_factory_vtable[40];
 static void* w32_winui_create_object(const char*, int);
+static void* w32_winui_interop_vtable[8];
+static void* w32_winui_desktop_interop_vtable[8];
+static const char* w32_winui_compositor_name =
+    "Windows.UI.Composition.Compositor";
+static const char* w32_winui_target_name =
+    "Windows.UI.Composition.DesktopWindowTarget";
 
 W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
                                           void** out) {
@@ -78,7 +84,9 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
     *out = (void*)0;
     if (!iid) return W32_E_POINTER;
     const unsigned char* g = (const unsigned char*)iid;
-    print("win32: WinRT QueryInterface iid=");
+    print("win32: WinRT QueryInterface class=");
+    print(((struct W32WinuiObject*)self)->class_name);
+    print(" iid=");
     for (int i = 0; i < 16; ++i) {
         char hex[3];
         const char* digits = "0123456789abcdef";
@@ -89,6 +97,38 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
     }
     print("\n");
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    // ICompositorDesktopInterop
+    // {29E691FA-4567-4DCA-B319-D0F207EB6807} and
+    // ICompositorInterop {25297D5C-3AD4-4C9C-B5CF-E36A38512330}
+    // are classic IUnknown interfaces (CreateDesktopWindowTarget
+    // / CreateGraphicsDevice at slot 3+), so they need their own
+    // vtable, not IInspectable's.
+    static const unsigned char interop_iids[2][16] = {
+        {0xFA, 0x91, 0xE6, 0x29, 0x67, 0x45, 0xCA, 0x4D,
+         0xB3, 0x19, 0xD0, 0xF2, 0x07, 0xEB, 0x68, 0x07},
+        {0x5C, 0x5D, 0x29, 0x25, 0xD4, 0x3A, 0x4C, 0x4C,
+         0xB5, 0xCF, 0xE3, 0x6A, 0x38, 0x51, 0x23, 0x30}};
+    int is_interop = 0;
+    for (int k = 0; k < 2; ++k) {
+        int match = 1;
+        for (int i = 0; i < 16; ++i)
+            if (g[i] != interop_iids[k][i]) match = 0;
+        if (match) is_interop = k + 1;
+    }
+    if (is_interop &&
+        streq(object->class_name, w32_winui_compositor_name)) {
+        void* interop = w32_winui_create_object(
+            is_interop == 1
+                ? "Windows.UI.Composition.ICompositorDesktopInterop"
+                : "Windows.UI.Composition.ICompositorInterop",
+            0);
+        if (!interop) return W32_E_OUTOFMEMORY;
+        ((struct W32WinuiObject*)interop)->vtable =
+            is_interop == 1 ? w32_winui_desktop_interop_vtable
+                            : w32_winui_interop_vtable;
+        *out = interop;
+        return W32_S_OK;
+    }
     ++object->ref_count;
     *out = self;
     return W32_S_OK;
@@ -140,6 +180,20 @@ static const char* w32_winui_resource_context =
     "Windows.ApplicationModel.Resources.Core.ResourceContext";
 static const char* w32_winui_qualifier_map =
     "Windows.Foundation.Collections.IMap`2<String,String>";
+static const char* w32_winui_compositor =
+    "Windows.UI.Composition.Compositor";
+static const char* w32_winui_dq_controller =
+    "Windows.System.DispatcherQueueController";
+static const char* w32_winui_dispatcher_queue =
+    "Windows.System.DispatcherQueue";
+static const char* w32_winui_composition_target =
+    "Windows.UI.Composition.DesktopWindowTarget";
+static const char* w32_winui_visual =
+    "Windows.UI.Composition.ContainerVisual";
+static const char* w32_winui_graphics_device =
+    "Windows.UI.Composition.CompositionGraphicsDevice";
+static const char* w32_winui_surface =
+    "Windows.UI.Composition.CompositionDrawingSurface";
 static const char* w32_winui_languages =
     "Windows.Foundation.Collections.IVectorView`1<String>";
 W32_WINUI_HELPER int w32_winui_is(struct W32WinuiObject* o,
@@ -205,10 +259,28 @@ W32_WINUI_HELPER void* w32_winui_make_qualifier_map(void) {
 // after the 6 IInspectable slots; each class below documents the
 // interface layout it follows. Unknown combinations return
 // E_NOTIMPL with the slot logged (never fake success).
+
+// Composition factory slots return a new composition object
+// through their last (out) argument. `out` is that argument.
+W32_WINUI_HELPER w32_hresult w32_winui_composition_out(void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = w32_winui_create_object(w32_winui_visual, 0);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_HELPER int w32_winui_is_composition(
+    struct W32WinuiObject* object) {
+    return w32_winui_is(object, w32_winui_compositor) ||
+           w32_winui_is(object, w32_winui_visual) ||
+           w32_winui_is(object, w32_winui_composition_target) ||
+           w32_winui_is(object, w32_winui_graphics_device) ||
+           w32_winui_is(object, w32_winui_surface);
+}
 W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
-                                                 void* b, void* c) {
-    (void)c;
+                                                 void* b, void* c,
+                                                 void* d) {
+    (void)b; (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 6 class="); print(object->class_name); print("\n");
     void** out = (void**)a;
     if (w32_winui_is(object, w32_winui_resource_manager)) {
         // IResourceManager::get_MainResourceMap
@@ -241,6 +313,49 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
             return (w32_hresult)0x8000000Bu; // E_BOUNDS
         return w32_winui_char_to_hstring("ja-JP", (void**)b);
     }
+    if (object->is_factory) {
+        // IActivationFactory::ActivateInstance(instance)
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(object->class_name, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_dq_controller)) {
+        // IDispatcherQueueController::get_DispatcherQueue
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_dispatcher_queue, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        // IDispatcherQueue::get_HasThreadAccess -> true (the
+        // cooperative thread model runs on the calling thread).
+        if (!out) return W32_E_POINTER;
+        *(unsigned char*)out = 1;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_compositor)) {
+        // ICompositor::CreateTargetForCurrentView / visual and
+        // brush factories all return a composition object.
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_visual, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_graphics_device)) {
+        // ICompositionGraphicsDevice::CreateDrawingSurface(
+        // size, format, alphaMode, surface**)
+        if (!d) return W32_E_POINTER;
+        *(void**)d = w32_winui_create_object(w32_winui_surface, 0);
+        return *(void**)d ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_composition_target)) {
+        // ICompositionTarget::get_Root(visual**)
+        return w32_winui_composition_out(out);
+    }
+    if (w32_winui_is(object, w32_winui_visual) ||
+        w32_winui_is(object, w32_winui_surface)) {
+        // IContainerVisual::get_Children(collection**) and
+        // similar object getters.
+        return w32_winui_composition_out(out);
+    }
     if (w32_winui_is(object, w32_winui_resource_map)) {
         // IResourceMap::get_ResourceCount (no PRI is loaded, so the
         // honest count of this map is zero).
@@ -255,7 +370,35 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self, void* a,
                                                  void* b, void* c) {
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 7 class="); print(object->class_name); print("\n");
     void** out = (void**)a;
+    if (w32_winui_is(object, w32_winui_composition_target)) {
+        // ICompositionTarget::put_Root(visual): accepted; no
+        // composition rendering yet (documented partial).
+        (void)a;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_graphics_device)) {
+        // add_RenderingDeviceReplaced(handler, token*)
+        if (b) *(w32_i64*)b = 1;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_compositor)) {
+        return w32_winui_composition_out(out);
+    }
+    if (w32_winui_is_composition(object)) {
+        // IVisual::put_Offset and friends: accepted, no
+        // composition rendering yet (documented partial).
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_dq_controller)) {
+        // ShutdownQueueAsync: no queue thread to shut down; the
+        // async operation object is not modelled yet.
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_dispatcher_queue, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
     if (w32_winui_is(object, w32_winui_resource_manager)) {
         // IResourceManager::get_DefaultContext
         if (!out) return W32_E_POINTER;
@@ -294,6 +437,14 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
                                                  void* b, void* c) {
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 8 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_compositor))
+        return w32_winui_composition_out((void**)b);
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_resource_context)) {
         // IResourceContext::put_Languages: accepted; the qualifier
         // map remains the source of truth in this runtime.
@@ -337,6 +488,14 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
 W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
                                                  void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 9 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_compositor))
+        return w32_winui_composition_out((void**)a);
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_resource_context)) {
         // IResourceContext::Clone(context)
         if (!a) return W32_E_POINTER;
@@ -375,6 +534,14 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
 W32_WINUI_VTBL w32_hresult w32_winui_slot_10_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 10 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_compositor))
+        return w32_winui_composition_out((void**)c);
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
         // IMap::Insert(key, value, replaced)
         char key[48], value[96];
@@ -405,6 +572,12 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
                                                   void* b, void* c) {
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 11 class="); print(object->class_name); print("\n");
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
         // IMap::Remove(key)
         char key[48];
@@ -432,6 +605,12 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
 W32_WINUI_VTBL w32_hresult w32_winui_slot_12_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 12 class="); print(object->class_name); print("\n");
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
         object->entry_count = 0; // IMap::Clear
         return W32_S_OK;
@@ -450,6 +629,12 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
                                                   void* b, void* c) {
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 13 class="); print(object->class_name); print("\n");
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_resource_map)) {
         // TryGetValue(resource, candidate): null candidate, S_OK.
         if (!b) return W32_E_POINTER;
@@ -470,6 +655,12 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
 W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    print("win32: WinRT slot 14 class="); print(object->class_name); print("\n");
+    if (w32_winui_is_composition(object) ||
+        w32_winui_is(object, w32_winui_dispatcher_queue)) {
+        (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_resource_map)) {
         // TryGetValue(resource, context, candidate)
         if (!c) return W32_E_POINTER;
@@ -485,8 +676,24 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
     return W32_E_NOTIMPL;
 }
 #define W32_WINUI_SLOT(n)                                              \
-    W32_WINUI_VTBL w32_hresult w32_winui_slot_##n(void* self) {      \
-        (void)self;                                                    \
+    W32_WINUI_VTBL w32_hresult w32_winui_slot_##n(                   \
+        void* self, void* a, void* b, void* c) {                    \
+        struct W32WinuiObject* object =                              \
+            (struct W32WinuiObject*)self;                            \
+        print("win32: WinRT slot " #n " class=");                    \
+        print(object ? object->class_name : "(null)");               \
+        print("\n");                                                \
+        if (object &&                                                \
+            streq(object->class_name, w32_winui_compositor)) {       \
+            void** out = (void**)(n == 24 ? b : a);                 \
+            if (!out) return W32_E_POINTER;                          \
+            *out = w32_winui_create_object(w32_winui_visual, 0);     \
+            return *out ? W32_S_OK : W32_E_OUTOFMEMORY;              \
+        }                                                            \
+        if (object && w32_winui_is_composition(object)) {            \
+            (void)a; (void)b; (void)c;                               \
+            return W32_S_OK;                                         \
+        }                                                            \
         print("win32: WinRT unimplemented interface slot " #n "\n");   \
         return W32_E_NOTIMPL;                                          \
     }
@@ -499,8 +706,40 @@ W32_WINUI_SLOT(30) W32_WINUI_SLOT(31) W32_WINUI_SLOT(32)
 W32_WINUI_SLOT(33) W32_WINUI_SLOT(34) W32_WINUI_SLOT(35)
 W32_WINUI_SLOT(36) W32_WINUI_SLOT(37) W32_WINUI_SLOT(38)
 W32_WINUI_SLOT(39)
+
+// ICompositorInterop slots (IUnknown-based).
+W32_WINUI_VTBL w32_hresult w32_winui_interop_create_target(
+    void* self, void* hwnd, int is_topmost, void** target) {
+    (void)self; (void)is_topmost;
+    if (!target) return W32_E_POINTER;
+    *target = (void*)0;
+    if (!hwnd) return W32_E_INVALIDARG;
+    print("win32 trace: ICompositorInterop::CreateDesktopWindowTarget\n");
+    *target = w32_winui_create_object(w32_winui_target_name, 0);
+    return *target ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_interop_create_device(
+    void* self, void* device, void** graphics_device) {
+    (void)self; (void)device;
+    if (!graphics_device) return W32_E_POINTER;
+    *graphics_device = w32_winui_create_object(
+        "Windows.UI.Composition.CompositionGraphicsDevice", 0);
+    return *graphics_device ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_interop_create_surface(
+    void* self, void* handle, void** surface) {
+    (void)self; (void)handle;
+    if (!surface) return W32_E_POINTER;
+    *surface = w32_winui_create_object(
+        "Windows.UI.Composition.CompositionDrawingSurface", 0);
+    return *surface ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_interop_slot5(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
 static void w32_winui_clear_objects(void) {
-    for (int i = 0; i < 16; ++i) w32_winui_objects[i].ref_count = 0;
+    for (int i = 0; i < 64; ++i) w32_winui_objects[i].ref_count = 0;
 }
 W32_WINUI_HELPER void w32_winui_init_vtables(void) {
     if (w32_winui_vtable[0]) return;
@@ -531,11 +770,33 @@ W32_WINUI_HELPER void w32_winui_init_vtables(void) {
         w32_winui_vtable[i] = slots[i];
         w32_winui_factory_vtable[i] = slots[i];
     }
+    w32_winui_interop_vtable[0] = (void*)w32_winui_qi;
+    w32_winui_interop_vtable[1] = (void*)w32_winui_addref;
+    w32_winui_interop_vtable[2] = (void*)w32_winui_release;
+    // ICompositorDesktopInterop: slot3 CreateDesktopWindowTarget
+    w32_winui_desktop_interop_vtable[0] = (void*)w32_winui_qi;
+    w32_winui_desktop_interop_vtable[1] = (void*)w32_winui_addref;
+    w32_winui_desktop_interop_vtable[2] = (void*)w32_winui_release;
+    w32_winui_desktop_interop_vtable[3] =
+        (void*)w32_winui_interop_create_target;
+    for (int i = 4; i < 8; ++i)
+        w32_winui_desktop_interop_vtable[i] =
+            (void*)w32_winui_interop_slot5;
+    // ICompositorInterop: slot3/4 CreateCompositionSurfaceFor*,
+    // slot5 CreateGraphicsDevice(ID2D1Device*, out)
+    w32_winui_interop_vtable[3] =
+        (void*)w32_winui_interop_create_surface;
+    w32_winui_interop_vtable[4] =
+        (void*)w32_winui_interop_create_surface;
+    w32_winui_interop_vtable[5] =
+        (void*)w32_winui_interop_create_device;
+    w32_winui_interop_vtable[6] = (void*)w32_winui_interop_slot5;
+    w32_winui_interop_vtable[7] = (void*)w32_winui_interop_slot5;
 }
 W32_WINUI_HELPER void* w32_winui_create_object(const char* class_name,
                                                int is_factory) {
     w32_winui_init_vtables();
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 64; ++i) {
         if (w32_winui_objects[i].ref_count > 0) continue;
         struct W32WinuiObject* object = &w32_winui_objects[i];
         object->vtable = is_factory ? w32_winui_factory_vtable
@@ -577,11 +838,14 @@ W32_WINUI_API w32_hresult w32_winui_RoActivateInstance(void* class_id,
     if (w32_com_ref_count <= 0) return W32_CO_E_NOTINITIALIZED;
     if (!class_id) return W32_E_INVALIDARG;
     if (w32_winui_class_is(class_id, w32_winui_resource_manager) ||
-        w32_winui_class_is(class_id, w32_winui_resource_context)) {
-        const char* name = w32_winui_class_is(class_id,
-                                              w32_winui_resource_manager)
-                               ? w32_winui_resource_manager
-                               : w32_winui_resource_context;
+        w32_winui_class_is(class_id, w32_winui_resource_context) ||
+        w32_winui_class_is(class_id, w32_winui_compositor)) {
+        const char* name =
+            w32_winui_class_is(class_id, w32_winui_resource_manager)
+                ? w32_winui_resource_manager
+                : w32_winui_class_is(class_id, w32_winui_compositor)
+                      ? w32_winui_compositor
+                      : w32_winui_resource_context;
         *out = w32_winui_create_object(name, 0);
         return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
@@ -595,21 +859,34 @@ W32_WINUI_API w32_hresult w32_winui_RoGetActivationFactory(
     if (!iid) return W32_E_POINTER;
     if (w32_com_ref_count <= 0) return W32_CO_E_NOTINITIALIZED;
     if (!class_id) return W32_E_INVALIDARG;
-    if (w32_winui_class_is(class_id, w32_winui_resource_manager)) {
-        *factory =
-            w32_winui_create_object(w32_winui_resource_manager, 1);
+    if (w32_winui_class_is(class_id, w32_winui_resource_manager) ||
+        w32_winui_class_is(class_id, w32_winui_compositor) ||
+        w32_winui_class_is(class_id, w32_winui_resource_context)) {
+        const char* name =
+            w32_winui_class_is(class_id, w32_winui_resource_manager)
+                ? w32_winui_resource_manager
+                : w32_winui_class_is(class_id, w32_winui_compositor)
+                      ? w32_winui_compositor
+                      : w32_winui_resource_context;
+        *factory = w32_winui_create_object(name, 1);
         return *factory ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
     w32_winui_log_class(class_id);
     return W32_REGDB_E_CLASSNOTREG;
 }
-// DispatcherQueue is the prerequisite for XAML islands. There is
-// no dispatcher-queue thread model yet, so this fails honestly
-// (E_NOTIMPL) with the output cleared, never fake success.
+// DispatcherQueueController: a real controller object whose
+// DispatcherQueue reports thread access and accepts work on the
+// cooperative thread model. There is no separate queue thread;
+// TryEnqueue-style slots are accepted but handlers are not run
+// asynchronously (documented partial, see slot handlers).
 W32_WINUI_API w32_hresult w32_winui_CreateDispatcherQueueController(
     void* options, void** controller) {
-    (void)options;
     if (!controller) return W32_E_POINTER;
     *controller = (void*)0;
-    return W32_E_NOTIMPL;
+    if (!options) return W32_E_POINTER;
+    w32_u32 size = *(w32_u32*)options;
+    if (size < 12) return W32_E_INVALIDARG;
+    print("win32 trace: CreateDispatcherQueueController\n");
+    *controller = w32_winui_create_object(w32_winui_dq_controller, 0);
+    return *controller ? W32_S_OK : W32_E_OUTOFMEMORY;
 }

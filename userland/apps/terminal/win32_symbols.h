@@ -2248,6 +2248,11 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("dcomp", "DCompositionCreateDevice3", w32_DCompositionCreateDevice),
     W32_SYM("dwrite", "DWriteCreateFactory", w32_DWriteCreateFactory),
     W32_SYM("d2d1", "D2D1CreateFactory", w32_D2D1CreateFactory),
+    W32_SYM("d2d1", "D2D1CreateDevice", w32_D2D1CreateDevice),
+    W32_SYM("d2d1", "#7", w32_D2D1CreateDevice),
+    W32_SYM("d2d1", "D2D1CreateDeviceContext",
+            w32_D2D1CreateDeviceContext),
+    W32_SYM("d2d1", "#8", w32_D2D1CreateDeviceContext),
     W32_SYM("d3dcompiler_47", "D3DCompile", w32_D3DCompile),
     W32_SYM("d3dcompiler_47", "D3DCompileFromFile", w32_D3DCompileFromFile),
 };
