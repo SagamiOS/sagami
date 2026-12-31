@@ -59,8 +59,12 @@ uint32_t ioBarAddress(uint32_t bar) {
 }
 
 void detectVideoPciDevice(const PciDevice& device, void*) {
-    if ((device.vendor_id == 0x1234 && device.device_id == 0x1111) ||
-        (device.vendor_id == 0x10DE && device.device_id == 0x0A20)) {
+    // Only the QEMU/Bochs VGA (1234:1111) speaks the BGA MMIO
+    // protocol. 10DE:0A20 is a real GeForce GT 220 (GT216); it
+    // must never be treated as a BGA adapter, or BGA register
+    // writes would land in a real NVIDIA BAR. NVIDIA devices are
+    // reported by the detection-only NVIDIA module instead.
+    if (device.vendor_id == 0x1234 && device.device_id == 0x1111) {
         const uint32_t bar0 = pciReadBar(device, 0);
         const uint32_t bar2 = pciReadBar(device, 2);
         if (isMemoryBar(bar0) && isMemoryBar(bar2)) {

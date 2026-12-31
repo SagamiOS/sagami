@@ -113,12 +113,13 @@ Exact anchor IDs (checked before ranges) include e.g.
 Blackwell, `0x2C02` RTX 5080. An anchor names the product, not
 the board variant: VRAM size and clocks still vary by subsystem.
 
-> **Warning, existing code:** `kernel/src/VideoDriver.cpp`
-> currently treats `0x10DE:0x0A20` as a QEMU BGA-style adapter.
-> `0x0A20` is a real GeForce GT 220 (GT216). On a machine with
-> that card the existing path would poke BGA registers into a
-> real NVIDIA BAR. Phase 1 does not change `VideoDriver.cpp`;
-> fixing that match is a separate, recommended change.
+> **Fixed:** `kernel/src/VideoDriver.cpp` previously treated
+> `0x10DE:0x0A20` as a QEMU BGA-style adapter. `0x0A20` is a
+> real GeForce GT 220 (GT216), so that match was removed; only
+> `1234:1111` (QEMU/Bochs VGA) takes the BGA MMIO path now, and
+> a GT 220 is reported by this detection module instead. The
+> fix is verified by code inspection and a QEMU boot (BGA path
+> unchanged); a real GT 220 remains unverified hardware.
 
 ## QEMU vs real hardware
 
@@ -241,8 +242,8 @@ matters more than breadth.
 - DirectX translation (WineD3D/DXVK/vkd3d-proton) — needs a
   Vulkan driver first.
 - SLI/NVLink, virtual GPU (vGPU), ECC reporting.
-- The `0x10DE:0x0A20` match in `VideoDriver.cpp` (see warning
-  above) — flagged here, not fixed by Phase 1.
+- A real GT 220 (`0x10DE:0x0A20`) is no longer misclassified
+  as BGA (see above), but it is still detection-only.
 
 ## Sources
 
