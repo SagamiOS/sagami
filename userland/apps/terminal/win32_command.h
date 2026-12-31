@@ -25,12 +25,33 @@
 #include "win32_explorer_dyn.h"
 #include "win32_sddl.h"
 #include "win32_winui.h"
+#include "win32_dx.h"
 #include "win32_symbols.h"
 #include "win32_pe.h"
 #include "win32_sample.h"
 
-#define W32_FILE_MAX (8 * 1024 * 1024)
-static unsigned char w32_file_buffer[W32_FILE_MAX];
+// Program-file buffer: 48 MiB at the end of the 256 MiB user
+// window, mapped lazily from a memory object. Keeping it out of
+// BSS means the terminal image does not carry a 48 MiB static
+// array, and a GPUI-class executable (well over the old 8 MiB
+// cap) can be loaded whole. See the layout comment in
+// win32_gdi.h.
+#define W32_FILE_MAX (48 * 1024 * 1024)
+#define W32_FILE_ADDRESS ((void*)0x4D000000u)
+static unsigned char* w32_file_buffer;
+static int w32_file_buffer_fd = -1;
+static int w32_ensure_file_buffer(void) {
+    if (w32_file_buffer) return 1;
+    w32_file_buffer_fd = sagami_memfd_create(W32_FILE_MAX);
+    if (w32_file_buffer_fd < 0) return 0;
+    if (sagami_ftruncate(w32_file_buffer_fd, W32_FILE_MAX) < 0)
+        return 0;
+    long mapped = sagami_mmap(W32_FILE_ADDRESS, W32_FILE_MAX,
+                              w32_file_buffer_fd);
+    if (mapped < 0) return 0;
+    w32_file_buffer = (unsigned char*)W32_FILE_ADDRESS;
+    return 1;
+}
 
 static int w32_base64_value(char ch) {
     if (ch >= 'A' && ch <= 'Z') return ch - 'A';
@@ -71,6 +92,10 @@ static void command_win32(const char* args) {
         return;
     }
     if (*args == '\0') {
+        if (!w32_ensure_file_buffer()) {
+            print("win32: could not allocate the program buffer\n");
+            return;
+        }
         int size = w32_decode_sample(w32_file_buffer, W32_FILE_MAX);
         print("win32: running bundled sample (sample.exe, ");
         print_uint((unsigned int)size);
@@ -95,6 +120,10 @@ static void command_win32(const char* args) {
     const char* arguments = skip_spaces(args + i);
     char path[128];
     resolve_path(path_text, path, sizeof(path));
+    if (!w32_ensure_file_buffer()) {
+        print("win32: could not allocate the program buffer\n");
+        return;
+    }
     int fd = sagami_open(path, 0);
     if (fd < 0) {
         print("win32: cannot open ");
@@ -112,7 +141,7 @@ static void command_win32(const char* args) {
     }
     sagami_close(fd);
     if (total == W32_FILE_MAX) {
-        print("win32: file is larger than the 8 MiB load limit\n");
+        print("win32: file is larger than the 48 MiB load limit\n");
         return;
     }
     print("win32: running ");

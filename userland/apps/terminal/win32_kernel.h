@@ -752,23 +752,60 @@ static W32_API int w32_TryEnterCriticalSection(void* section) {
     (void)section;
     return 1;
 }
-static W32_API w32_u32 w32_TlsAlloc(void) { return 0; }
+// Thread-local storage: 64 slots (the TEB minimum Windows
+// guarantees). The TEB's ThreadLocalStoragePointer (gs:0x58)
+// points at this array (win32_pe.h), so the CRT fast path
+// `*(gs:0x58 + index*8)` and TlsGetValue see the same values.
+// One thread runs at a time here, so one slot set is the state;
+// cooperative threads share it, which is a documented limit.
+#define W32_TLS_MAX 64
+static void* w32_tls_slots[W32_TLS_MAX];
+static int w32_tls_used[W32_TLS_MAX];
+static void w32_tls_reset(void) {
+    for (int i = 0; i < W32_TLS_MAX; ++i) {
+        w32_tls_slots[i] = (void*)0;
+        w32_tls_used[i] = 0;
+    }
+}
+static W32_API w32_u32 w32_TlsAlloc(void) {
+    for (int i = 0; i < W32_TLS_MAX; ++i) {
+        if (!w32_tls_used[i]) {
+            w32_tls_used[i] = 1;
+            w32_tls_slots[i] = (void*)0;
+            return (w32_u32)i;
+        }
+    }
+    w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+    return 0xFFFFFFFFu; // TLS_OUT_OF_INDEXES
+}
 static W32_API int w32_TlsFree(w32_u32 index) {
-    (void)index;
+    if (index >= W32_TLS_MAX || !w32_tls_used[index]) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    w32_tls_used[index] = 0;
+    w32_tls_slots[index] = (void*)0;
     return 1;
 }
-static void* w32_tls_value;
 static W32_API void* w32_TlsGetValue(w32_u32 index) {
-    (void)index;
-    return w32_tls_value;
+    if (index >= W32_TLS_MAX || !w32_tls_used[index]) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    w32_last_error = 0;
+    return w32_tls_slots[index];
 }
 static W32_API int w32_TlsSetValue(w32_u32 index, void* value) {
-    (void)index;
-    w32_tls_value = value;
+    if (index >= W32_TLS_MAX || !w32_tls_used[index]) {
+        w32_last_error = 87;
+        return 0;
+    }
+    w32_tls_slots[index] = value;
     return 1;
 }
 
 static void* w32_lookup_symbol(const char* dll, const char* name);
+static const char* w32_module_name_for_tag(void* module);
 static W32_API void* w32_LoadLibraryA(const char* name) {
     print("win32 trace: LoadLibrary ");
     print(name ? name : "(null)"); print("\n");
@@ -784,7 +821,8 @@ static W32_API void* w32_LoadLibraryA(const char* name) {
         "shlwapi", "version", "psapi", "imm32", "uxtheme", "dwmapi",
         "bcrypt", "crypt32", "secur32", "rpcrt4", "ntdll",
         "kernel32", "user32", "gdi32", "shcore", "winlangdb",
-        "msimg32", "combase", "kernelbase",
+        "msimg32", "combase", "kernelbase", "dxgi", "d3d11",
+        "dcomp", "dwrite", "d2d1", "d3dcompiler_47",
     };
     char base[64];
     int bi = 0;
@@ -812,13 +850,38 @@ static W32_API int w32_FreeLibrary(void* module) {
     return 1;
 }
 static W32_API void* w32_GetProcAddress(void* module, const char* name) {
-    (void)module;
     if (!name) return (void*)0;
+    const char* dll = w32_module_name_for_tag(module);
     if ((unsigned long)name < 0x10000) {
-        w32_last_error = 127; // ordinal imports are not resolved
-        return (void*)0;
+        // Ordinal lookup (MAKEINTRESOURCE): the symbol table
+        // registers ordinal exports as "#<n>" under their DLL,
+        // for example comctl32 DSA_Create at #320.
+        char ordinal[16];
+        unsigned long value = (unsigned long)name;
+        int pos = 0;
+        ordinal[pos++] = '#';
+        char digits[12];
+        int count = 0;
+        if (!value) digits[count++] = '0';
+        while (value) {
+            digits[count++] = (char)('0' + value % 10);
+            value /= 10;
+        }
+        while (count > 0) ordinal[pos++] = digits[--count];
+        ordinal[pos] = '\0';
+        void* address =
+            w32_lookup_symbol(dll ? dll : "kernel32", ordinal);
+        if (!address) {
+            w32_last_error = 127; // ERROR_PROC_NOT_FOUND
+            print("win32: GetProcAddress unresolved ordinal ");
+            print(ordinal);
+            print(" in ");
+            print(dll ? dll : "(unknown module)");
+            print("\n");
+        }
+        return address;
     }
-    void* address = w32_lookup_symbol("kernel32", name);
+    void* address = w32_lookup_symbol(dll ? dll : "kernel32", name);
     if (!address) {
         w32_last_error = 127;
         print("win32: GetProcAddress unresolved: ");

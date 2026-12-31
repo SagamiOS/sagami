@@ -105,6 +105,8 @@ PLANS = {
     "explorer_stop_test": [("wait", 2.0)],
     "coop_thread_test": [("wait", 2.0)],
     "seh_test": [("wait", 2.0)],
+    "dxgi_d3d11_test": [("wait", 3.0)],
+    "tray_window_test": [("wait", 2.0)],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
@@ -309,6 +311,10 @@ def embed_batch(jobs):
         "    for (int i = 0; w32_verify_programs[i].name; ++i) {\n"
         "        if (!streq(name, w32_verify_programs[i].name))\n"
         "            continue;\n"
+        "        if (!w32_ensure_file_buffer()) {\n"
+        "            print(\"win32: verify buffer allocation failed\\n\");\n"
+        "            return;\n"
+        "        }\n"
         "        int size = w32_decode_b64(\n"
         "            w32_verify_programs[i].b64, w32_file_buffer,\n"
         "            W32_FILE_MAX);\n"

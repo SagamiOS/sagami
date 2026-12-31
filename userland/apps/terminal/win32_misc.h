@@ -1332,12 +1332,10 @@ static W32_API int w32_SystemParametersInfoA(w32_u32 action, w32_u32 param,
                                              void* value, w32_u32 ini) {
     (void)param; (void)ini;
     if (!value) return 1;
-    if (action == 0x002F) { // SPI_GETWORKAREA
+    if (action == 0x0030) { // SPI_GETWORKAREA
         struct W32Rect* rect = (struct W32Rect*)value;
-        rect->left = 0;
-        rect->top = 0;
-        rect->right = 1024;
-        rect->bottom = 720;
+        w32_appbar_work_area(&rect->left, &rect->top, &rect->right,
+                             &rect->bottom);
     }
     return 1;
 }

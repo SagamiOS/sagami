@@ -192,7 +192,7 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
     // physical ranges (see Paging.cpp), so frames there could not be
     // reached through the identity map the kernel uses to clear and
     // fill allocated pages. Keep them out of the allocator.
-    markReserved(0x40000000, 0x48000000); // user image/heap/mmap window
+    markReserved(0x40000000, 0x50000000); // user image/heap/mmap window
     markReserved(0xBFE00000, 0xC0000000); // user stack window
     markReserved(reinterpret_cast<uintptr_t>(__kernel_start),
                  reinterpret_cast<uintptr_t>(__kernel_end));

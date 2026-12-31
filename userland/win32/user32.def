@@ -119,6 +119,7 @@ CloseWindow
 OpenIcon
 GetDesktopWindow
 GetShellWindow
+SetShellWindow
 EnumWindows
 EnumChildWindows
 GetTopWindow
@@ -293,3 +294,8 @@ GetDlgCtrlID
 SetDlgItemTextW
 GetDlgItemTextW
 SendDlgItemMessageW
+EnumPropsW
+EnumPropsExA
+EnumPropsExW
+SendMessageTimeoutW
+GetWindowCompositionAttribute

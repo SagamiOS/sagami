@@ -873,11 +873,12 @@ static W32_API int w32_SetProcessInformation(void* process, int info_class,
 static W32_API w32_u32 w32_MsgWaitForMultipleObjectsEx(
     w32_u32 count, void** handles, w32_u32 timeout, w32_u32 wake_mask,
     w32_u32 flags) {
-    (void)flags;
-    // Reuse the existing wait: message wake is approximated by a
-    // short timeout when a wake mask is given.
-    if (wake_mask && timeout > 50) timeout = 50;
-    return w32_WaitForMultipleObjects(count, handles, 0, timeout);
+    // A message wait: count may be 0 (wait for a message only),
+    // which WaitForMultipleObjects rejects. MWMO_WAITALL (1) is
+    // the only flag that changes the wait itself here.
+    return w32_MsgWaitForMultipleObjects(count, handles,
+                                         (flags & 1) != 0, timeout,
+                                         wake_mask);
 }
 static W32_API w32_u32 w32_WaitForMultipleObjectsEx(
     w32_u32 count, void** handles, int wait_all, w32_u32 timeout,

@@ -7,7 +7,10 @@
 namespace sagami::kernel {
 
 struct MemoryObject {
-    static constexpr uint32_t max_pages = 8192;
+    // 16384 pages = 64 MiB per object: a PE image arena or the
+    // Win32 heap. The page-pointer array costs 128 KiB of BSS per
+    // object slot (16 slots), which is the price of the larger cap.
+    static constexpr uint32_t max_pages = 16384;
 
     uint32_t size = 0;
     uint32_t page_count = 0;

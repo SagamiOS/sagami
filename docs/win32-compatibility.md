@@ -40,7 +40,14 @@ shell. The caption can be dragged to move the window.
   import and delay-load import resolution, TLS callbacks, entry
   called as `WinMain(hInstance, NULL, cmdline, SW_SHOW)`. Section
   permissions are applied with the `mprotect` syscall (W^X: a
-  section is writable or executable, not both).
+  section is writable or executable, not both). The TLS directory
+  is honoured: an index is allocated and written through
+  `AddressOfIndex`, the template (raw data plus zero fill) is
+  copied for the thread, and the TEB `ThreadLocalStoragePointer`
+  (`gs:0x58`) points at the same 64-slot array `TlsAlloc` /
+  `TlsGetValue` / `TlsSetValue` use, so `__declspec(thread)` and
+  the explicit TLS APIs agree. Cooperative threads share that one
+  slot set.
 - **user32** (`win32_api.h`, `win32_render.h`): window classes,
   `CreateWindowEx` (top-level and child), `ShowWindow`,
   `UpdateWindow`, `InvalidateRect`, `BeginPaint`/`EndPaint`,
@@ -54,10 +61,23 @@ shell. The caption can be dragged to move the window.
   STATIC, EDIT (typing, backspace, password, multiline), LISTBOX,
   COMBOBOX, SCROLLBAR, with the usual `LB_*`/`CB_*`/`EM_*`/`BM_*`
   messages and `WM_COMMAND` notifications.
-- **gdi32** (`win32_gdi.h`): brushes, pens, fonts, bitmaps, memory
-  DCs, `TextOut`, `Rectangle`, `Ellipse`, `RoundRect`, lines,
-  polygons, `BitBlt`/`StretchBlt`/`PatBlt`, `StretchDIBits`,
-  `SetPixel`/`GetPixel`, stock objects, text metrics.
+- **gdi32** (`win32_gdi.h`): brushes (solid, hatch and pattern),
+  pens (including `CreatePenIndirect`), fonts, bitmaps, memory
+  DCs, `TextOut`, `Rectangle`, `Ellipse`, `RoundRect`, `Arc`,
+  `Pie`, `Chord`, `AngleArc`, lines, polygons (alternate and
+  winding fill), `BitBlt`/`StretchBlt`/`PatBlt` (the common
+  pattern ROPs), `StretchDIBits`, `SetPixel`/`GetPixel`, stock
+  objects, text metrics and character widths, palettes
+  (`CreatePalette`/`SelectPalette`/`RealizePalette`/
+  `GetNearestColor`/`GetNearestPaletteIndex`/
+  `GetPaletteEntries`), and coordinate state that actually shifts
+  drawing: viewport/window/brush origins, window/viewport extents
+  and scaling, arc direction, poly-fill mode, text character
+  extra, graphics mode and world transform. World-transform
+  translation is applied; scale/rotation are stored and reported
+  but not yet applied to rasterisation, text character extra is
+  included in character widths but not yet in `TextOut` spacing,
+  and the miter limit is stored while joins stay square.
 - **kernel32** (`win32_kernel.h`): `ExitProcess`, module/command
   line, tick count, `Sleep`, heap and `VirtualAlloc`, string
   helpers, version (reports Windows 7 SP1), performance counter,
@@ -69,6 +89,33 @@ shell. The caption can be dragged to move the window.
   memory/string functions, `malloc` family, `printf`/`sprintf`/
   `snprintf` (assembly thunks collect the MS x64 variadic
   arguments), `exit`/`abort`.
+- **DXGI / Direct3D 11 / DirectComposition** (`win32_dx.h`): a
+  software device. DXGI factory/adapter/output enumeration
+  reports the real framebuffer mode and a software adapter;
+  HWND and composition swap chains have CPU-backed buffers and
+  `Present` blits into the window client area (re-blitted on
+  repaint). The D3D11 device/context implement CPU-backed
+  textures and buffers (`CreateTexture2D`/`CreateBuffer` with
+  initial data, `Map`/`Unmap`, `UpdateSubresource`,
+  `CopyResource`/`CopySubresourceRegion`), render-target /
+  shader-resource / depth-stencil views,
+  `ClearRenderTargetView`/`ClearDepthStencilView`, state objects,
+  input-layout parsing, and DXBC-magic validation for shader
+  objects. `Draw`/`DrawIndexed`/`DrawInstanced` rasterise
+  triangles on the CPU when a vertex buffer and input layout
+  describe `POSITION` (and optionally `COLOR`) attributes.
+  DirectComposition targets, visuals, content and `Commit` attach
+  a composition swap chain to its window. What does not exist is
+  HLSL/DXBC shader execution: a program that generates vertices
+  in a shader from structured buffers (the GPUI renderer does
+  exactly that) gets no pixels from `Draw`, and
+  `CheckFeatureSupport` honestly reports
+  `ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x` as
+  unsupported so such a program fails at device creation instead
+  of rendering wrong output. `DWriteCreateFactory`,
+  `D2D1CreateFactory` and `D3DCompile` return `E_NOTIMPL`, and
+  unimplemented COM vtable slots return `E_NOTIMPL` rather than
+  fake success.
 
 Unimplemented imports do not stop the program from loading: they
 get a stub that returns 0, the count is printed at load time, and
@@ -139,7 +186,13 @@ gap is visible instead of hidden.
 - Text is drawn with the bundled M PLUS 1 font; only ASCII glyphs
   exist, so non-ASCII text shows as missing glyphs. Wide (`W`) API
   variants convert through ASCII.
-- Program files are limited to 8 MiB, images to 32 MiB.
+- Program files are limited to 48 MiB, images to 64 MiB, and the
+  Win32 heap to 64 MiB. Those three regions plus the terminal and
+  window frame fill the 256 MiB user window
+  (`0x40000000`–`0x50000000`); the heap is a bump allocator, so
+  64 MiB is also the total allocation budget for one program run.
+  The older 8 MiB file / 32 MiB image / 16 MiB heap split was too
+  small for a GPUI-class application.
 
 ## Test programs
 
@@ -153,6 +206,7 @@ the repository):
 | --- | --- |
 | `hello.c` | Class registration, window creation, first `WM_PAINT` |
 | `gdi_drawing.c` | `Rectangle`/`Ellipse`/`RoundRect`/`Polygon`, pen lines, `FillRect`, `SetPixel` |
+| `dxgi_d3d11_test.c` | DXGI enumeration, D3D11 software device, composition swap chain, clear + CPU triangle read-back, `Present`, DirectComposition commit, hatch/arc/palette/origin GDI checks |
 | `button.c` | BUTTON controls and `WM_COMMAND` |
 | `messagebox.c` | `MB_OK` / `MB_YESNO` / `MB_OKCANCEL` return values |
 | `menu.c` | Menu bar construction and `WM_COMMAND` handling |
@@ -195,6 +249,7 @@ userland/apps/terminal/
   win32_api.h                   user32: windows, messages, input
   win32_render.h                window model + Aero/control drawing
   win32_gdi.h                   heap + GDI objects/drawing
+  win32_dx.h                    DXGI/D3D11/DirectComposition device
   win32_kernel.h                kernel32: process, memory, files
   win32_misc.h                  menus, dialogs, wsprintf, CRT subset
   win32_sample.h                embedded sample .exe (Base64)

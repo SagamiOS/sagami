@@ -253,16 +253,17 @@ static W32_API unsigned long w32_VirtualQuery(
     unsigned long base = (unsigned long)w32_image_base;
     w32_explorer_zero(info, (int)sizeof(*info));
     info->base_address = (void*)(addr & ~0xFFFull);
-    if (base && addr >= base && addr < base + 0x2000000ul) {
+    if (base && addr >= base && addr < base + w32_image_size) {
         info->allocation_base = w32_image_base;
-        info->region_size = 0x2000000ul;
+        info->region_size = w32_image_size;
         info->state = 0x1000;   // MEM_COMMIT
         info->protect = 0x20;   // PAGE_EXECUTE_READ
         info->allocation_protect = 0x20;
         info->type = 0x1000000; // MEM_IMAGE
-    } else if (addr >= 0x47000000ul && addr < 0x48000000ul) {
-        info->allocation_base = (void*)0x47000000ul;
-        info->region_size = 0x1000000ul;
+    } else if (addr >= (unsigned long)W32_HEAP_ADDRESS &&
+               addr < (unsigned long)W32_HEAP_ADDRESS + W32_HEAP_SIZE) {
+        info->allocation_base = W32_HEAP_ADDRESS;
+        info->region_size = W32_HEAP_SIZE;
         info->state = 0x1000;
         info->protect = 0x04; // PAGE_READWRITE
         info->allocation_protect = 0x04;
@@ -300,7 +301,8 @@ static W32_API int w32_HeapValidate(void* heap, w32_u32 flags,
     if (tag != 0x2001 && (tag < 0x2100 || tag >= 0x2200)) return 0;
     if (!ptr) return 1;
     unsigned long addr = (unsigned long)ptr;
-    return addr >= 0x47000000ul && addr < 0x48000000ul;
+    return addr >= (unsigned long)W32_HEAP_ADDRESS &&
+           addr < (unsigned long)W32_HEAP_ADDRESS + W32_HEAP_SIZE;
 }
 static unsigned long w32_pointer_cookie = 0x5A17C0DE12345678ul;
 static W32_API void* w32_EncodePointer(void* ptr) {

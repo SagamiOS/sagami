@@ -69,7 +69,12 @@ typedef w32_i64 (*W32WndProc)(void*, w32_u32, w32_u64, w32_i64)
 #define WM_MOUSEWHEEL 0x020A
 #define WM_PARENTNOTIFY 0x0210
 #define WM_CAPTURECHANGED 0x0215
+#define WM_NCCREATE 0x0081
+#define WM_NCDESTROY 0x0082
+#define WM_NCCALCSIZE 0x0083
 #define WM_NCHITTEST 0x0084
+#define WM_WINDOWPOSCHANGING 0x0046
+#define WM_WINDOWPOSCHANGED 0x0047
 #define WM_NCLBUTTONDOWN 0x00A1
 #define WM_USER 0x0400
 
@@ -117,6 +122,34 @@ static int w32_last_click_x, w32_last_click_y, w32_last_click_window;
 static long w32_start_ms;
 
 static long w32_now_ms(void) { return sagami_clock_ms(); }
+
+// Bounded diagnostic tracing for window lifecycle calls. The
+// serial log is the evidence for where a real program stops
+// (style/rect/visibility at creation, ShowWindow, first paint);
+// paint/move traces are capped so a busy program cannot flood it.
+static void w32_trace_hex32(w32_u32 value) {
+    print("0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        int digit = (int)((value >> shift) & 0xF);
+        char c = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+        printn(&c, 1);
+    }
+}
+static void w32_trace_int(int value) {
+    if (value < 0) {
+        print("-");
+        print_uint((unsigned int)(-(value + 1)) + 1u);
+    } else {
+        print_uint((unsigned int)value);
+    }
+}
+static void w32_trace_rect(int x, int y, int w, int h) {
+    print(" rect=");
+    w32_trace_int(x); print(",");
+    w32_trace_int(y); print(" ");
+    w32_trace_int(w); print("x");
+    w32_trace_int(h);
+}
 
 static void w32_post(int hwnd_index, w32_u32 message, w32_u64 wparam,
                      w32_i64 lparam) {
@@ -220,12 +253,33 @@ static int w32_clamp(int value, int low, int high) {
     if (value > high) return high;
     return value;
 }
-// Keep a top-level rect usable on the logical screen.
+// Keep a top-level rect usable on the logical screen. Captioned
+// windows get the usual minimum size and stay reachable by
+// their caption. Captionless popups keep the exact rect they
+// asked for -- a 1024x40 taskbar strip at the bottom edge, a
+// tooltip, a splash -- clamped only to the frame limits, with a
+// sliver kept on screen like Windows keeps part of a window
+// reachable.
 static void w32_clamp_top_rect(struct W32Window* win) {
-    win->w = w32_clamp(win->w, W32_MIN_WINDOW_W, W32_FRAME_MAX_W);
-    win->h = w32_clamp(win->h, W32_MIN_WINDOW_H, W32_FRAME_MAX_H);
-    win->x = w32_clamp(win->x, 0, w32_screen_w - 80);
-    win->y = w32_clamp(win->y, 0, w32_screen_h - 80);
+    // The first window creation resets the probed screen size;
+    // re-probe before clamping or a bottom-edge strip is pulled
+    // up to the conservative default height.
+    w32_probe_screen();
+    if (w32_window_has_caption(win)) {
+        win->w = w32_clamp(win->w, W32_MIN_WINDOW_W, W32_FRAME_MAX_W);
+        win->h = w32_clamp(win->h, W32_MIN_WINDOW_H, W32_FRAME_MAX_H);
+        win->x = w32_clamp(win->x, 0, w32_screen_w - 80);
+        win->y = w32_clamp(win->y, 0, w32_screen_h - 80);
+        return;
+    }
+    win->w = w32_clamp(win->w, 1, W32_FRAME_MAX_W);
+    win->h = w32_clamp(win->h, 1, W32_FRAME_MAX_H);
+    int sliver_x = win->w < 40 ? win->w : 40;
+    int sliver_y = win->h < 40 ? win->h : 40;
+    win->x = w32_clamp(win->x, -(win->w - sliver_x),
+                       w32_screen_w - sliver_x);
+    win->y = w32_clamp(win->y, -(win->h - sliver_y),
+                       w32_screen_h - sliver_y);
 }
 
 static void w32_open_frame_size(int fw, int fh, const char* title);
@@ -300,8 +354,12 @@ static void w32_open_frame_size(int fw, int fh, const char* title) {
         sagami_window_close(&w32_frame);
         w32_frame_open = 0;
     }
-    if (sagami_window_open(&w32_frame, (unsigned int)fw,
-                           (unsigned int)fh, title) == 0) {
+    int opened = sagami_window_open(&w32_frame, (unsigned int)fw,
+                                    (unsigned int)fh, title);
+    print("win32 trace: frame open ");
+    w32_trace_int(fw); print("x"); w32_trace_int(fh);
+    print(" result="); w32_trace_int(opened); print("\n");
+    if (opened == 0) {
         w32_frame_open = 1;
         sagami_window_set_raw_chrome(&w32_frame, 1);
         sagami_window_set_title(&w32_frame, title);
@@ -359,9 +417,21 @@ static void w32_composite(int paint_all) {
             if (w32_window_shown(w32_win(tops[i])))
                 w32_render_controls_for(tops[i]);
         }
+        if (w32_dx_composite_hook) w32_dx_composite_hook();
         w32_draw_taskbar();
         w32_draw_menu_popups();
-        sagami_window_present(&w32_frame);
+        {
+            static int present_traces;
+            int presented = sagami_window_present(&w32_frame);
+            if (present_traces < 8) {
+                ++present_traces;
+                print("win32 trace: frame present ");
+                w32_trace_int((int)w32_frame.width); print("x");
+                w32_trace_int((int)w32_frame.height);
+                print(" result="); w32_trace_int(presented);
+                print("\n");
+            }
+        }
         if (w32_refit_pending) {
             w32_refit_pending = 0;
             w32_drag_window = -1;
@@ -388,7 +458,9 @@ static void w32_notify_rect_changed(int index, int old_x, int old_y,
     struct W32Window* win = w32_win(index);
     if (!win || win->parent >= 0) return;
     if (win->x != old_x || win->y != old_y) {
-        int cx = win->x + W32_BORDER, cy = win->y + W32_CAPTION;
+        int cx, cy;
+        w32_client_origin_for(win, &cx, &cy);
+        cy -= w32_menu_bar_height(win);
         w32_send(index, WM_MOVE, 0,
                  (w32_i64)(((cy & 0xFFFF) << 16) | (cx & 0xFFFF)));
     }
@@ -600,7 +672,8 @@ struct W32WndClassExA {
 static unsigned short w32_register_class(const char* name, void* proc,
                                          w32_u32 style, w32_u64 bg_brush,
                                          void* icon, void* cursor,
-                                         unsigned long menu_name) {
+                                         unsigned long menu_name,
+                                         int cls_extra, int wnd_extra) {
     print("win32 trace: RegisterClass ");
     print(name ? name : "(null)"); print("\n");
     if (!name || !name[0]) {
@@ -622,6 +695,14 @@ static unsigned short w32_register_class(const char* name, void* proc,
             w32_classes[i].icon = icon;
             w32_classes[i].cursor = cursor;
             w32_classes[i].menu_name = menu_name;
+            w32_classes[i].cls_extra = cls_extra;
+            w32_classes[i].wnd_extra = wnd_extra;
+            for (int j = 0; j < 64; ++j)
+                w32_classes[i].extra[j] = 0;
+            print("win32 trace: RegisterClass extra cls=");
+            w32_trace_int(cls_extra);
+            print(" wnd="); w32_trace_int(wnd_extra);
+            print("\n");
             return (unsigned short)(0xC000 + i);
         }
     }
@@ -633,14 +714,16 @@ static W32_API unsigned short w32_RegisterClassA(
     if (!wc) return 0;
     return w32_register_class(wc->class_name, wc->proc, wc->style,
                               wc->bg_brush, wc->icon, wc->cursor,
-                              (unsigned long)wc->menu_name);
+                              (unsigned long)wc->menu_name,
+                              wc->cls_extra, wc->wnd_extra);
 }
 static W32_API unsigned short w32_RegisterClassExA(
     const struct W32WndClassExA* wc) {
     if (!wc) return 0;
     return w32_register_class(wc->class_name, wc->proc, wc->style,
                               wc->bg_brush, wc->icon, wc->cursor,
-                              (unsigned long)wc->menu_name);
+                              (unsigned long)wc->menu_name,
+                              wc->cls_extra, wc->wnd_extra);
 }
 static W32_API unsigned short w32_RegisterClassW(const void* wc) {
     // WNDCLASSW has the same layout; only the strings are UTF-16.
@@ -648,16 +731,20 @@ static W32_API unsigned short w32_RegisterClassW(const void* wc) {
     if (!a) return 0;
     char name[64];
     w32_copy_wstr(name, sizeof(name), (const unsigned short*)a->class_name);
-    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon, a->cursor,
-                              (unsigned long)a->menu_name);
+    return w32_register_class(name, a->proc, a->style, a->bg_brush,
+                              a->icon, a->cursor,
+                              (unsigned long)a->menu_name, a->cls_extra,
+                              a->wnd_extra);
 }
 static W32_API unsigned short w32_RegisterClassExW(const void* wc) {
     const struct W32WndClassExA* a = (const struct W32WndClassExA*)wc;
     if (!a) return 0;
     char name[64];
     w32_copy_wstr(name, sizeof(name), (const unsigned short*)a->class_name);
-    return w32_register_class(name, a->proc, a->style, a->bg_brush, a->icon, a->cursor,
-                              (unsigned long)a->menu_name);
+    return w32_register_class(name, a->proc, a->style, a->bg_brush,
+                              a->icon, a->cursor,
+                              (unsigned long)a->menu_name, a->cls_extra,
+                              a->wnd_extra);
 }
 static W32_API int w32_UnregisterClassA(const char* name, void* instance) {
     (void)instance;
@@ -669,10 +756,12 @@ static W32_API int w32_UnregisterClassA(const char* name, void* instance) {
 
 static W32_API void* w32_LoadMenuW(void* instance,
                                    const unsigned short* name);
-static int w32_create_window(w32_u32 ex_style, const char* class_name,
-                             const char* title, w32_u32 style, int x, int y,
-                             int w, int h, int parent_index, w32_i64 id,
-                             void* instance, void* param) {
+static int w32_create_window_wide(w32_u32 ex_style,
+                                  const char* class_name,
+                                  const char* title, w32_u32 style,
+                                  int x, int y, int w, int h,
+                                  int parent_index, w32_i64 id,
+                                  void* instance, void* param, int wide) {
     (void)instance;
     if (!class_name) return -1;
     int kind = w32_control_kind_of(class_name);
@@ -709,9 +798,10 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
         w32_menu_hover_bar_window = -1;
         w32_menu_hover_bar_pos = -1;
         w32_menu_track = 0;
-        w32_screen_probed = 0;
-        w32_screen_w = W32_SCREEN_DEFAULT_W;
-        w32_screen_h = W32_SCREEN_DEFAULT_H;
+        // The probed screen size is a display property, not
+        // per-program state: the mode record can only be read
+        // once, so resetting it here would lose the real size
+        // for every program after the first probe.
     }
     int index = -1;
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
@@ -787,8 +877,11 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
         if (style & WS_MINIMIZE) win->minimized = 1;
         w32_sync_state_style(win);
     }
-    // CREATESTRUCT for WM_CREATE (only lpCreateParams is commonly
-    // read; the rest is filled best-effort).
+    // CREATESTRUCT for WM_NCCREATE / WM_CREATE. The string fields
+    // match the creating API: CREATESTRUCTW carries UTF-16 name
+    // and class, CREATESTRUCTA narrow ones. Frameworks read
+    // lpCreateParams (and often lpszClass) in WM_NCCREATE to
+    // attach their object to the window before WM_CREATE runs.
     struct {
         void* create_params;
         void* instance;
@@ -796,10 +889,12 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
         void* parent;
         int cy, cx, y, x;
         long style;
-        const char* name;
-        const char* class_name;
+        const void* name;
+        const void* class_name;
         w32_u32 ex_style;
     } cs;
+    unsigned short wide_name[128];
+    unsigned short wide_class[64];
     cs.create_params = param;
     cs.instance = instance;
     cs.menu = (void*)(unsigned long)id;
@@ -809,10 +904,41 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     cs.y = win->y;
     cs.x = win->x;
     cs.style = (long)style;
-    cs.name = win->title;
-    cs.class_name = win->class_name;
+    if (wide) {
+        w32_copy_to_wstr(wide_name, 128, win->title);
+        w32_copy_to_wstr(wide_class, 64, win->class_name);
+        cs.name = wide_name;
+        cs.class_name = wide_class;
+    } else {
+        cs.name = win->title;
+        cs.class_name = win->class_name;
+    }
     cs.ex_style = ex_style;
+    // Windows creation order: WM_NCCREATE (FALSE aborts), then
+    // WM_NCCALCSIZE with the proposed window rect, then WM_CREATE
+    // (-1 aborts). Skipping the non-client messages leaves
+    // framework windows without their attached object.
+    if (!w32_send(index, WM_NCCREATE, 0,
+                  (w32_i64)(unsigned long)&cs)) {
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+            if (w32_windows[i].used && w32_windows[i].parent == index)
+                w32_windows[i].used = 0;
+        }
+        win->used = 0;
+        return -1;
+    }
+    if (!w32_win(index)) return -1; // handler destroyed it
+    {
+        int proposed[4] = {win->x, win->y, win->x + win->w,
+                           win->y + win->h}; // RECT
+        w32_send(index, WM_NCCALCSIZE, 0,
+                 (w32_i64)(unsigned long)proposed);
+        if (!w32_win(index)) return -1;
+    }
     w32_i64 result = w32_send(index, WM_CREATE, 0, (w32_i64)(unsigned long)&cs);
+    print("win32 trace: WM_CREATE class=");
+    print(win->class_name);
+    print(" result="); w32_trace_int((int)result); print("\n");
     if (result == -1) {
         // Children created during WM_CREATE go with it.
         for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
@@ -842,27 +968,61 @@ static int w32_create_window(w32_u32 ex_style, const char* class_name,
     return index;
 }
 
-static W32_API void* w32_CreateWindowExA(w32_u32 ex_style,
-                                         const char* class_name,
-                                         const char* title, w32_u32 style,
-                                         int x, int y, int w, int h,
-                                         void* parent, void* menu,
-                                         void* instance, void* param) {
+static int w32_create_window(w32_u32 ex_style, const char* class_name,
+                             const char* title, w32_u32 style, int x,
+                             int y, int w, int h, int parent_index,
+                             w32_i64 id, void* instance, void* param) {
+    return w32_create_window_wide(ex_style, class_name, title, style, x, y,
+                                  w, h, parent_index, id, instance, param,
+                                  0);
+}
+static void* w32_create_window_api(w32_u32 ex_style,
+                                   const char* class_name,
+                                   const char* title, w32_u32 style,
+                                   int x, int y, int w, int h,
+                                   void* parent, void* menu,
+                                   void* instance, void* param,
+                                   int wide) {
     int parent_index = w32_index_of(parent);
     // Diagnostic: which windows a program actually creates is the
-    // Explorer stopping-point evidence (serial log only).
+    // stopping-point evidence (serial log only).
     print("win32: CreateWindowEx class=");
     print(class_name && (unsigned long)class_name >= 0x10000
               ? class_name
               : "(atom)");
     print(" title=");
     print(title && (unsigned long)title >= 0x10000 ? title : "(none)");
+    print(" style="); w32_trace_hex32(style);
+    print(" ex="); w32_trace_hex32(ex_style);
+    w32_trace_rect(x, y, w, h);
+    print(" parent="); w32_trace_int(parent_index);
     print("\n");
-    int index = w32_create_window(ex_style, class_name, title, style, x, y,
-                                  w, h, parent_index,
-                                  (w32_i64)(unsigned long)menu, instance,
-                                  param);
+    int index = w32_create_window_wide(ex_style, class_name, title, style,
+                                       x, y, w, h, parent_index,
+                                       (w32_i64)(unsigned long)menu,
+                                       instance, param, wide);
+    print("win32 trace: CreateWindowEx result hwnd=");
+    w32_trace_int(index + 1);
+    if (index >= 0) {
+        struct W32Window* created = w32_win(index);
+        if (created) {
+            w32_trace_rect(created->x, created->y, created->w,
+                           created->h);
+            print(" visible="); w32_trace_int(created->visible);
+            print(" parent="); w32_trace_int(created->parent);
+        }
+    }
+    print("\n");
     return index < 0 ? (void*)0 : w32_hwnd_of(index);
+}
+static W32_API void* w32_CreateWindowExA(w32_u32 ex_style,
+                                         const char* class_name,
+                                         const char* title, w32_u32 style,
+                                         int x, int y, int w, int h,
+                                         void* parent, void* menu,
+                                         void* instance, void* param) {
+    return w32_create_window_api(ex_style, class_name, title, style, x, y,
+                                 w, h, parent, menu, instance, param, 0);
 }
 static W32_API void* w32_CreateWindowExW(w32_u32 ex_style,
                                          const unsigned short* class_name,
@@ -878,9 +1038,10 @@ static W32_API void* w32_CreateWindowExW(w32_u32 ex_style,
         w32_copy_wstr(cls, sizeof(cls), class_name);
     }
     w32_copy_wstr(ttl, sizeof(ttl), title);
-    return w32_CreateWindowExA(ex_style, cls, ttl, style, x, y, w, h, parent,
-                               menu, instance, param);
+    return w32_create_window_api(ex_style, cls, ttl, style, x, y, w, h,
+                                 parent, menu, instance, param, 1);
 }
+static void w32_shell_window_destroyed(int index); // win32_shell.h
 static W32_API int w32_DestroyWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
@@ -896,6 +1057,7 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
         w32_menu_hover_bar_pos = -1;
     }
     w32_send(index, WM_DESTROY, 0, 0);
+    if (w32_win(index)) w32_send(index, WM_NCDESTROY, 0, 0);
     // Owned top-levels are destroyed with their owner.
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (w32_windows[i].used && w32_windows[i].owner == index)
@@ -906,6 +1068,7 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
             w32_windows[i].used = 0;
     }
     win->used = 0;
+    w32_shell_window_destroyed(index);
     if (w32_focus_index >= 0 && !w32_win(w32_focus_index))
         w32_focus_index = -1;
     if (was_active) {
@@ -918,10 +1081,16 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
     return 1;
 }
 static W32_API int w32_ShowWindow(void* hwnd, int cmd) {
-    print("win32 trace: ShowWindow cmd=");
-    print_uint((unsigned int)cmd); print("\n");
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
+    print("win32 trace: ShowWindow class=");
+    print(win ? win->class_name : "(bad hwnd)");
+    print(" cmd="); w32_trace_int(cmd);
+    if (win) {
+        w32_trace_rect(win->x, win->y, win->w, win->h);
+        print(" was_visible="); w32_trace_int(win->visible);
+    }
+    print("\n");
     if (!win) return 0;
     int was_visible = win->visible;
     if (win->parent >= 0) {
@@ -1086,7 +1255,7 @@ static W32_API int w32_GetWindowRect(void* hwnd, struct W32Rect* rect) {
         rect->bottom = win->y + win->h;
     } else {
         struct W32Window* parent = w32_win(win->parent);
-        int ox = W32_BORDER, oy = W32_CAPTION;
+        int ox = 0, oy = 0;
         if (parent) w32_client_origin_for(parent, &ox, &oy);
         rect->left = ox + win->x;
         rect->top = oy + win->y;
@@ -1117,6 +1286,9 @@ static W32_API int w32_MoveWindow(void* hwnd, int x, int y, int w, int h,
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    { static int n; if (n++ < 40) {
+        print("win32 trace: MoveWindow class="); print(win->class_name);
+        w32_trace_rect(x, y, w, h); print("\n"); } }
     int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
     win->x = x;
     win->y = y;
@@ -1163,6 +1335,13 @@ static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    { static int n; if (n++ < 40) {
+        print("win32 trace: SetWindowPos class=");
+        print(win->class_name);
+        w32_trace_rect(x, y, w, h);
+        print(" flags="); w32_trace_hex32(flags);
+        print(" visible="); w32_trace_int(win->visible);
+        print("\n"); } }
     int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
     // Z-order: HWND_TOP / BOTTOM / TOPMOST / NOTOPMOST / a sibling.
     if (!(flags & 0x0004)) { // SWP_NOZORDER
@@ -1335,10 +1514,12 @@ static W32_API __attribute__((used)) int w32_SetWindowPlacement(
     win->restore_y = placement->top;
     win->restore_w = placement->right - placement->left;
     win->restore_h = placement->bottom - placement->top;
-    if (win->restore_w < W32_MIN_WINDOW_W)
-        win->restore_w = W32_MIN_WINDOW_W;
-    if (win->restore_h < W32_MIN_WINDOW_H)
-        win->restore_h = W32_MIN_WINDOW_H;
+    if (w32_window_has_caption(win)) {
+        if (win->restore_w < W32_MIN_WINDOW_W)
+            win->restore_w = W32_MIN_WINDOW_W;
+        if (win->restore_h < W32_MIN_WINDOW_H)
+            win->restore_h = W32_MIN_WINDOW_H;
+    }
     return w32_ShowWindow(hwnd, (int)placement->show_cmd) >= 0;
 }
 static W32_API int w32_IsWindow(void* hwnd) {
@@ -1495,9 +1676,33 @@ static W32_API void* w32_FindWindowA(const char* class_name,
     }
     return (void*)0;
 }
+// Extra-byte access shared by the Long/LongPtr forms. Returns 1
+// when the offset is inside the class's cbWndExtra (or the
+// window is a predefined control, whose extra layout is the
+// control's own), 0 with ERROR_INVALID_PARAMETER otherwise.
+static int w32_window_extra_ok(struct W32Window* win, int index,
+                               int size) {
+    if (index < 0 || index + size > 64) {
+        w32_last_error = 87;
+        return 0;
+    }
+    struct W32Class* cls = w32_find_class(win->class_name);
+    if (cls && index + size > cls->wnd_extra) {
+        w32_last_error = 87;
+        return 0;
+    }
+    return 1;
+}
 static W32_API w32_i64 w32_GetWindowLongPtrA(void* hwnd, int index) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
     if (!win) return 0;
+    if (index >= 0) {
+        if (!w32_window_extra_ok(win, index, 8)) return 0;
+        w32_i64 value = 0;
+        for (int i = 0; i < 8; ++i)
+            value |= (w32_i64)win->extra[index + i] << (i * 8);
+        return value;
+    }
     switch (index) {
     case -21: return win->user_data;              // GWLP_USERDATA
     case -4: return (w32_i64)(unsigned long)win->wndproc; // GWLP_WNDPROC
@@ -1541,6 +1746,13 @@ static W32_API w32_i64 w32_SetWindowLongPtrA(void* hwnd, int index,
     struct W32Window* win = w32_win(w32_index_of(hwnd));
     if (!win) return 0;
     w32_i64 old = w32_GetWindowLongPtrA(hwnd, index);
+    if (index >= 0) {
+        if (!w32_window_extra_ok(win, index, 8)) return 0;
+        for (int i = 0; i < 8; ++i)
+            win->extra[index + i] =
+                (unsigned char)((value >> (i * 8)) & 0xFF);
+        return old;
+    }
     switch (index) {
     case -21: win->user_data = value; break;
     case -4: win->wndproc = (void*)(unsigned long)value; break;
@@ -1617,8 +1829,8 @@ static void w32_dc_restore_top(struct W32DC* dc) {
 // Frame coords of a window's client origin (children included).
 static void w32_window_client_origin(int index, int* ox, int* oy) {
     struct W32Window* win = w32_win(index);
-    *ox = W32_BORDER;
-    *oy = W32_CAPTION;
+    *ox = 0;
+    *oy = 0;
     if (!win) return;
     if (win->parent < 0) {
         w32_client_origin_for(win, ox, oy);
@@ -1736,8 +1948,11 @@ static W32_API void* w32_GetWindowDC(void* hwnd) {
         } else {
             w32_window_client_origin(index, &dc->origin_x,
                                      &dc->origin_y);
-            dc->origin_x -= W32_BORDER;
-            dc->origin_y -= W32_CAPTION;
+            struct W32Window* parent = w32_win(win->parent);
+            int left, top, right, bottom;
+            w32_frame_insets(parent, &left, &top, &right, &bottom);
+            dc->origin_x -= left;
+            dc->origin_y -= top + w32_menu_bar_height(parent);
         }
     }
     return hdc;
@@ -2773,6 +2988,10 @@ static W32_API w32_i64 w32_DefWindowProcA(void* hwnd, w32_u32 message,
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
     switch (message) {
+    case WM_NCCREATE:
+        return 1; // TRUE: creation continues
+    case WM_NCCALCSIZE:
+        return 0; // client rect is the proposed rect minus frame
     case WM_CLOSE:
         w32_DestroyWindow(hwnd);
         return 0;
@@ -2831,8 +3050,10 @@ static W32_API w32_i64 w32_DefWindowProcA(void* hwnd, w32_u32 message,
         info[3] = w32_work_height();
         info[4] = 0;                 // ptMaxPosition
         info[5] = 0;
-        info[6] = W32_MIN_WINDOW_W;  // ptMinTrackSize
-        info[7] = W32_MIN_WINDOW_H;
+        info[6] = w32_window_has_caption(win)
+                      ? W32_MIN_WINDOW_W
+                      : 1; // ptMinTrackSize
+        info[7] = w32_window_has_caption(win) ? W32_MIN_WINDOW_H : 1;
         info[8] = W32_FRAME_MAX_W;   // ptMaxTrackSize
         info[9] = W32_FRAME_MAX_H;
         return 0;
@@ -2887,6 +3108,28 @@ static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
                         w32_i64 lparam) {
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
+    if (win->parent < 0 &&
+        (message == WM_CREATE || message == WM_DESTROY ||
+         message == WM_SHOWWINDOW || message == WM_WINDOWPOSCHANGING ||
+         message == WM_WINDOWPOSCHANGED ||
+         message == WM_NCCREATE || message == WM_NCDESTROY ||
+         message == WM_NCCALCSIZE)) {
+        print("win32 trace: msg class="); print(win->class_name);
+        print(" msg="); w32_trace_hex32(message);
+        print(" wparam="); w32_trace_hex32((w32_u32)wparam);
+        w32_trace_rect(win->x, win->y, win->w, win->h);
+        print(" visible="); w32_trace_int(win->visible);
+        print("\n");
+    } else if (win->parent < 0 && message == WM_PAINT) {
+        static int paint_traces;
+        if (paint_traces++ < 20) {
+            print("win32 trace: WM_PAINT class=");
+            print(win->class_name);
+            w32_trace_rect(win->x, win->y, win->w, win->h);
+            print(" visible="); w32_trace_int(win->visible);
+            print("\n");
+        }
+    }
     if (win->wndproc) {
         W32WndProc proc = (W32WndProc)win->wndproc;
         return proc(w32_hwnd_of(index), message, wparam, lparam);
@@ -2896,6 +3139,13 @@ static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
 static W32_API w32_i64 w32_SendMessageA(void* hwnd, w32_u32 message,
                                         w32_u64 wparam, w32_i64 lparam) {
     int index = w32_index_of(hwnd);
+    { static int n; struct W32Window* win = w32_win(index);
+      if (win && win->parent < 0 && n++ < 80) {
+        print("win32 trace: SendMessage class=");
+        print(win->class_name);
+        print(" msg="); w32_trace_hex32(message);
+        print(" wparam="); w32_trace_hex32((w32_u32)wparam);
+        print("\n"); } }
     if (index < 0) return 0;
     // Broadcast (HWND_BROADCAST = 0xFFFF) is not modelled.
     return w32_send(index, message, wparam, lparam);
@@ -2924,6 +3174,13 @@ static W32_API w32_i64 w32_SendMessageW(void* hwnd, w32_u32 message,
 static W32_API int w32_PostMessageA(void* hwnd, w32_u32 message,
                                     w32_u64 wparam, w32_i64 lparam) {
     int index = w32_index_of(hwnd);
+    { static int n; if (n++ < 60) {
+        struct W32Window* win = w32_win(index);
+        print("win32 trace: PostMessage class=");
+        print(win ? win->class_name : "(broadcast/thread)");
+        print(" msg="); w32_trace_hex32(message);
+        print(" wparam="); w32_trace_hex32((w32_u32)wparam);
+        print("\n"); } }
     if (index < 0) index = w32_top_index;
     w32_post(index, message, wparam, lparam);
     return 1;
@@ -2977,7 +3234,7 @@ static void w32_hit_test(int fx, int fy, struct W32Hit* hit) {
             continue;
         }
         hit->window = index;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; w32_window_has_caption(win) && i < 3; ++i) {
             int x, y, w, h;
             w32_caption_button_rect(win, i, &x, &y, &w, &h);
             if (fx >= x && fx < x + w && fy >= y && fy < y + h) {
@@ -3000,11 +3257,13 @@ static void w32_hit_test(int fx, int fy, struct W32Hit* hit) {
                 return;
             }
         }
-        if (fy < win->y + W32_CAPTION) {
+        int inset_l, inset_t, inset_r, inset_b;
+        w32_frame_insets(win, &inset_l, &inset_t, &inset_r, &inset_b);
+        if (w32_window_has_caption(win) && fy < win->y + inset_t) {
             hit->kind = W32_HIT_CAPTION;
             return;
         }
-        if (fy < win->y + W32_CAPTION + w32_menu_bar_height(win)) {
+        if (fy < win->y + inset_t + w32_menu_bar_height(win)) {
             hit->kind = W32_HIT_MENUBAR;
             hit->menu_pos = w32_menu_bar_hit(index, fx, fy);
             return;
@@ -4424,18 +4683,28 @@ static int w32_poll_input(void) {
             w32_key_alt_down = code == W32_KEY_ALT;
             int target = w32_focus_index >= 0 ? w32_focus_index
                                               : w32_top_index;
-            if (code == 1) { // Ctrl-Q: leave the program
-                if (w32_top_index >= 0)
-                    w32_post(w32_top_index, WM_CLOSE, 0, 0);
+            if (code == 1 || code == 10) {
+                // Ctrl-Q / Escape: leave the program. A window
+                // shown with SW_SHOWNOACTIVATE is never the active
+                // window, so fall back to the front-most shown
+                // top-level rather than dropping the key.
+                int close_target = w32_top_index;
+                if (close_target < 0) {
+                    int tops[W32_MAX_WINDOWS];
+                    int count = w32_sorted_siblings(-1, tops);
+                    for (int i = count - 1; i >= 0; --i) {
+                        if (w32_window_shown(w32_win(tops[i]))) {
+                            close_target = tops[i];
+                            break;
+                        }
+                    }
+                }
+                if (close_target >= 0)
+                    w32_post(close_target, WM_CLOSE, 0, 0);
                 continue;
             }
             if (w32_menu_key(code, ch)) {
                 changed = 1;
-                continue;
-            }
-            if (code == 10) { // Escape: dialog close
-                if (w32_top_index >= 0)
-                    w32_post(w32_top_index, WM_CLOSE, 0, 0);
                 continue;
             }
             int vk = 0;
@@ -4825,6 +5094,13 @@ static W32_API int w32_WaitMessage(void) {
 static W32_API w32_u64 w32_SetTimer(void* hwnd, w32_u64 id,
                                     w32_u32 interval, void* proc) {
     int index = w32_index_of(hwnd);
+    { static int n; if (n++ < 40) {
+        struct W32Window* win = w32_win(index);
+        print("win32 trace: SetTimer class=");
+        print(win ? win->class_name : "(thread)");
+        print(" id="); print_uint((unsigned int)id);
+        print(" ms="); print_uint(interval);
+        print("\n"); } }
     for (int i = 0; i < W32_MAX_TIMERS; ++i) {
         if (w32_timers[i].used && w32_timers[i].window_index == index &&
             w32_timers[i].id == id) {

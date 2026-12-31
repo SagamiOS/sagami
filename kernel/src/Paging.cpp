@@ -12,7 +12,7 @@ namespace sagami::kernel {
 namespace {
 
 constexpr uint32_t kIdentityGigabytes = 64;
-constexpr uint32_t kUserExtraTables = 64; // 64 * 2 MiB = 128 MiB user window
+constexpr uint32_t kUserExtraTables = 128; // 128 * 2 MiB = 256 MiB user window
 // The first 16 MiB (kernel image) is mapped with 4 KiB pages so text,
 // rodata and data can carry different permissions. The rest of the
 // identity map uses 2 MiB supervisor pages, writable and non-executable.

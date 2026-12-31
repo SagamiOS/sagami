@@ -185,6 +185,10 @@ W32_M2_API void* w32_GetWindowProcessHandle(void* hwnd, w32_u32 access) {
 W32_M2_API int w32_ChangeWindowMessageFilterEx(void* hwnd, w32_u32 message,
                                                w32_u32 action, void* change) {
     int index = w32_m2_window_index(hwnd);
+    { static int n; if (n++ < 40) {
+        print("win32 trace: ChangeWindowMessageFilterEx msg=");
+        w32_trace_hex32(message);
+        print(" action="); w32_trace_int((int)action); print("\n"); } }
     if (index < 0) return w32_m2_fail(1400);
     if (action > 2) return w32_m2_fail(87); // RESET/ALLOW/DISALLOW
     w32_u32* ext_status = (w32_u32*)0;
@@ -453,10 +457,15 @@ W32_M2_API w32_u32 w32_GetClassLongW(void* hwnd, int index) {
     struct W32Class* cls = w32_find_class(win->class_name);
     if (!cls) { w32_last_error = 1411; return 0; }
     if (index == -8) return (w32_u32)cls->menu_name; // GCLP_MENUNAME
-    if (index == -20 || index == -18) return 0; // extra bytes: none
-    if (index >= 0) { // class extra bytes are not modelled
-        w32_last_error = 87;
-        return 0;
+    if (index >= 0) {
+        if (index + 4 > 64 || index + 4 > cls->cls_extra) {
+            w32_last_error = 87;
+            return 0;
+        }
+        w32_u32 value = 0;
+        for (int i = 0; i < 4; ++i)
+            value |= (w32_u32)cls->extra[index + i] << (i * 8);
+        return value;
     }
     return (w32_u32)w32_GetClassLongPtrA(hwnd, index);
 }
@@ -2170,10 +2179,8 @@ W32_M2_API int w32_SystemParametersInfoW(w32_u32 action, w32_u32 param,
     if (action == 0x0030) { // SPI_GETWORKAREA
         if (!value) return w32_m2_fail(87);
         struct W32Rect* rect = (struct W32Rect*)value;
-        rect->left = 0;
-        rect->top = 0;
-        rect->right = w32_screen_w;
-        rect->bottom = w32_screen_h - W32_TASKBAR_H;
+        w32_appbar_work_area(&rect->left, &rect->top, &rect->right,
+                             &rect->bottom);
         return 1;
     }
     if (action == 0x0029) { // SPI_GETNONCLIENTMETRICS

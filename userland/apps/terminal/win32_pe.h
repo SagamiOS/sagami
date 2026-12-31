@@ -18,7 +18,8 @@
 //    names are printed so the gap is visible, not hidden.
 
 #define W32_IMAGE_ADDRESS 0x45000000ul
-#define W32_IMAGE_MAX (32u * 1024u * 1024u)
+// 64 MiB, ending where the heap begins (see win32_gdi.h layout).
+#define W32_IMAGE_MAX (64u * 1024u * 1024u)
 #define W32_MAX_STUBS 1024 // a shell binary misses hundreds of APIs
 
 static int w32_stub_count;
@@ -71,8 +72,9 @@ static void w32_install_teb(void* image) {
     w32_put_u64(w32_teb, 0x30, (w32_u64)(unsigned long)w32_teb);
     w32_put_u64(w32_teb, 0x40, 1); // ClientId.UniqueProcess
     w32_put_u64(w32_teb, 0x48, 1); // ClientId.UniqueThread
+    // ThreadLocalStoragePointer: the same array TlsGetValue uses.
     w32_put_u64(w32_teb, 0x58,
-                (w32_u64)(unsigned long)(w32_teb + 0x1480));
+                (w32_u64)(unsigned long)w32_tls_slots);
     w32_put_u64(w32_teb, 0x60, (w32_u64)(unsigned long)w32_peb);
     w32_put_u32(w32_teb, 0x68, w32_last_error);
     w32_peb[0x02] = 0; // BeingDebugged
@@ -492,7 +494,8 @@ static void w32_reset_runtime(void) {
     w32_stub_reported = 0;
     w32_exited = 0;
     w32_exit_code = 0;
-    w32_tls_value = (void*)0;
+    w32_tls_reset();
+    w32_dx_reset();
     w32_heap_reset();
     w32_start_ms = w32_now_ms();
 }
@@ -543,6 +546,7 @@ static int w32_run_pe(const unsigned char* file, int file_size,
 
     w32_reset_runtime();
     w32_image_base = image;
+    w32_image_size = info.size_of_image;
     w32_seh_register_image(image, info.size_of_image,
                            info.exception_rva, info.exception_size);
     w32_copy_str(w32_exe_path, sizeof(w32_exe_path), display_path);
@@ -602,6 +606,38 @@ static int w32_run_pe(const unsigned char* file, int file_size,
     w32_resource_rva = info.resource_rva;
     w32_resource_size = info.resource_size;
 
+    // TLS directory: allocate an index, write it through
+    // AddressOfIndex (_tls_index), and give this thread its own
+    // copy of the template (raw data + zero fill). Without this,
+    // __declspec(thread) variables read through a null slot.
+    // Fields are virtual addresses, already relocated above.
+    if (info.tls_rva) {
+        const unsigned char* tls = image + info.tls_rva;
+        w32_u64 raw_start = w32_pe_u64(tls);
+        w32_u64 raw_end = w32_pe_u64(tls + 8);
+        w32_u64 address_of_index = w32_pe_u64(tls + 16);
+        w32_u32 zero_fill = w32_pe_u32(tls + 32);
+        if (address_of_index) {
+            w32_u32 index = w32_TlsAlloc();
+            if (index != 0xFFFFFFFFu) {
+                *(w32_u32*)(unsigned long)address_of_index = index;
+                unsigned long raw_size =
+                    raw_end > raw_start
+                        ? (unsigned long)(raw_end - raw_start)
+                        : 0;
+                unsigned char* block = (unsigned char*)w32_alloc(
+                    (int)(raw_size + zero_fill), 1);
+                if (block && raw_start) {
+                    const unsigned char* src =
+                        (const unsigned char*)(unsigned long)raw_start;
+                    for (unsigned long i = 0; i < raw_size; ++i)
+                        block[i] = src[i];
+                }
+                if (block) w32_TlsSetValue(index, block);
+            }
+        }
+    }
+
     // TLS callbacks run before the entry point (DLL_PROCESS_ATTACH).
     if (info.tls_rva) {
         const unsigned char* tls = image + info.tls_rva;
@@ -651,5 +687,6 @@ static int w32_run_pe(const unsigned char* file, int file_size,
     // mmap at the same address, and closing the fd drops the object.
     sagami_close(fd);
     w32_image_base = (void*)0;
+    w32_image_size = 0;
     return exit_code;
 }

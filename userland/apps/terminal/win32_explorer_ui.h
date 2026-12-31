@@ -679,6 +679,11 @@ static void* w32_ui_get_prop(void* hwnd, const void* name, int wide) {
         return (void*)0;
     }
     int slot = w32_ui_prop_slot(index, narrow, atom, 0);
+    { static int n; if (n++ < 40) {
+        print("win32 trace: GetProp class=");
+        print(w32_windows[index].class_name);
+        print(" name="); print(narrow);
+        print(" found="); w32_trace_int(slot >= 0); print("\n"); } }
     if (slot < 0) {
         w32_last_error = 2; // ERROR_FILE_NOT_FOUND
         return (void*)0;
@@ -701,6 +706,10 @@ static int w32_ui_set_prop(void* hwnd, const void* name, void* data,
         return 0;
     }
     w32_props[slot].data = data;
+    { static int n; if (n++ < 40) {
+        print("win32 trace: SetProp class=");
+        print(w32_windows[index].class_name);
+        print(" name="); print(narrow); print("\n"); } }
     return 1;
 }
 static void* w32_ui_remove_prop(void* hwnd, const void* name, int wide) {
@@ -778,6 +787,44 @@ static W32_API int w32_EnumPropsExA(void* hwnd, W32PropEnumProcA proc,
         if (!proc(hwnd, name, w32_props[i].data, param)) break;
     }
     return count;
+}
+
+// Plain EnumProps callbacks take three arguments; adapt them to
+// the Ex form with a zero parameter. The runtime is cooperative
+// and single-threaded here, so the current callback can be held
+// in file-scope variables for the duration of the enumeration.
+typedef int (*W32PropEnumProcPlainW)(void*, const unsigned short*,
+                                     void*) __attribute__((ms_abi));
+typedef int (*W32PropEnumProcPlainA)(void*, const char*, void*)
+    __attribute__((ms_abi));
+static W32PropEnumProcPlainW w32_enum_props_plain_w;
+static W32PropEnumProcPlainA w32_enum_props_plain_a;
+static int __attribute__((ms_abi)) w32_enum_props_adapter_w(
+    void* hwnd, const unsigned short* name, void* data,
+    w32_i64 param) {
+    (void)param;
+    return w32_enum_props_plain_w(hwnd, name, data);
+}
+static int __attribute__((ms_abi)) w32_enum_props_adapter_a(
+    void* hwnd, const char* name, void* data, w32_i64 param) {
+    (void)param;
+    return w32_enum_props_plain_a(hwnd, name, data);
+}
+static W32_API int w32_EnumPropsW(void* hwnd,
+                                  W32PropEnumProcPlainW proc) {
+    if (!proc) return -1;
+    w32_enum_props_plain_w = proc;
+    int result = w32_EnumPropsExW(hwnd, w32_enum_props_adapter_w, 0);
+    w32_enum_props_plain_w = (W32PropEnumProcPlainW)0;
+    return result;
+}
+static W32_API int w32_EnumPropsA(void* hwnd,
+                                  W32PropEnumProcPlainA proc) {
+    if (!proc) return -1;
+    w32_enum_props_plain_a = proc;
+    int result = w32_EnumPropsExA(hwnd, w32_enum_props_adapter_a, 0);
+    w32_enum_props_plain_a = (W32PropEnumProcPlainA)0;
+    return result;
 }
 
 // ---- USER32: icons and cursors -------------------------------------
@@ -1820,7 +1867,13 @@ static void* w32_ui_open_theme(const unsigned short* class_list) {
 static W32_API void* w32_OpenThemeData(void* hwnd,
                                        const unsigned short* class_list) {
     (void)hwnd;
-    return w32_ui_open_theme(class_list);
+    void* theme = w32_ui_open_theme(class_list);
+    { static int n; if (n++ < 40) {
+        char narrow[64]; w32_copy_wstr(narrow, sizeof(narrow), class_list);
+        print("win32 trace: OpenThemeData class="); print(narrow);
+        print(" result="); w32_trace_int(theme != (void*)0);
+        print("\n"); } }
+    return theme;
 }
 static W32_API void* w32_OpenThemeDataForDpi(
     void* hwnd, const unsigned short* class_list, w32_u32 dpi) {
@@ -2527,6 +2580,12 @@ static W32_API w32_hresult w32_DwmSetWindowAttribute(
     if (size < 4) return W32_E_INVALIDARG;
     // Stored and readable back; visual effects (dark mode, corner
     // preference, backdrop) are not applied by the frame (limit).
+    { static int n; if (n++ < 40) {
+        print("win32 trace: DwmSetWindowAttribute class=");
+        print(w32_windows[index].class_name);
+        print(" attr="); w32_trace_int((int)attribute);
+        print(" value="); w32_trace_int(*(const int*)value);
+        print("\n"); } }
     w32_dwm_attrs[index][attribute] = *(const int*)value;
     w32_dwm_attr_set[index][attribute] = 1;
     w32_invalidate(index);
@@ -2717,4 +2776,347 @@ static void w32_explorer_ui_reset(void) {
     w32_theme_active = 1;
     w32_theme_app_props = 7;
     w32_last_input_ms = 0;
+}
+
+// ---- comctl32 dynamic arrays (DSA / DPA) ---------------------------
+// DSA stores fixed-size items by value; DPA stores pointers. Both
+// are the same growable array here (DPA item size is one pointer).
+// Programs reach these by ordinal through GetProcAddress on
+// comctl32 (DSA_Create is ordinal 320, DPA_Create 328), so the
+// symbol table registers the ordinal names too.
+struct W32DynArray {
+    int item_size;
+    int grow;
+    int count;
+    int capacity;
+    unsigned char* items;
+};
+static int w32_dyn_reserve(struct W32DynArray* array, int capacity) {
+    if (!array) return 0;
+    if (capacity <= array->capacity) return 1;
+    int next = array->capacity > 0 ? array->capacity : 4;
+    int grow = array->grow > 0 ? array->grow : 4;
+    while (next < capacity) next += grow;
+    unsigned char* items =
+        (unsigned char*)w32_alloc(next * array->item_size, 1);
+    if (!items) return 0;
+    for (int i = 0; i < array->count * array->item_size; ++i)
+        items[i] = array->items[i];
+    array->items = items;
+    array->capacity = next;
+    return 1;
+}
+static struct W32DynArray* w32_dyn_create(int item_size, int grow) {
+    if (item_size <= 0) {
+        w32_last_error = 87;
+        return (struct W32DynArray*)0;
+    }
+    struct W32DynArray* array =
+        (struct W32DynArray*)w32_alloc(sizeof(*array), 1);
+    if (!array) {
+        w32_last_error = 8;
+        return (struct W32DynArray*)0;
+    }
+    array->item_size = item_size;
+    array->grow = grow;
+    return array;
+}
+static int w32_dyn_insert(struct W32DynArray* array, int index,
+                          const void* item) {
+    if (!array || !item) return -1;
+    if (index < 0 || index > array->count) index = array->count;
+    if (!w32_dyn_reserve(array, array->count + 1)) return -1;
+    for (int i = array->count; i > index; --i)
+        for (int j = 0; j < array->item_size; ++j)
+            array->items[i * array->item_size + j] =
+                array->items[(i - 1) * array->item_size + j];
+    const unsigned char* src = (const unsigned char*)item;
+    for (int j = 0; j < array->item_size; ++j)
+        array->items[index * array->item_size + j] = src[j];
+    ++array->count;
+    return index;
+}
+static int w32_dyn_delete(struct W32DynArray* array, int index) {
+    if (!array || index < 0 || index >= array->count) return 0;
+    for (int i = index; i + 1 < array->count; ++i)
+        for (int j = 0; j < array->item_size; ++j)
+            array->items[i * array->item_size + j] =
+                array->items[(i + 1) * array->item_size + j];
+    --array->count;
+    return 1;
+}
+static W32_API void* w32_DSA_Create(int item_size, int grow) {
+    void* array = w32_dyn_create(item_size, grow);
+    print("win32 trace: DSA_Create item=");
+    w32_trace_int(item_size);
+    print(" grow="); w32_trace_int(grow);
+    print(" result="); w32_trace_int(array != (void*)0);
+    print("\n");
+    return array;
+}
+static W32_API int w32_DSA_Destroy(void* handle) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array) return 0;
+    array->count = 0;
+    array->capacity = 0;
+    array->items = (unsigned char*)0;
+    return 1;
+}
+static W32_API int w32_DSA_DeleteAllItems(void* handle) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array) return 0;
+    array->count = 0;
+    return 1;
+}
+static W32_API void* w32_DSA_GetItemPtr(void* handle, int index) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array || index < 0 || index >= array->count)
+        return (void*)0;
+    return array->items + index * array->item_size;
+}
+static W32_API int w32_DSA_GetItem(void* handle, int index,
+                                   void* item) {
+    void* src = w32_DSA_GetItemPtr(handle, index);
+    if (!src || !item) return 0;
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    unsigned char* dst = (unsigned char*)item;
+    unsigned char* from = (unsigned char*)src;
+    for (int j = 0; j < array->item_size; ++j) dst[j] = from[j];
+    return 1;
+}
+static W32_API int w32_DSA_InsertItem(void* handle, int index,
+                                      void* item) {
+    return w32_dyn_insert((struct W32DynArray*)handle, index, item);
+}
+static W32_API int w32_DSA_SetItem(void* handle, int index,
+                                   void* item) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array || !item) return 0;
+    if (index < 0 || index >= array->count)
+        return w32_dyn_insert(array, index, item) >= 0;
+    unsigned char* dst = array->items + index * array->item_size;
+    unsigned char* src = (unsigned char*)item;
+    for (int j = 0; j < array->item_size; ++j) dst[j] = src[j];
+    return 1;
+}
+static W32_API int w32_DSA_DeleteItem(void* handle, int index) {
+    return w32_dyn_delete((struct W32DynArray*)handle, index);
+}
+static W32_API void* w32_DPA_Create(int grow) {
+    return w32_dyn_create(8, grow);
+}
+static W32_API void* w32_DPA_CreateEx(int grow, void* heap) {
+    (void)heap;
+    return w32_dyn_create(8, grow);
+}
+static W32_API int w32_DPA_Destroy(void* handle) {
+    return w32_DSA_Destroy(handle);
+}
+static W32_API int w32_DPA_Grow(void* handle, int capacity) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    return array && w32_dyn_reserve(array, capacity);
+}
+static W32_API void* w32_DPA_Clone(void* handle, void* clone) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array) return (void*)0;
+    struct W32DynArray* copy = (struct W32DynArray*)clone;
+    if (!copy) copy = w32_dyn_create(8, array->grow);
+    if (!copy) return (void*)0;
+    copy->count = 0;
+    if (!w32_dyn_reserve(copy, array->count)) return (void*)0;
+    for (int i = 0; i < array->count * 8; ++i)
+        copy->items[i] = array->items[i];
+    copy->count = array->count;
+    return copy;
+}
+static W32_API void* w32_DPA_GetPtr(void* handle, int index) {
+    void** slot = (void**)w32_DSA_GetItemPtr(handle, index);
+    return slot ? *slot : (void*)0;
+}
+static W32_API int w32_DPA_GetPtrIndex(void* handle, void* ptr) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array) return -1;
+    for (int i = 0; i < array->count; ++i)
+        if (((void**)array->items)[i] == ptr) return i;
+    return -1;
+}
+static W32_API int w32_DPA_InsertPtr(void* handle, int index,
+                                     void* ptr) {
+    return w32_dyn_insert((struct W32DynArray*)handle, index, &ptr);
+}
+static W32_API int w32_DPA_SetPtr(void* handle, int index,
+                                  void* ptr) {
+    return w32_DSA_SetItem(handle, index, &ptr);
+}
+static W32_API void* w32_DPA_DeletePtr(void* handle, int index) {
+    void* ptr = w32_DPA_GetPtr(handle, index);
+    return w32_dyn_delete((struct W32DynArray*)handle, index)
+               ? ptr
+               : (void*)0;
+}
+static W32_API int w32_DPA_DeleteAllPtrs(void* handle) {
+    return w32_DSA_DeleteAllItems(handle);
+}
+typedef int (*W32DpaCompare)(void*, void*, w32_i64)
+    __attribute__((ms_abi));
+typedef int (*W32DpaCallback)(void*, void*) __attribute__((ms_abi));
+static W32_API int w32_DPA_Sort(void* handle,
+                                W32DpaCompare compare,
+                                w32_i64 param) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array || !compare) return 0;
+    void** items = (void**)array->items;
+    for (int i = 1; i < array->count; ++i) {
+        void* value = items[i];
+        int j = i - 1;
+        while (j >= 0 && compare(items[j], value, param) > 0) {
+            items[j + 1] = items[j];
+            --j;
+        }
+        items[j + 1] = value;
+    }
+    return 1;
+}
+static W32_API int w32_DPA_Search(void* handle, void* find,
+                                  int start,
+                                  W32DpaCompare compare,
+                                  w32_i64 param, w32_u32 options) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array || !compare) return -1;
+    if (start < 0) start = 0;
+    int insertion = array->count;
+    for (int i = start; i < array->count; ++i) {
+        int order = compare(((void**)array->items)[i], find, param);
+        if (order == 0) return i;
+        if (order > 0) {
+            insertion = i;
+            break;
+        }
+    }
+    // DPAS_INSERTBEFORE (2) / DPAS_INSERTAFTER (4): report where
+    // the item would go in a sorted array.
+    if (options & 2) return insertion;
+    if (options & 4)
+        return insertion > 0 ? insertion - 1 : 0;
+    return -1;
+}
+static W32_API int w32_DPA_EnumCallback(void* handle,
+                                        W32DpaCallback callback,
+                                        void* data) {
+    struct W32DynArray* array = (struct W32DynArray*)handle;
+    if (!array || !callback) return 0;
+    for (int i = 0; i < array->count; ++i)
+        if (!callback(((void**)array->items)[i], data)) return 0;
+    return 1;
+}
+static W32_API int w32_DPA_DestroyCallback(
+    void* handle, W32DpaCallback callback, void* data) {
+    int ok = w32_DPA_EnumCallback(handle, callback, data);
+    w32_DPA_Destroy(handle);
+    return ok;
+}
+
+// ---- oleacc role/state text ----------------------------------------
+// GetRoleTextW(role, buffer, cch): localized role name for MSAA
+// ROLE_SYSTEM_* values; returns characters copied excluding the
+// terminator, or the required length when buffer is NULL.
+static const char* w32_role_name(w32_u32 role) {
+    switch (role) {
+    case 0x01: return "title bar";
+    case 0x02: return "menu bar";
+    case 0x03: return "scroll bar";
+    case 0x04: return "grip";
+    case 0x05: return "sound";
+    case 0x06: return "cursor";
+    case 0x07: return "caret";
+    case 0x08: return "alert";
+    case 0x09: return "window";
+    case 0x0A: return "client";
+    case 0x0B: return "menu popup";
+    case 0x0C: return "menu item";
+    case 0x0D: return "tooltip";
+    case 0x0E: return "application";
+    case 0x0F: return "document";
+    case 0x10: return "pane";
+    case 0x11: return "chart";
+    case 0x12: return "dialog";
+    case 0x13: return "border";
+    case 0x14: return "grouping";
+    case 0x15: return "separator";
+    case 0x16: return "toolbar";
+    case 0x17: return "status bar";
+    case 0x18: return "table";
+    case 0x19: return "column header";
+    case 0x1A: return "row header";
+    case 0x1B: return "column";
+    case 0x1C: return "row";
+    case 0x1D: return "cell";
+    case 0x1E: return "link";
+    case 0x1F: return "help balloon";
+    case 0x20: return "character";
+    case 0x21: return "list";
+    case 0x22: return "list item";
+    case 0x23: return "outline";
+    case 0x24: return "outline item";
+    case 0x25: return "page tab";
+    case 0x26: return "property page";
+    case 0x27: return "indicator";
+    case 0x28: return "graphic";
+    case 0x29: return "static text";
+    case 0x2A: return "text";
+    case 0x2B: return "push button";
+    case 0x2C: return "check button";
+    case 0x2D: return "radio button";
+    case 0x2E: return "combo box";
+    case 0x2F: return "drop list";
+    case 0x30: return "progress bar";
+    case 0x31: return "dial";
+    case 0x32: return "hotkey field";
+    case 0x33: return "slider";
+    case 0x34: return "spin box";
+    case 0x35: return "diagram";
+    case 0x36: return "animation";
+    case 0x37: return "equation";
+    case 0x38: return "button drop down";
+    case 0x39: return "button menu";
+    case 0x3A: return "button drop down grid";
+    case 0x3B: return "whitespace";
+    case 0x3C: return "page tab list";
+    case 0x3D: return "clock";
+    case 0x3E: return "split button";
+    case 0x3F: return "ip address";
+    case 0x40: return "outline button";
+    default: return (const char*)0;
+    }
+}
+static W32_API w32_u32 w32_GetRoleTextW(w32_u32 role,
+                                        unsigned short* buffer,
+                                        w32_u32 capacity) {
+    const char* name = w32_role_name(role);
+    if (!name) {
+        w32_last_error = 87;
+        return 0;
+    }
+    w32_u32 length = (w32_u32)w32_strlen(name);
+    if (!buffer) return length + 1;
+    if (capacity == 0) return 0;
+    w32_u32 copy = length < capacity - 1 ? length : capacity - 1;
+    for (w32_u32 i = 0; i < copy; ++i) buffer[i] = (unsigned char)name[i];
+    buffer[copy] = 0;
+    return copy;
+}
+static W32_API w32_u32 w32_GetRoleTextA(w32_u32 role, char* buffer,
+                                        w32_u32 capacity) {
+    const char* name = w32_role_name(role);
+    if (!name) {
+        w32_last_error = 87;
+        return 0;
+    }
+    w32_u32 length = (w32_u32)w32_strlen(name);
+    if (!buffer) return length + 1;
+    if (capacity == 0) return 0;
+    w32_u32 copy = length < capacity - 1 ? length : capacity - 1;
+    for (w32_u32 i = 0; i < copy; ++i) buffer[i] = name[i];
+    buffer[copy] = '\0';
+    return copy;
 }

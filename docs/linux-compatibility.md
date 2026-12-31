@@ -55,8 +55,8 @@ only `argc`/`argv`.
 
 ## Memory layout
 
-User mappings live in the 1 GiB window `0x40000000`–`0x48000000`
-(128 MiB) plus the stack window below `0xBFFF0000`:
+User mappings live in the 1 GiB window `0x40000000`–`0x50000000`
+(256 MiB) plus the stack window below `0xBFFF0000`:
 
 - image at `0x40000000` (load bias for PIE);
 - `brk` heap directly after the image;

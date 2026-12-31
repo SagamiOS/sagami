@@ -7,11 +7,15 @@ namespace sagami::kernel {
 constexpr uintptr_t kPageSize = 4096;
 constexpr uintptr_t kKernelBase = 0x00000000;
 constexpr uintptr_t kUserBase = 0x40000000;
-// User mappings live in the 1 GiB..1 GiB+128 MiB window plus the stack
+// User mappings live in the 1 GiB..1 GiB+256 MiB window plus the stack
 // window below kUserStackTop. Everything outside is supervisor-only.
-// The 128 MiB window holds the loaded image, its brk heap and the
+// The 256 MiB window holds the loaded image, its brk heap and the
 // Linux-personality mmap arena (see docs/linux-compatibility.md).
-constexpr uintptr_t kUserWindowEnd = 0x48000000;
+// The Win32 runtime lays its PE image (64 MiB), heap (64 MiB) and
+// program-file buffer (48 MiB) out inside the upper half; the old
+// 128 MiB window capped PE files at 8 MiB and images at 32 MiB,
+// which a GPUI-class application exceeds.
+constexpr uintptr_t kUserWindowEnd = 0x50000000;
 constexpr uintptr_t kUserLimit = 0xC0000000;
 constexpr uintptr_t kUserStackTop = 0xBFFF0000;
 

@@ -942,8 +942,98 @@ not guessed), and the AppResolver / tray-notify
 
 Next step: make Shell_TrayWnd actually show and paint (style,
 position, ShowWindow path, WM_PAINT / tray contents), then
-the folder-window path. SagamiCode still cannot start: no
-Windows PE is available locally to measure its imports, and
-the GPUI rendering stack (D3D11 / DXGI / DirectComposition /
-DirectWrite) does not exist in this runtime yet; SEH and the
-COM work above are the parts of Phase 6 that also serve it.
+the folder-window path. SagamiCode still cannot start or
+render: no Windows PE is available locally to measure its
+imports or size, and while a software DXGI/D3D11/
+DirectComposition device now exists (CPU-backed resources,
+swap-chain presentation and a vertex-buffer triangle path;
+see `docs/win32-compatibility.md`), the GPUI renderer needs
+DXBC shader execution with structured buffers and the
+DirectWrite font/glyph stack, neither of which exists yet.
+`CheckFeatureSupport` reports structured buffers as
+unsupported and `DWriteCreateFactory` returns `E_NOTIMPL`, so
+a GPUI program is expected to fail cleanly at device or
+factory creation rather than draw incorrectly. The loader
+limits that also blocked it are raised (48 MiB program file,
+64 MiB image, 64 MiB heap, real TLS slots/template), and SEH
+and the COM work above are the parts that also serve it.
+
+### Phase 7: tray window creation path
+
+API tracing measured the real `Shell_TrayWnd` creation:
+style `0x82000000` (`WS_POPUP | WS_CLIPCHILDREN`), ex-style
+`0x00000180` (`WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE`), requested
+rect `0,0 0x0`, hidden. Explorer registers `SHELLHOOK`,
+`Enable Balloon Tip` and `ShowOnlyQuickLaunchDeskBand`, then
+creates the tray at zero size; sizing/showing is expected from
+its own `WM_CREATE` handler, not from the creation call.
+
+The first stopping cause was generic, not Explorer-specific:
+`WM_NCCREATE` / `WM_NCCALCSIZE` / `WM_NCDESTROY` were never
+delivered and `cbWndExtra` bytes were not modelled, so a
+framework window procedure that attaches its object at extra
+offset 0 during `WM_NCCREATE` read back NULL on `WM_CREATE`
+and did nothing. Creation now delivers
+`WM_NCCREATE` -> `WM_NCCALCSIZE` -> `WM_CREATE` with
+`CREATESTRUCT` strings matching the A/W entry point, class
+`cbClsExtra` / `cbWndExtra` are stored, and window/class extra
+bytes work through `Get/SetWindowLong(Ptr)` and
+`Get/SetClassLong(Ptr)`.
+
+Captionless popup windows also keep their exact rect and
+client area now (no forced Aero caption, 240x160 minimum, or
+caption insets), `SHAppBarMessage` is a real appbar registry
+(ABM_NEW/REMOVE/QUERYPOS/SETPOS/GETSTATE/GETTASKBARPOS/
+ACTIVATE/GETAUTOHIDEBAR/SETAUTOHIDEBAR/WINDOWPOSCHANGED/
+SETSTATE) feeding an appbar-aware `SPI_GETWORKAREA`,
+`SetShellWindow` / `GetShellWindow` and shell-hook
+registration keep real state (shell-hook message delivery is
+not implemented yet), and `MsgWaitForMultipleObjectsEx` with
+zero handles waits for messages instead of failing.
+`GetProcAddress` resolves ordinal exports per DLL (ordinal
+names never fall back across DLLs), comctl32 DSA/DPA dynamic
+arrays are implemented (DSA_Create is ordinal 320), and
+oleacc `GetRoleTextA/W` returns the MSAA role names.
+
+With that, Explorer's tray `WM_CREATE` handler actually runs:
+it creates DSA arrays (40-byte and 24-byte items), registers
+`Logoff User`, sets `AllowConsentToStealFocus` and the
+`TaskbarDPI_*` properties, sends `WM_CHANGEUISTATE`, calls
+`SetWindowPos` at `0,0 0x0`, and registers the `Start` class.
+It then still returns -1 from `WM_CREATE`, so `CreateWindowEx`
+fails, no `ShowWindow` / appbar / `WM_PAINT` for the tray
+follows, and Explorer waits in `MsgWaitForMultipleObjectsEx`
+with an infinite timeout. The genuine Explorer taskbar is
+therefore still not visibly displayed: window display remains
+PARTIAL, and the folder window / list / navigation / file
+operations remain FAIL (not reached). This is distinct from
+the file-manager window, which is not created at all yet.
+
+The generic taskbar-shaped path is verified by the new
+`tray_window_test` PE (cbWndExtra object attachment,
+captionless full-width 40px bottom strip, Start/clock
+children, appbar docking, work-area exclusion,
+`SetShellWindow` round-trip, `SW_SHOWNOACTIVATE`,
+`WM_PAINT`): PASS in QEMU, as do `notepad_api_test`,
+`shell_view_test`, `seh_test`, and the genuine Notepad
+regression (301/301 imports). All 40 Win32 test PEs build.
+Screenshots: `docs/win32-tray-window-qemu-20261231-1458.png`
+(test program; the full-screen frame's strip lands behind
+the desktop taskbar in the capture, so the strip itself is
+not visible in that shot) and
+`docs/explorer-phase7-qemu-20261231-1456.png` (genuine
+Explorer, no tray visible). Imports measure 1,110 of 1,292
+implemented by `tools/pe-imports.py` (182 missing); the
+runtime stub counter reports 196 unresolved at load because
+ordinal imports are no longer matched across DLLs.
+Remaining unresolved, names not guessed: `TestCreate`,
+`GetProcessWindowStation`, comctl32 ordinal 20, and ordinals
+`api-ms-win-shell-shdirectory-l1-1-0.dll #292`,
+`NInput.dll #2506`, `USER32.dll #2611`, `SndVolSSO.DLL #1`,
+`dwmapi.dll #139`, `SHCORE.dll #121`, plus the AppResolver
+and tray-notify classes.
+
+Next step: find why the tray `WM_CREATE` handler returns -1
+after registering the `Start` class, then tray sizing,
+appbar registration, `ShowWindow` and painting; only after
+that, the folder-window path.

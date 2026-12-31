@@ -172,3 +172,9 @@ GetObjectW
 IntersectClipRect
 GetTextFaceW
 EnumFontsW
+GetCharWidth32W
+GetNearestPaletteIndex
+GetPaletteEntries
+GetWorldTransform
+OffsetWindowOrgEx
+ScaleWindowExtEx

@@ -1079,6 +1079,13 @@ static W32_API long w32_GetWindowLongW(void* hwnd, int index) {
         w32_last_error = 1400;
         return 0;
     }
+    if (index >= 0) {
+        if (!w32_window_extra_ok(win, index, 4)) return 0;
+        w32_u32 value = 0;
+        for (int i = 0; i < 4; ++i)
+            value |= (w32_u32)win->extra[index + i] << (i * 8);
+        return (long)value;
+    }
     switch (index) {
     case -21: return (long)win->user_data;
     case -16: return (long)win->style;
@@ -1098,6 +1105,13 @@ static W32_API long w32_SetWindowLongW(void* hwnd, int index, long value) {
         return 0;
     }
     long previous = w32_GetWindowLongW(hwnd, index);
+    if (index >= 0) {
+        if (!w32_window_extra_ok(win, index, 4)) return 0;
+        for (int i = 0; i < 4; ++i)
+            win->extra[index + i] =
+                (unsigned char)(((w32_u32)value >> (i * 8)) & 0xFF);
+        return previous;
+    }
     switch (index) {
     case -21: win->user_data = (unsigned long)value; break;
     case -16: win->style = (w32_u32)value; break;
@@ -1748,6 +1762,54 @@ static W32_API int w32_SetViewportExtEx(void* dc, int x, int y,
     if (x == 0 || y == 0) return 0;
     w32_viewport_ext_x = x;
     w32_viewport_ext_y = y;
+    return 1;
+}
+static W32_API int w32_GetWindowExtEx(void* dc, void* size) {
+    (void)dc;
+    if (!size) return 0;
+    int* p = (int*)size;
+    p[0] = w32_window_ext_x;
+    p[1] = w32_window_ext_y;
+    return 1;
+}
+static W32_API int w32_GetViewportExtEx(void* dc, void* size) {
+    (void)dc;
+    if (!size) return 0;
+    int* p = (int*)size;
+    p[0] = w32_viewport_ext_x;
+    p[1] = w32_viewport_ext_y;
+    return 1;
+}
+static W32_API int w32_ScaleWindowExtEx(void* dc, int x_num, int x_den,
+                                        int y_num, int y_den,
+                                        void* previous) {
+    (void)dc;
+    if (x_den == 0 || y_den == 0) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = w32_window_ext_x;
+        p[1] = w32_window_ext_y;
+    }
+    w32_window_ext_x = w32_window_ext_x * x_num / x_den;
+    w32_window_ext_y = w32_window_ext_y * y_num / y_den;
+    if (w32_window_ext_x == 0) w32_window_ext_x = 1;
+    if (w32_window_ext_y == 0) w32_window_ext_y = 1;
+    return 1;
+}
+static W32_API int w32_ScaleViewportExtEx(void* dc, int x_num,
+                                          int x_den, int y_num,
+                                          int y_den, void* previous) {
+    (void)dc;
+    if (x_den == 0 || y_den == 0) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = w32_viewport_ext_x;
+        p[1] = w32_viewport_ext_y;
+    }
+    w32_viewport_ext_x = w32_viewport_ext_x * x_num / x_den;
+    w32_viewport_ext_y = w32_viewport_ext_y * y_num / y_den;
+    if (w32_viewport_ext_x == 0) w32_viewport_ext_x = 1;
+    if (w32_viewport_ext_y == 0) w32_viewport_ext_y = 1;
     return 1;
 }
 static void w32_scale_point(int* x, int* y, int to_device) {

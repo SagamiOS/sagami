@@ -5,8 +5,16 @@
 // into the client frame (window DCs, origin at the client area) or
 // into a compatible bitmap selected into a memory DC.
 
-#define W32_HEAP_ADDRESS ((void*)0x47000000u)
-#define W32_HEAP_SIZE (16 * 1024 * 1024)
+// Address layout inside the 256 MiB user window (0x40000000-
+// 0x50000000): terminal ELF at 0x40000000, window frame at
+// 0x44000000, PE image 0x45000000-0x49000000 (64 MiB), this heap
+// 0x49000000-0x4D000000 (64 MiB), program-file buffer
+// 0x4D000000-0x50000000 (48 MiB, win32_command.h). A GPUI-class
+// program's image and working set do not fit the old 32/16 MiB
+// split; the heap is a bump allocator, so its size is also the
+// total allocation budget for one program run.
+#define W32_HEAP_ADDRESS ((void*)0x49000000u)
+#define W32_HEAP_SIZE (64 * 1024 * 1024)
 static unsigned char* w32_heap;
 static int w32_heap_used;
 static int w32_heap_fd = -1;
@@ -55,6 +63,7 @@ enum W32GdiKind {
     W32_GDI_BITMAP,
     W32_GDI_REGION,
     W32_GDI_DC,
+    W32_GDI_PALETTE,
 };
 struct W32GdiObject {
     int used;
@@ -70,6 +79,7 @@ struct W32GdiObject {
     int italic;       // font: italic / underline / strikeout
     int underline;
     int strikeout;
+    int hatch;        // brush: -1 solid, else HS_* hatch style
 };
 #define W32_MAX_GDI 128
 static struct W32GdiObject w32_gdi[W32_MAX_GDI];
@@ -78,10 +88,20 @@ struct W32DC {
     int used;
     int window_index; // -1 = memory DC
     int origin_x, origin_y; // frame coords of logical (0,0)
+    int base_origin_x, base_origin_y; // origin before org offsets
+    int viewport_org_x, viewport_org_y; // SetViewportOrgEx
+    int window_org_x, window_org_y;     // SetWindowOrgEx
+    int brush_org_x, brush_org_y;       // SetBrushOrgEx (hatch phase)
+    int graphics_mode; // GM_COMPATIBLE=1, GM_ADVANCED=2
+    float world[6];    // XFORM eM11,eM12,eM21,eM22,eDx,eDy
+    int arc_direction; // AD_COUNTERCLOCKWISE=1, AD_CLOCKWISE=2
+    int poly_fill_mode; // ALTERNATE=1, WINDING=2
+    int text_char_extra; // SetTextCharacterExtra (px per char)
     w32_u32 text_color;
     w32_u32 bk_color;
     int bk_mode; // 1 transparent, 2 opaque
     int brush, pen, font, bitmap; // gdi indices or -1
+    int palette; // selected palette gdi index or -1
     int cur_x, cur_y;
     int clip_x0, clip_y0, clip_x1, clip_y1; // logical coords
     int saved_text_color_stack[4];
@@ -120,6 +140,7 @@ static int w32_gdi_new(int kind) {
             o->italic = 0;
             o->underline = 0;
             o->strikeout = 0;
+            o->hatch = -1;
             return i;
         }
     }
@@ -149,8 +170,19 @@ static struct W32DC* w32_dc_new(int window_index) {
             dc->pen = -1;
             dc->font = -1;
             dc->bitmap = -1;
+            dc->palette = -1;
             dc->cur_x = 0;
             dc->cur_y = 0;
+            dc->viewport_org_x = dc->viewport_org_y = 0;
+            dc->window_org_x = dc->window_org_y = 0;
+            dc->brush_org_x = dc->brush_org_y = 0;
+            dc->graphics_mode = 1; // GM_COMPATIBLE
+            dc->world[0] = 1.0f; dc->world[1] = 0.0f;
+            dc->world[2] = 0.0f; dc->world[3] = 1.0f;
+            dc->world[4] = 0.0f; dc->world[5] = 0.0f;
+            dc->arc_direction = 1; // AD_COUNTERCLOCKWISE
+            dc->poly_fill_mode = 1; // ALTERNATE
+            dc->text_char_extra = 0;
             dc->clip_x0 = -10000;
             dc->clip_y0 = -10000;
             dc->clip_x1 = 10000;
@@ -164,20 +196,38 @@ static struct W32DC* w32_dc_new(int window_index) {
                 dc->origin_x = 0;
                 dc->origin_y = 0;
             }
+            dc->base_origin_x = dc->origin_x;
+            dc->base_origin_y = dc->origin_y;
             return dc;
         }
     }
     return (struct W32DC*)0;
 }
 
+// Effective device origin of logical (0,0): the DC base origin
+// shifted by viewport org, minus window org, plus the world
+// transform translation in GM_ADVANCED. (World scale/rotation
+// are stored and reported but not applied to rasterisation yet.)
+static void w32_dc_effective_origin(struct W32DC* dc, int* ox,
+                                    int* oy) {
+    *ox = dc->origin_x + dc->viewport_org_x - dc->window_org_x;
+    *oy = dc->origin_y + dc->viewport_org_y - dc->window_org_y;
+    if (dc->graphics_mode == 2) {
+        *ox += (int)dc->world[4];
+        *oy += (int)dc->world[5];
+    }
+}
+
 // Canvas for a DC: window DCs draw into the frame, memory DCs into
 // their selected bitmap.
 static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
+    int eff_x, eff_y;
+    w32_dc_effective_origin(dc, &eff_x, &eff_y);
     if (dc->window_index >= 0) {
         if (!w32_frame_open) return 0;
         *c = w32_frame_canvas();
-        c->origin_x = dc->origin_x;
-        c->origin_y = dc->origin_y;
+        c->origin_x = eff_x;
+        c->origin_y = eff_y;
         // Clip to the client area.
         struct W32Window* top = w32_win(w32_top_index);
         if (top) {
@@ -188,14 +238,14 @@ static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
             c->clip_x1 = dc->origin_x + cw;
             c->clip_y1 = dc->origin_y + ch;
         }
-        if (dc->origin_x + dc->clip_x0 > c->clip_x0)
-            c->clip_x0 = dc->origin_x + dc->clip_x0;
-        if (dc->origin_y + dc->clip_y0 > c->clip_y0)
-            c->clip_y0 = dc->origin_y + dc->clip_y0;
-        if (dc->origin_x + dc->clip_x1 < c->clip_x1)
-            c->clip_x1 = dc->origin_x + dc->clip_x1;
-        if (dc->origin_y + dc->clip_y1 < c->clip_y1)
-            c->clip_y1 = dc->origin_y + dc->clip_y1;
+        if (eff_x + dc->clip_x0 > c->clip_x0)
+            c->clip_x0 = eff_x + dc->clip_x0;
+        if (eff_y + dc->clip_y0 > c->clip_y0)
+            c->clip_y0 = eff_y + dc->clip_y0;
+        if (eff_x + dc->clip_x1 < c->clip_x1)
+            c->clip_x1 = eff_x + dc->clip_x1;
+        if (eff_y + dc->clip_y1 < c->clip_y1)
+            c->clip_y1 = eff_y + dc->clip_y1;
         return 1;
     }
     if (dc->bitmap < 0) return 0;
@@ -205,25 +255,66 @@ static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
     c->width = bmp->width;
     c->height = bmp->height;
     c->stride = bmp->width;
-    c->origin_x = dc->origin_x;
-    c->origin_y = dc->origin_y;
+    c->origin_x = eff_x;
+    c->origin_y = eff_y;
     c->clip_x0 = 0;
     c->clip_y0 = 0;
     c->clip_x1 = bmp->width;
     c->clip_y1 = bmp->height;
-    if (dc->origin_x + dc->clip_x0 > c->clip_x0)
-        c->clip_x0 = dc->origin_x + dc->clip_x0;
-    if (dc->origin_y + dc->clip_y0 > c->clip_y0)
-        c->clip_y0 = dc->origin_y + dc->clip_y0;
-    if (dc->origin_x + dc->clip_x1 < c->clip_x1)
-        c->clip_x1 = dc->origin_x + dc->clip_x1;
-    if (dc->origin_y + dc->clip_y1 < c->clip_y1)
-        c->clip_y1 = dc->origin_y + dc->clip_y1;
+    if (eff_x + dc->clip_x0 > c->clip_x0)
+        c->clip_x0 = eff_x + dc->clip_x0;
+    if (eff_y + dc->clip_y0 > c->clip_y0)
+        c->clip_y0 = eff_y + dc->clip_y0;
+    if (eff_x + dc->clip_x1 < c->clip_x1)
+        c->clip_x1 = eff_x + dc->clip_x1;
+    if (eff_y + dc->clip_y1 < c->clip_y1)
+        c->clip_y1 = eff_y + dc->clip_y1;
     return 1;
 }
 static w32_u32 w32_dc_brush_color(struct W32DC* dc) {
     if (dc->brush >= 0) return w32_colorref(w32_gdi[dc->brush].color);
     return w32_rgb(255, 255, 255);
+}
+// Hatch brush pattern (HS_*), 8px period, phase from brush org.
+static int w32_hatch_on(int hatch, int x, int y) {
+    int px = ((x % 8) + 8) % 8;
+    int py = ((y % 8) + 8) % 8;
+    switch (hatch) {
+    case 0: return py == 0;                    // HS_HORIZONTAL
+    case 1: return px == 0;                    // HS_VERTICAL
+    case 2: return px == py;                   // HS_FDIAGONAL (\)
+    case 3: return px + py == 7;               // HS_BDIAGONAL (/)
+    case 4: return px == 0 || py == 0;         // HS_CROSS
+    case 5: return px == py || px + py == 7;   // HS_DIAGCROSS
+    default: return 1;
+    }
+}
+static int w32_dc_brush_hatch(struct W32DC* dc) {
+    if (dc->brush >= 0) return w32_gdi[dc->brush].hatch;
+    return -1;
+}
+// Fill a rect with the selected brush: solid, or hatch lines in
+// the brush colour over the background colour (opaque bk mode)
+// or untouched pixels (transparent).
+static void w32_fill_rect_brush(struct W32DC* dc, struct W32Canvas* c,
+                                int x, int y, int w, int h) {
+    int hatch = w32_dc_brush_hatch(dc);
+    if (hatch < 0) {
+        w32_fill_rect(c, x, y, w, h, w32_dc_brush_color(dc));
+        return;
+    }
+    w32_u32 fg = w32_dc_brush_color(dc);
+    w32_u32 bg = w32_colorref(dc->bk_color);
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) {
+            if (w32_hatch_on(hatch, x + i - dc->brush_org_x,
+                             y + j - dc->brush_org_y)) {
+                w32_canvas_put(c, x + i, y + j, fg);
+            } else if (dc->bk_mode == 2) {
+                w32_canvas_put(c, x + i, y + j, bg);
+            }
+        }
+    }
 }
 static w32_u32 w32_dc_pen_color(struct W32DC* dc) {
     if (dc->pen >= 0) return w32_colorref(w32_gdi[dc->pen].color);
@@ -249,6 +340,10 @@ static int w32_dc_font_height(struct W32DC* dc) {
 // is SysV, so every entry point is marked ms_abi.
 
 #define W32_API __attribute__((ms_abi))
+
+static W32_API w32_u32 w32_SetPixel(void* hdc, int x, int y,
+                                    w32_u32 color);
+static W32_API w32_u32 w32_GetPixel(void* hdc, int x, int y);
 
 static W32_API void* w32_CreateSolidBrush(w32_u32 color) {
     int i = w32_gdi_new(W32_GDI_BRUSH);
@@ -532,8 +627,8 @@ static W32_API int w32_Rectangle(void* hdc, int left, int top, int right,
     if (!dc) return 0;
     struct W32Canvas c;
     if (!w32_dc_canvas(dc, &c)) return 0;
-    w32_fill_rect(&c, left, top, right - left, bottom - top,
-                  w32_dc_brush_color(dc));
+    w32_fill_rect_brush(dc, &c, left, top, right - left,
+                        bottom - top);
     int pw = w32_dc_pen_width(dc);
     for (int i = 0; i < pw; ++i)
         w32_frame_rect(&c, left + i, top + i, right - left - i * 2,
@@ -593,7 +688,9 @@ static W32_API int w32_Polygon(void* hdc, const struct W32Point* points,
     if (!dc || !points || count < 2) return 0;
     struct W32Canvas c;
     if (!w32_dc_canvas(dc, &c)) return 0;
-    // Scanline fill (even-odd), then outline.
+    // Scanline fill honouring SetPolyFillMode: ALTERNATE is
+    // even-odd, WINDING fills where the winding number is
+    // nonzero. Then the outline.
     int min_y = points[0].y, max_y = points[0].y;
     for (int i = 1; i < count; ++i) {
         if (points[i].y < min_y) min_y = points[i].y;
@@ -601,25 +698,42 @@ static W32_API int w32_Polygon(void* hdc, const struct W32Point* points,
     }
     for (int y = min_y; y <= max_y; ++y) {
         int nodes[64];
+        int dirs[64];
         int node_count = 0;
         for (int i = 0, j = count - 1; i < count; j = i++) {
             int yi = points[i].y, yj = points[j].y;
             if ((yi <= y && yj > y) || (yj <= y && yi > y)) {
                 int x = points[i].x +
                         (y - yi) * (points[j].x - points[i].x) / (yj - yi);
-                if (node_count < 64) nodes[node_count++] = x;
+                if (node_count < 64) {
+                    nodes[node_count] = x;
+                    // Edge direction j->i: downward crossing is
+                    // +1 winding, upward -1.
+                    dirs[node_count] = yi > yj ? 1 : -1;
+                    ++node_count;
+                }
             }
         }
         for (int i = 0; i < node_count; ++i)
             for (int j = i + 1; j < node_count; ++j)
                 if (nodes[j] < nodes[i]) {
-                    int t = nodes[i];
-                    nodes[i] = nodes[j];
-                    nodes[j] = t;
+                    int t = nodes[i]; nodes[i] = nodes[j]; nodes[j] = t;
+                    t = dirs[i]; dirs[i] = dirs[j]; dirs[j] = t;
                 }
-        for (int i = 0; i + 1 < node_count; i += 2)
-            w32_fill_rect(&c, nodes[i], y, nodes[i + 1] - nodes[i] + 1, 1,
-                          w32_dc_brush_color(dc));
+        if (dc->poly_fill_mode == 2) { // WINDING
+            int winding = 0;
+            for (int i = 0; i + 1 < node_count; ++i) {
+                winding += dirs[i];
+                if (winding != 0)
+                    w32_fill_rect_brush(dc, &c, nodes[i], y,
+                                        nodes[i + 1] - nodes[i] + 1,
+                                        1);
+            }
+        } else { // ALTERNATE
+            for (int i = 0; i + 1 < node_count; i += 2)
+                w32_fill_rect_brush(dc, &c, nodes[i], y,
+                                    nodes[i + 1] - nodes[i] + 1, 1);
+        }
     }
     for (int i = 0; i < count; ++i) {
         int j = (i + 1) % count;
@@ -647,7 +761,32 @@ static W32_API int w32_PatBlt(void* hdc, int x, int y, int w, int h,
     if (!dc) return 0;
     struct W32Canvas c;
     if (!w32_dc_canvas(dc, &c)) return 0;
-    w32_fill_rect(&c, x, y, w, h, w32_dc_brush_color(dc));
+    if (rop == 0x00F00021u || rop == 0x00A000C9u) // PATCOPY/ROP3
+        w32_fill_rect_brush(dc, &c, x, y, w, h);
+    else if (rop == 0x00000042u) // BLACKNESS
+        w32_fill_rect(&c, x, y, w, h, w32_rgb(0, 0, 0));
+    else if (rop == 0x00FF0062u) // WHITENESS
+        w32_fill_rect(&c, x, y, w, h, w32_rgb(255, 255, 255));
+    else if (rop == 0x005A0049u) { // PATINVERT
+        w32_u32 brush = dc->brush >= 0 ? w32_gdi[dc->brush].color
+                                       : 0x00FFFFFFu;
+        for (int j = 0; j < h; ++j)
+            for (int i = 0; i < w; ++i) {
+                w32_u32 cur = w32_GetPixel(hdc, x + i, y + j);
+                if (cur != 0xFFFFFFFFu)
+                    w32_SetPixel(hdc, x + i, y + j, cur ^ brush);
+            }
+    } else if (rop == 0x00550009u) { // DSTINVERT: real inversion
+        for (int j = 0; j < h; ++j)
+            for (int i = 0; i < w; ++i) {
+                w32_u32 cur = w32_GetPixel(hdc, x + i, y + j);
+                if (cur != 0xFFFFFFFFu)
+                    w32_SetPixel(hdc, x + i, y + j, cur ^ 0x00FFFFFFu);
+            }
+    } else {
+        w32_last_error = 87;
+        return 0;
+    }
     return 1;
 }
 static W32_API int w32_BitBlt(void* dst_dc, int dx, int dy, int w, int h,
@@ -1038,5 +1177,557 @@ static W32_API int w32_GetTextMetricsA(void* hdc,
     tm->last_char = 126;
     tm->default_char = '?';
     tm->break_char = ' ';
+    return 1;
+}
+
+// ---- GDI additions: pen/brush forms, arcs, palette, transforms ---
+// These were declared in userland/win32/gdi32.def but had no
+// implementation, so a program importing them got the logging
+// stub returning 0. Each one below does the real work on the
+// same DC/canvas model as the rest of this file.
+
+struct W32LogPen {
+    w32_u32 style;
+    int width_x, width_y; // POINT lopnWidth (x is the width)
+    w32_u32 color;
+};
+static W32_API void* w32_CreatePenIndirect(const struct W32LogPen* pen) {
+    if (!pen) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    return w32_CreatePen((int)pen->style, pen->width_x, pen->color);
+}
+static W32_API int w32_GetBkMode(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    return dc->bk_mode;
+}
+static W32_API void* w32_CreateHatchBrush(int hatch, w32_u32 color) {
+    if (hatch < 0 || hatch > 5) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    int i = w32_gdi_new(W32_GDI_BRUSH);
+    if (i < 0) return (void*)0;
+    w32_gdi[i].color = color;
+    w32_gdi[i].hatch = hatch;
+    return w32_gdi_handle(W32_GDI_BRUSH, i);
+}
+
+// Angle of a point around a centre, in 1/64 degree units
+// counter-clockwise from +x with y down (screen coords), via a
+// fixed-point atan2 good to about a degree -- enough to decide
+// arc membership per pixel.
+static int w32_atan2_deg64(int dy, int dx) {
+    if (dx == 0 && dy == 0) return 0;
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    // atan(min/max) by a rational approximation, degrees*64.
+    int lo = ax < ay ? ax : ay;
+    int hi = ax < ay ? ay : ax;
+    int t = hi ? lo * 1024 / hi : 0; // tan * 1024, 0..1024
+    // atan(t/1024) in degrees*64, fitted at 0/22.5/45 degrees.
+    int a = t * 45 * 64 / 1024 - t * t * 8 / 1024;
+    if (a < 0) a = 0;
+    if (a > 45 * 64) a = 45 * 64;
+    int deg;
+    if (ax >= ay) deg = a;
+    else deg = 90 * 64 - a;
+    // dy is screen-down; mathematical CCW flips its sign.
+    if (dx >= 0 && dy <= 0) return deg;
+    if (dx < 0 && dy <= 0) return 180 * 64 - deg;
+    if (dx < 0 && dy > 0) return 180 * 64 + deg;
+    return 360 * 64 - deg;
+}
+// Is angle `a` on the sweep from `start` to `end` following the
+// DC arc direction? All in deg64, normalised to [0, 360*64).
+static int w32_angle_in_sweep(int a, int start, int end, int clockwise) {
+    int full = 360 * 64;
+    a = ((a % full) + full) % full;
+    start = ((start % full) + full) % full;
+    end = ((end % full) + full) % full;
+    if (start == end) return 1; // full ellipse
+    if (!clockwise) { // counter-clockwise: start -> end increasing
+        if (start < end) return a >= start && a <= end;
+        return a >= start || a <= end;
+    }
+    if (start > end) return a <= start && a >= end;
+    return a <= start || a >= end;
+}
+// Shared Arc/Pie/Chord rasteriser. mode: 0 arc (pen only),
+// 1 pie (brush fill + radii), 2 chord (brush fill + chord line).
+static int w32_arc_common(void* hdc, int left, int top, int right,
+                          int bottom, int x1, int y1, int x2, int y2,
+                          int mode) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || right <= left || bottom <= top) return 0;
+    struct W32Canvas c;
+    if (!w32_dc_canvas(dc, &c)) return 0;
+    int cx = (left + right) / 2, cy = (top + bottom) / 2;
+    int start = w32_atan2_deg64(y1 - cy, x1 - cx);
+    int end = w32_atan2_deg64(y2 - cy, x2 - cx);
+    int clockwise = dc->arc_direction == 2;
+    int w = right - left, h = bottom - top;
+    // Chord segment: the chord line joins the ellipse points in
+    // the defining-point directions. A pixel belongs to the
+    // segment when it is inside the ellipse and on the same side
+    // of that line as the arc midpoint (the sector fill alone
+    // would also paint the centre triangle for a minor chord).
+    float chord_ax = (float)cx, chord_ay = (float)cy;
+    float chord_bx = (float)cx, chord_by = (float)cy;
+    float chord_mid_x = (float)cx, chord_mid_y = (float)cy;
+    if (mode == 2) {
+        float rx = w * 0.5f, ry = h * 0.5f;
+        const int def_x[2] = {x1, x2};
+        const int def_y[2] = {y1, y2};
+        float* out_x[2] = {&chord_ax, &chord_bx};
+        float* out_y[2] = {&chord_ay, &chord_by};
+        for (int k = 0; k < 2; ++k) {
+            float dx = (float)(def_x[k] - cx);
+            float dy = (float)(def_y[k] - cy);
+            float q = (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry);
+            float scale = 1.0f;
+            if (q > 0.0f) {
+                // Newton sqrt(q), then scale = 1/sqrt(q).
+                float root = q > 1.0f ? q : 1.0f;
+                for (int it = 0; it < 8; ++it)
+                    root = 0.5f * (root + q / root);
+                scale = 1.0f / root;
+            }
+            *out_x[k] = cx + dx * scale;
+            *out_y[k] = cy + dy * scale;
+        }
+        // Arc midpoint direction: average of the endpoint unit
+        // vectors, flipped for a major (clockwise long) sweep by
+        // the sweep test on the centre-facing side below.
+        float mx = (chord_ax - cx) / rx + (chord_bx - cx) / rx;
+        float my = (chord_ay - cy) / ry + (chord_by - cy) / ry;
+        if (mx == 0.0f && my == 0.0f) {
+            mx = -(chord_ay - cy) / ry;
+            my = (chord_ax - cx) / rx;
+        }
+        chord_mid_x = cx + mx * rx;
+        chord_mid_y = cy + my * ry;
+        int mid_angle = w32_atan2_deg64((int)(chord_mid_y - cy),
+                                        (int)(chord_mid_x - cx));
+        if (!w32_angle_in_sweep(mid_angle, start, end, clockwise)) {
+            chord_mid_x = cx - mx * rx;
+            chord_mid_y = cy - my * ry;
+        }
+    }
+    float chord_side_mid =
+        (chord_bx - chord_ax) * (chord_mid_y - chord_ay) -
+        (chord_by - chord_ay) * (chord_mid_x - chord_ax);
+    // Endpoints on the ellipse for the closing lines.
+    int ex1 = cx, ey1 = cy, ex2 = cx, ey2 = cy;
+    int best1 = 1 << 30, best2 = 1 << 30;
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) {
+            int nx = (i * 2 - (w - 1)) * 256 / w;
+            int ny = (j * 2 - (h - 1)) * 256 / h;
+            int v = nx * nx + ny * ny;
+            if (v > 256 * 256) continue;
+            int px = left + i, py = top + j;
+            int a = w32_atan2_deg64(py - cy, px - cx);
+            int in = w32_angle_in_sweep(a, start, end, clockwise);
+            int edge = v > 220 * 220;
+            if (edge) {
+                int d1 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
+                int d2 = (px - x2) * (px - x2) + (py - y2) * (py - y2);
+                // Prefer edge pixels in the radial direction of
+                // the defining points.
+                if (d1 < best1) { best1 = d1; ex1 = px; ey1 = py; }
+                if (d2 < best2) { best2 = d2; ex2 = px; ey2 = py; }
+            }
+            if (mode == 0) {
+                if (edge && in)
+                    w32_canvas_put(&c, px, py, w32_dc_pen_color(dc));
+            } else if (in && (mode != 2 ||
+                       ((chord_bx - chord_ax) * (py - chord_ay) -
+                        (chord_by - chord_ay) * (px - chord_ax)) *
+                               chord_side_mid >=
+                           0.0f)) {
+                if (edge) {
+                    w32_canvas_put(&c, px, py, w32_dc_pen_color(dc));
+                } else if (w32_dc_brush_hatch(dc) >= 0) {
+                    w32_fill_rect_brush(dc, &c, px, py, 1, 1);
+                } else {
+                    w32_canvas_put(&c, px, py,
+                                   w32_dc_brush_color(dc));
+                }
+            }
+        }
+    }
+    if (mode == 1) { // pie: two radii
+        w32_line(&c, cx, cy, ex1, ey1, w32_dc_pen_color(dc),
+                 w32_dc_pen_width(dc));
+        w32_line(&c, cx, cy, ex2, ey2, w32_dc_pen_color(dc),
+                 w32_dc_pen_width(dc));
+    } else if (mode == 2) { // chord: straight closing line; the
+        // fill above is already the segment (see chord_side_mid).
+        w32_line(&c, ex1, ey1, ex2, ey2, w32_dc_pen_color(dc),
+                 w32_dc_pen_width(dc));
+    }
+    return 1;
+}
+static W32_API int w32_Arc(void* hdc, int l, int t, int r, int b,
+                           int x1, int y1, int x2, int y2) {
+    return w32_arc_common(hdc, l, t, r, b, x1, y1, x2, y2, 0);
+}
+static W32_API int w32_Pie(void* hdc, int l, int t, int r, int b,
+                           int x1, int y1, int x2, int y2) {
+    return w32_arc_common(hdc, l, t, r, b, x1, y1, x2, y2, 1);
+}
+static W32_API int w32_Chord(void* hdc, int l, int t, int r, int b,
+                             int x1, int y1, int x2, int y2) {
+    return w32_arc_common(hdc, l, t, r, b, x1, y1, x2, y2, 2);
+}
+static W32_API int w32_AngleArc(void* hdc, int x, int y, w32_u32 radius,
+                                float start_deg, float sweep_deg) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    // Convert to Arc form: defining points at start and end.
+    // cos/sin by Taylor around quadrant-reduced angle.
+    float angles[2] = {start_deg, start_deg + sweep_deg};
+    int pts[2][2];
+    for (int k = 0; k < 2; ++k) {
+        float rad = angles[k] * 3.14159265f / 180.0f;
+        // Range-reduce to [-pi, pi].
+        while (rad > 3.14159265f) rad -= 6.2831853f;
+        while (rad < -3.14159265f) rad += 6.2831853f;
+        float r2 = rad * rad;
+        float sin_v = rad * (1.0f - r2 / 6.0f + r2 * r2 / 120.0f);
+        float cos_v = 1.0f - r2 / 2.0f + r2 * r2 / 24.0f;
+        pts[k][0] = x + (int)(cos_v * (float)radius);
+        pts[k][1] = y - (int)(sin_v * (float)radius);
+    }
+    int saved = dc->arc_direction;
+    dc->arc_direction = sweep_deg < 0 ? 2 : 1;
+    int ok = w32_arc_common(hdc, x - (int)radius, y - (int)radius,
+                            x + (int)radius, y + (int)radius,
+                            pts[0][0], pts[0][1], pts[1][0],
+                            pts[1][1], 0);
+    dc->arc_direction = saved;
+    if (ok) {
+        dc->cur_x = pts[1][0];
+        dc->cur_y = pts[1][1];
+    }
+    return ok;
+}
+static W32_API int w32_SetArcDirection(void* hdc, int direction) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || (direction != 1 && direction != 2)) return 0;
+    int old = dc->arc_direction;
+    dc->arc_direction = direction;
+    return old;
+}
+static W32_API int w32_GetArcDirection(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    return dc ? dc->arc_direction : 0;
+}
+static W32_API int w32_SetPolyFillMode(void* hdc, int mode) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || (mode != 1 && mode != 2)) return 0;
+    int old = dc->poly_fill_mode;
+    dc->poly_fill_mode = mode;
+    return old;
+}
+static W32_API int w32_GetPolyFillMode(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    return dc ? dc->poly_fill_mode : 0;
+}
+static W32_API int w32_SetTextCharacterExtra(void* hdc, int extra) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0x80000000;
+    int old = dc->text_char_extra;
+    dc->text_char_extra = extra;
+    return old;
+}
+static W32_API int w32_GetTextCharacterExtra(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    return dc ? dc->text_char_extra : 0;
+}
+static W32_API int w32_GetCharWidth32A(void* hdc, w32_u32 first,
+                                       w32_u32 last, int* widths) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!widths || last < first || last - first > 65535) return 0;
+    int fh = dc ? w32_dc_font_height(dc) : 15;
+    for (w32_u32 ch = first; ch <= last; ++ch)
+        widths[ch - first] = w32_char_advance_scaled(ch, fh) +
+                             (dc ? dc->text_char_extra : 0);
+    return 1;
+}
+static W32_API int w32_GetCharWidthA(void* hdc, w32_u32 first,
+                                     w32_u32 last, int* widths) {
+    return w32_GetCharWidth32A(hdc, first, last, widths);
+}
+static W32_API int w32_GetCharWidth32W(void* hdc, w32_u32 first,
+                                       w32_u32 last, int* widths) {
+    return w32_GetCharWidth32A(hdc, first, last, widths);
+}
+
+// Palette: a real entry table. SelectPalette records it on the
+// DC, RealizePalette reports the entry count mapped (this
+// display is true-colour, so every entry is realised as itself),
+// GetNearestColor searches the selected palette, or the identity
+// when none is selected.
+static W32_API void* w32_CreatePalette(const void* log_palette) {
+    if (!log_palette) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    const unsigned short* head = (const unsigned short*)log_palette;
+    int count = head[1]; // palNumEntries
+    if (count <= 0 || count > 256) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    int i = w32_gdi_new(W32_GDI_PALETTE);
+    if (i < 0) return (void*)0;
+    w32_u32* entries = (w32_u32*)w32_alloc(count * 4, 1);
+    if (!entries) {
+        w32_gdi[i].used = 0;
+        return (void*)0;
+    }
+    const unsigned char* src = (const unsigned char*)log_palette + 4;
+    for (int k = 0; k < count; ++k) {
+        // PALETTEENTRY {r,g,b,flags} -> COLORREF 0x00BBGGRR
+        entries[k] = (w32_u32)src[k * 4] |
+                     ((w32_u32)src[k * 4 + 1] << 8) |
+                     ((w32_u32)src[k * 4 + 2] << 16);
+    }
+    w32_gdi[i].pixels = entries;
+    w32_gdi[i].width = count;
+    return w32_gdi_handle(W32_GDI_PALETTE, i);
+}
+static W32_API void* w32_SelectPalette(void* hdc, void* palette,
+                                       int force_background) {
+    (void)force_background;
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return (void*)0;
+    int index = w32_gdi_index(palette, W32_GDI_PALETTE);
+    if (index < 0) return (void*)0;
+    void* old = dc->palette >= 0
+                    ? w32_gdi_handle(W32_GDI_PALETTE, dc->palette)
+                    : (void*)0;
+    dc->palette = index;
+    return old;
+}
+static W32_API w32_u32 w32_RealizePalette(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0xFFFFFFFFu; // GDI_ERROR
+    if (dc->palette < 0) return 0;
+    int index = dc->palette;
+    if (index >= W32_MAX_GDI || !w32_gdi[index].used) return 0;
+    return (w32_u32)w32_gdi[index].width;
+}
+static W32_API w32_u32 w32_GetNearestColor(void* hdc, w32_u32 color) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0xFFFFFFFFu;
+    if (dc->palette < 0) return color & 0x00FFFFFFu;
+    int index = dc->palette;
+    if (index >= W32_MAX_GDI || !w32_gdi[index].used ||
+        !w32_gdi[index].pixels)
+        return color & 0x00FFFFFFu;
+    int r = (int)(color & 0xFF), g = (int)((color >> 8) & 0xFF);
+    int b = (int)((color >> 16) & 0xFF);
+    w32_u32 best = w32_gdi[index].pixels[0];
+    int best_dist = 1 << 30;
+    for (int k = 0; k < w32_gdi[index].width; ++k) {
+        w32_u32 e = w32_gdi[index].pixels[k];
+        int dr = r - (int)(e & 0xFF);
+        int dg = g - (int)((e >> 8) & 0xFF);
+        int db = b - (int)((e >> 16) & 0xFF);
+        int dist = dr * dr + dg * dg + db * db;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = e;
+        }
+    }
+    return best;
+}
+static W32_API w32_u32 w32_GetNearestPaletteIndex(void* palette,
+                                                  w32_u32 color) {
+    int index = w32_gdi_index(palette, W32_GDI_PALETTE);
+    if (index < 0 || !w32_gdi[index].pixels) return 0xFFFFFFFFu;
+    int r = (int)(color & 0xFF), g = (int)((color >> 8) & 0xFF);
+    int b = (int)((color >> 16) & 0xFF);
+    int best = 0, best_dist = 1 << 30;
+    for (int k = 0; k < w32_gdi[index].width; ++k) {
+        w32_u32 e = w32_gdi[index].pixels[k];
+        int dr = r - (int)(e & 0xFF);
+        int dg = g - (int)((e >> 8) & 0xFF);
+        int db = b - (int)((e >> 16) & 0xFF);
+        int dist = dr * dr + dg * dg + db * db;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = k;
+        }
+    }
+    return (w32_u32)best;
+}
+static W32_API w32_u32 w32_GetPaletteEntries(void* palette,
+                                             w32_u32 start,
+                                             w32_u32 count,
+                                             void* entries) {
+    int index = w32_gdi_index(palette, W32_GDI_PALETTE);
+    if (index < 0 || !w32_gdi[index].pixels) return 0;
+    if (!entries) return (w32_u32)w32_gdi[index].width;
+    unsigned char* dst = (unsigned char*)entries;
+    w32_u32 done = 0;
+    for (w32_u32 k = 0; k < count && start + k < (w32_u32)w32_gdi[index].width;
+         ++k) {
+        w32_u32 e = w32_gdi[index].pixels[start + k];
+        dst[k * 4] = (unsigned char)(e & 0xFF);
+        dst[k * 4 + 1] = (unsigned char)((e >> 8) & 0xFF);
+        dst[k * 4 + 2] = (unsigned char)((e >> 16) & 0xFF);
+        dst[k * 4 + 3] = 0;
+        ++done;
+    }
+    return done;
+}
+
+// Coordinate transforms. Window/viewport orgs shift drawing for
+// real (w32_dc_effective_origin); extents are the shared state
+// LPtoDP/DPtoLP already use (win32_notepad.h globals are not
+// visible here, so the getters below are registered from there
+// instead -- see win32_symbols.h).
+static W32_API int w32_SetWindowOrgEx(void* hdc, int x, int y,
+                                      void* previous) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = dc->window_org_x;
+        p[1] = dc->window_org_y;
+    }
+    dc->window_org_x = x;
+    dc->window_org_y = y;
+    return 1;
+}
+static W32_API int w32_GetWindowOrgEx(void* hdc, void* point) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !point) return 0;
+    int* p = (int*)point;
+    p[0] = dc->window_org_x;
+    p[1] = dc->window_org_y;
+    return 1;
+}
+static W32_API int w32_SetBrushOrgEx(void* hdc, int x, int y,
+                                     void* previous) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = dc->brush_org_x;
+        p[1] = dc->brush_org_y;
+    }
+    dc->brush_org_x = x;
+    dc->brush_org_y = y;
+    return 1;
+}
+static W32_API int w32_GetBrushOrgEx(void* hdc, void* point) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !point) return 0;
+    int* p = (int*)point;
+    p[0] = dc->brush_org_x;
+    p[1] = dc->brush_org_y;
+    return 1;
+}
+static W32_API int w32_SetGraphicsMode(void* hdc, int mode) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || (mode != 1 && mode != 2)) return 0;
+    int old = dc->graphics_mode;
+    dc->graphics_mode = mode;
+    if (mode == 1) { // GM_COMPATIBLE resets the world transform
+        dc->world[0] = 1.0f; dc->world[1] = 0.0f;
+        dc->world[2] = 0.0f; dc->world[3] = 1.0f;
+        dc->world[4] = 0.0f; dc->world[5] = 0.0f;
+    }
+    return old;
+}
+static W32_API int w32_GetGraphicsMode(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    return dc ? dc->graphics_mode : 0;
+}
+struct W32Xform {
+    float eM11, eM12, eM21, eM22, eDx, eDy;
+};
+static W32_API int w32_SetWorldTransform(void* hdc,
+                                         const struct W32Xform* xform) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !xform || dc->graphics_mode != 2) return 0;
+    dc->world[0] = xform->eM11; dc->world[1] = xform->eM12;
+    dc->world[2] = xform->eM21; dc->world[3] = xform->eM22;
+    dc->world[4] = xform->eDx;  dc->world[5] = xform->eDy;
+    return 1;
+}
+static W32_API int w32_GetWorldTransform(void* hdc,
+                                         struct W32Xform* xform) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !xform) return 0;
+    xform->eM11 = dc->world[0]; xform->eM12 = dc->world[1];
+    xform->eM21 = dc->world[2]; xform->eM22 = dc->world[3];
+    xform->eDx = dc->world[4];  xform->eDy = dc->world[5];
+    return 1;
+}
+static W32_API int w32_ModifyWorldTransform(
+    void* hdc, const struct W32Xform* xform, w32_u32 mode) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || dc->graphics_mode != 2) return 0;
+    if (mode == 1) { // MWT_IDENTITY
+        dc->world[0] = 1.0f; dc->world[1] = 0.0f;
+        dc->world[2] = 0.0f; dc->world[3] = 1.0f;
+        dc->world[4] = 0.0f; dc->world[5] = 0.0f;
+        return 1;
+    }
+    if (!xform) return 0;
+    float a[6] = {dc->world[0], dc->world[1], dc->world[2],
+                  dc->world[3], dc->world[4], dc->world[5]};
+    float b[6] = {xform->eM11, xform->eM12, xform->eM21,
+                  xform->eM22, xform->eDx, xform->eDy};
+    // MWT_LEFTMULTIPLY (2): new = b * a; MWT_RIGHTMULTIPLY (3):
+    // new = a * b. Matrix form [m11 m12; m21 m22] + translation,
+    // point transformed as x' = x*m11 + y*m21 + dx.
+    float* first = mode == 2 ? b : a;
+    float* second = mode == 2 ? a : b;
+    if (mode != 2 && mode != 3) return 0;
+    dc->world[0] = first[0] * second[0] + first[1] * second[2];
+    dc->world[1] = first[0] * second[1] + first[1] * second[3];
+    dc->world[2] = first[2] * second[0] + first[3] * second[2];
+    dc->world[3] = first[2] * second[1] + first[3] * second[3];
+    dc->world[4] = first[4] * second[0] + first[5] * second[2] +
+                   second[4];
+    dc->world[5] = first[4] * second[1] + first[5] * second[3] +
+                   second[5];
+    return 1;
+}
+static W32_API int w32_CombineTransform(struct W32Xform* out,
+                                        const struct W32Xform* a,
+                                        const struct W32Xform* b) {
+    if (!out || !a || !b) return 0;
+    struct W32Xform r;
+    r.eM11 = a->eM11 * b->eM11 + a->eM12 * b->eM21;
+    r.eM12 = a->eM11 * b->eM12 + a->eM12 * b->eM22;
+    r.eM21 = a->eM21 * b->eM11 + a->eM22 * b->eM21;
+    r.eM22 = a->eM21 * b->eM12 + a->eM22 * b->eM22;
+    r.eDx = a->eDx * b->eM11 + a->eDy * b->eM21 + b->eDx;
+    r.eDy = a->eDx * b->eM12 + a->eDy * b->eM22 + b->eDy;
+    *out = r;
+    return 1;
+}
+static W32_API int w32_SetMiterLimit(void* hdc, float limit,
+                                     float* old) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || limit < 1.0f) return 0;
+    if (old) *old = 10.0f;
+    (void)limit; // joins are square in this rasteriser
+    return 1;
+}
+static W32_API int w32_GetMiterLimit(void* hdc, float* limit) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !limit) return 0;
+    *limit = 10.0f;
     return 1;
 }

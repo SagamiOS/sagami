@@ -1,9 +1,10 @@
 # Win32 test programs
 
-Thirty-one small Win32 programs that exercise the SagamiOS Win32
+Thirty-nine small Win32 programs that exercise the SagamiOS Win32
 runtime one feature at a time. Each is a real PE32+ `.exe` built
 the same way as `../sample.c` (clang + lld-link, no Windows SDK),
-and each also runs on Windows.
+and most also run on Windows (the DXGI/D3D11 test is the
+SagamiOS-specific exception noted below).
 
 ```sh
 ./build-tests.sh            # .exe files go to ${TMPDIR:-/tmp}/sagami-win32-tests
@@ -55,6 +56,7 @@ window closes:
 | `shell_test.c` | Shell / COM | CoInitializeEx apartment rules, CoCreateInstance (registered + unregistered), IShellFolder vtable, known folders, PIDL round-trip, SHGetFileInfoW, registry, path helpers, honest ShellExecuteExW failure |
 | `explorer_api_test.c` | Explorer API | Module handles, system info, heap, interlocked/SRW/InitOnce/FLS, wide file APIs, file mapping, window enumeration, scroll info, DIB sections, clip regions, ImageList |
 | `gui_gdi_com_test.c` | GUI + GDI + COM | CoInitializeEx -> CoCreateInstance(IShellFolder) -> SHGetKnownFolderPath -> window/menu/BUTTON -> WM_TIMER -> BM_CLICK (WM_COMMAND) -> WM_PAINT GDI shapes with GetPixel read-back; every stage must pass |
+| `dxgi_d3d11_test.c` | DXGI / D3D11 / DComp + GDI | Factory/adapter/output enumeration, software D3D11 device, composition swap chain, clear + CPU triangle read back through a staging texture, Present, DirectComposition commit, hatch/arc/palette/org GDI checks; structured-buffer support and DirectWrite must honestly report unsupported |
 
 Notes:
 
@@ -89,3 +91,9 @@ Notes:
   need beyond `../win32.h`, plus the shared window/loop helpers.
   `menu_test.h` holds the helpers shared by the `menu_*.c` tests
   (status line, self-check bookkeeping, menu queries).
+
+- **DXGI/D3D11**: this test verifies the SagamiOS software DX
+  device. Its shader blobs are only magic-validated by this
+  runtime (there is no DXBC execution), so it is not a portable
+  Windows shader test; the pixel read-back checks the CPU
+  vertex-buffer rasteriser and swap-chain presentation instead.

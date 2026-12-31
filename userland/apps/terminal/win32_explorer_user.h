@@ -161,6 +161,8 @@ static W32_API int w32_GetClassInfoExA(void* instance, const char* name,
     info->size = sizeof(*info);
     info->style = cls->style;
     info->proc = cls->proc;
+    info->cls_extra = cls->cls_extra;
+    info->wnd_extra = cls->wnd_extra;
     info->icon = cls->icon;
     info->cursor = cls->cursor;
     info->bg_brush = cls->bg_brush;
@@ -189,7 +191,19 @@ static W32_API w32_i64 w32_GetClassLongPtrA(void* hwnd, int index) {
     if (!win) return 0;
     struct W32Class* cls = w32_find_class(win->class_name);
     if (!cls) return 0;
+    if (index >= 0) {
+        if (index + 8 > 64 || index + 8 > cls->cls_extra) {
+            w32_last_error = 87;
+            return 0;
+        }
+        w32_i64 value = 0;
+        for (int i = 0; i < 8; ++i)
+            value |= (w32_i64)cls->extra[index + i] << (i * 8);
+        return value;
+    }
     switch (index) {
+    case -20: return cls->cls_extra;                         // GCL_CBCLSEXTRA
+    case -18: return cls->wnd_extra;                         // GCL_CBWNDEXTRA
     case -26: return (w32_i64)cls->style;                    // GCL_STYLE
     case -24: return (w32_i64)(unsigned long)cls->proc;      // GCLP_WNDPROC
     case -14: return (w32_i64)(unsigned long)cls->icon;      // GCLP_HICON
@@ -205,6 +219,16 @@ static W32_API w32_i64 w32_SetClassLongPtrA(void* hwnd, int index,
     struct W32Class* cls = w32_find_class(win->class_name);
     if (!cls) return 0;
     w32_i64 old = w32_GetClassLongPtrA(hwnd, index);
+    if (index >= 0) {
+        if (index + 8 > 64 || index + 8 > cls->cls_extra) {
+            w32_last_error = 87;
+            return 0;
+        }
+        for (int i = 0; i < 8; ++i)
+            cls->extra[index + i] =
+                (unsigned char)((value >> (i * 8)) & 0xFF);
+        return old;
+    }
     switch (index) {
     case -26: cls->style = (w32_u32)value; break;
     case -24: cls->proc = (void*)(unsigned long)value; break;
@@ -250,6 +274,10 @@ static w32_u32 w32_register_message(const char* name) {
     }
     int index = w32_registered_count++;
     w32_copy_str(w32_registered_names[index], 64, name);
+    print("win32 trace: RegisterWindowMessage ");
+    print(name);
+    print(" id="); w32_trace_hex32((w32_u32)(0xC000 + index));
+    print("\n");
     return (w32_u32)(0xC000 + index);
 }
 static W32_API w32_u32 w32_RegisterWindowMessageA(const char* name) {
@@ -293,6 +321,11 @@ static W32_API int w32_PostThreadMessageA(w32_u32 thread_id,
         w32_last_error = 1444; // ERROR_INVALID_THREAD_ID
         return 0;
     }
+    { static int n; if (n++ < 60) {
+        print("win32 trace: PostThreadMessage msg=");
+        w32_trace_hex32(message);
+        print(" wparam="); w32_trace_hex32((w32_u32)wparam);
+        print("\n"); } }
     // Thread messages have no window; deliver to the active
     // top-level so GetMessage sees them in order.
     w32_post(w32_top_index, message, wparam, lparam);
@@ -524,6 +557,110 @@ static W32_API int w32_ScrollWindowEx(void* hwnd, int dx, int dy,
     w32_invalidate(index);
     if (update_rect) w32_GetClientRect(hwnd, update_rect);
     return 1; // SIMPLEREGION
+}
+
+static W32_API int w32_ScrollWindow(void* hwnd, int dx, int dy,
+                                    const struct W32Rect* scroll,
+                                    const struct W32Rect* clip) {
+    return w32_ScrollWindowEx(hwnd, dx, dy, scroll, clip, (void*)0,
+                              (struct W32Rect*)0, 0);
+}
+// Z-order neighbours. Sibling lists are sorted back-to-front, so
+// the top window is the last shown entry and GW_HWNDNEXT walks
+// toward the back, as in Windows.
+static W32_API void* w32_GetTopWindow(void* hwnd) {
+    int parent = -1;
+    if (hwnd) {
+        parent = w32_index_of(hwnd);
+        if (!w32_win(parent)) return (void*)0;
+    }
+    int list[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(parent, list);
+    for (int i = count - 1; i >= 0; --i) {
+        struct W32Window* win = w32_win(list[i]);
+        // w32_window_shown is top-level-only; GetTopWindow also
+        // answers for a parent's children.
+        if (win && win->visible && !win->minimized)
+            return w32_hwnd_of(list[i]);
+    }
+    return (void*)0;
+}
+static W32_API void* w32_GetWindow(void* hwnd, w32_u32 command);
+static W32_API void* w32_GetNextWindow(void* hwnd, w32_u32 command) {
+    // GetNextWindow takes GW_HWNDNEXT/GW_HWNDPREV only.
+    if (command != 2 && command != 3) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    return w32_GetWindow(hwnd, command);
+}
+// CharUpper/CharLower take either a string pointer or a single
+// character in the low word (high word zero).
+static W32_API char* w32_CharUpperA(char* text) {
+    unsigned long v = (unsigned long)text;
+    if (v < 0x10000ul) {
+        if (v >= 'a' && v <= 'z') v -= 32;
+        return (char*)v;
+    }
+    for (int i = 0; text[i]; ++i)
+        if (text[i] >= 'a' && text[i] <= 'z') text[i] -= 32;
+    return text;
+}
+static W32_API char* w32_CharLowerA(char* text) {
+    unsigned long v = (unsigned long)text;
+    if (v < 0x10000ul) {
+        if (v >= 'A' && v <= 'Z') v += 32;
+        return (char*)v;
+    }
+    for (int i = 0; text[i]; ++i)
+        if (text[i] >= 'A' && text[i] <= 'Z') text[i] += 32;
+    return text;
+}
+static W32_API int w32_SetDlgItemInt(void* parent, int id,
+                                     w32_u32 value, int is_signed) {
+    void* item = w32_GetDlgItem(parent, id);
+    if (!item) return 0;
+    char buf[16];
+    int pos = 0;
+    unsigned int v = value;
+    if (is_signed && (int)value < 0) {
+        buf[pos++] = '-';
+        v = (unsigned int)(-(int)value);
+    }
+    char digits[12];
+    int n = 0;
+    if (v == 0) digits[n++] = '0';
+    while (v) {
+        digits[n++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (n) buf[pos++] = digits[--n];
+    buf[pos] = '\0';
+    return w32_SetWindowTextA(item, buf);
+}
+static W32_API w32_u32 w32_GetDlgItemInt(void* parent, int id,
+                                         int* translated,
+                                         int is_signed) {
+    if (translated) *translated = 0;
+    void* item = w32_GetDlgItem(parent, id);
+    if (!item) return 0;
+    char buf[64];
+    if (!w32_GetWindowTextA(item, buf, (int)sizeof(buf))) return 0;
+    int i = 0;
+    while (buf[i] == ' ' || buf[i] == '\t') ++i;
+    int negative = 0;
+    if (is_signed && (buf[i] == '-' || buf[i] == '+')) {
+        negative = buf[i] == '-';
+        ++i;
+    }
+    if (buf[i] < '0' || buf[i] > '9') return 0;
+    unsigned int v = 0;
+    while (buf[i] >= '0' && buf[i] <= '9') {
+        v = v * 10 + (unsigned int)(buf[i] - '0');
+        ++i;
+    }
+    if (translated) *translated = 1;
+    return negative ? (w32_u32)(-(int)v) : v;
 }
 
 // ---- resources (honest absence) ---------------------------------------
@@ -1434,46 +1571,53 @@ static W32_API w32_u32 w32_GetBkColor(void* hdc) {
     if (!dc) return 0xFFFFFFFFu; // CLR_INVALID
     return dc->bk_color;
 }
-struct W32ViewportOrg {
-    int used;
-    int x, y;
-};
-static struct W32ViewportOrg w32_viewport_orgs[W32_MAX_DC]
-    __attribute__((used));
 W32_SHELL_HELPER int w32_dc_slot(void* hdc) {
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return -1;
     return (int)(dc - w32_dcs);
 }
+// Viewport/window orgs live on the DC (win32_gdi.h) and shift
+// drawing through w32_dc_effective_origin.
 static W32_API int w32_SetViewportOrgEx(void* hdc, int x, int y,
                                         void* previous) {
-    int slot = w32_dc_slot(hdc);
-    if (slot < 0) return 0;
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
     if (previous) {
         int* p = (int*)previous;
-        p[0] = w32_viewport_orgs[slot].x;
-        p[1] = w32_viewport_orgs[slot].y;
+        p[0] = dc->viewport_org_x;
+        p[1] = dc->viewport_org_y;
     }
-    w32_viewport_orgs[slot].used = 1;
-    w32_viewport_orgs[slot].x = x;
-    w32_viewport_orgs[slot].y = y;
+    dc->viewport_org_x = x;
+    dc->viewport_org_y = y;
     return 1;
 }
 static W32_API int w32_GetViewportOrgEx(void* hdc, void* point) {
-    int slot = w32_dc_slot(hdc);
-    if (slot < 0 || !point) return 0;
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !point) return 0;
     int* p = (int*)point;
-    p[0] = w32_viewport_orgs[slot].x;
-    p[1] = w32_viewport_orgs[slot].y;
+    p[0] = dc->viewport_org_x;
+    p[1] = dc->viewport_org_y;
     return 1;
+}
+static W32_API int w32_OffsetViewportOrgEx(void* hdc, int dx, int dy,
+                                           void* previous) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    return w32_SetViewportOrgEx(hdc, dc->viewport_org_x + dx,
+                                dc->viewport_org_y + dy, previous);
 }
 static W32_API int w32_OffsetWindowOrgEx(void* hdc, int dx, int dy,
                                          void* previous) {
-    int slot = w32_dc_slot(hdc);
-    if (slot < 0) return 0;
-    return w32_SetViewportOrgEx(hdc, w32_viewport_orgs[slot].x + dx,
-                                w32_viewport_orgs[slot].y + dy,
-                                previous);
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = dc->window_org_x;
+        p[1] = dc->window_org_y;
+    }
+    dc->window_org_x += dx;
+    dc->window_org_y += dy;
+    return 1;
 }
 
 static void w32_explorer_user_reset(void) {
@@ -1485,10 +1629,5 @@ static void w32_explorer_user_reset(void) {
     }
     for (int i = 0; i < 16; ++i) w32_hooks[i].used = 0;
     for (int i = 0; i < 4; ++i) w32_defer_positions[i].used = 0;
-    for (int i = 0; i < W32_MAX_DC; ++i) {
-        w32_viewport_orgs[i].used = 0;
-        w32_viewport_orgs[i].x = 0;
-        w32_viewport_orgs[i].y = 0;
-    }
     w32_message_extra_info = 0;
 }

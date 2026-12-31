@@ -2754,11 +2754,227 @@ W32_SHELL_API int w32_Shell_NotifyIconA(w32_u32 message, void* data) {
     w32_last_error = 120;
     return 0;
 }
+// ---- appbars and the shell window ---------------------------------
+// A program that wants to dock at a screen edge (a taskbar is
+// the usual case) registers an appbar with ABM_NEW, asks where
+// it may sit with ABM_QUERYPOS, and commits with ABM_SETPOS;
+// the work area then excludes the strip it occupies. That is
+// generic shell behaviour, implemented here for any window.
+struct W32AppBar {
+    int used;
+    int window_index;
+    w32_u32 callback_message;
+    w32_u32 edge; // ABE_LEFT 0, ABE_TOP 1, ABE_RIGHT 2, ABE_BOTTOM 3
+    int left, top, right, bottom;
+    int autohide;
+};
+#define W32_MAX_APPBARS 8
+static struct W32AppBar w32_appbars[W32_MAX_APPBARS];
+static int w32_shell_window_index = -1;
+static int w32_shell_hook_windows[8];
+
+static struct W32AppBar* w32_appbar_of(int window_index) {
+    for (int i = 0; i < W32_MAX_APPBARS; ++i)
+        if (w32_appbars[i].used &&
+            w32_appbars[i].window_index == window_index)
+            return &w32_appbars[i];
+    return (struct W32AppBar*)0;
+}
+// Screen rect minus every registered appbar strip.
+static void w32_appbar_work_area(int* left, int* top, int* right,
+                                 int* bottom) {
+    w32_probe_screen();
+    *left = 0;
+    *top = 0;
+    *right = w32_screen_w;
+    *bottom = w32_screen_h;
+    for (int i = 0; i < W32_MAX_APPBARS; ++i) {
+        struct W32AppBar* bar = &w32_appbars[i];
+        if (!bar->used || bar->autohide) continue;
+        if (bar->edge == 0 && bar->right > *left) *left = bar->right;
+        if (bar->edge == 1 && bar->bottom > *top) *top = bar->bottom;
+        if (bar->edge == 2 && bar->left < *right) *right = bar->left;
+        if (bar->edge == 3 && bar->top < *bottom) *bottom = bar->top;
+    }
+}
+// Adjust a proposed appbar rect to its edge, stacking inside
+// appbars already docked on that edge.
+static void w32_appbar_query_pos(struct W32AppBar* self, w32_u32 edge,
+                                 int* left, int* top, int* right,
+                                 int* bottom) {
+    w32_probe_screen();
+    int thickness_x = *right - *left;
+    int thickness_y = *bottom - *top;
+    if (thickness_x <= 0) thickness_x = 40;
+    if (thickness_y <= 0) thickness_y = 40;
+    int inset = 0;
+    for (int i = 0; i < W32_MAX_APPBARS; ++i) {
+        struct W32AppBar* bar = &w32_appbars[i];
+        if (!bar->used || bar == self || bar->edge != edge ||
+            bar->autohide)
+            continue;
+        inset += (edge == 0 || edge == 2) ? bar->right - bar->left
+                                          : bar->bottom - bar->top;
+    }
+    switch (edge) {
+    case 0: // ABE_LEFT
+        *left = inset;
+        *right = inset + thickness_x;
+        *top = 0;
+        *bottom = w32_screen_h;
+        break;
+    case 1: // ABE_TOP
+        *top = inset;
+        *bottom = inset + thickness_y;
+        *left = 0;
+        *right = w32_screen_w;
+        break;
+    case 2: // ABE_RIGHT
+        *right = w32_screen_w - inset;
+        *left = *right - thickness_x;
+        *top = 0;
+        *bottom = w32_screen_h;
+        break;
+    default: // ABE_BOTTOM
+        *bottom = w32_screen_h - inset;
+        *top = *bottom - thickness_y;
+        *left = 0;
+        *right = w32_screen_w;
+        break;
+    }
+}
 W32_SHELL_API unsigned long w32_SHAppBarMessage(w32_u32 message,
                                                 void* data) {
-    (void)message; (void)data;
-    w32_last_error = 120; // no taskbar/appbar yet
-    return 0;
+    // APPBARDATA (x64): cbSize, hWnd, uCallbackMessage, uEdge,
+    // rc, lParam.
+    struct W32AppBarData {
+        w32_u32 size;
+        w32_u32 pad;
+        void* hwnd;
+        w32_u32 callback_message;
+        w32_u32 edge;
+        int left, top, right, bottom;
+        w32_i64 param;
+    };
+    struct W32AppBarData* bar_data = (struct W32AppBarData*)data;
+    print("win32 trace: SHAppBarMessage msg=");
+    print_uint(message);
+    if (bar_data) {
+        print(" edge="); print_uint(bar_data->edge);
+        print(" rc=");
+        w32_trace_int(bar_data->left); print(",");
+        w32_trace_int(bar_data->top); print("-");
+        w32_trace_int(bar_data->right); print(",");
+        w32_trace_int(bar_data->bottom);
+    }
+    print("\n");
+    if (!bar_data || bar_data->size < 40) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    int index = w32_index_of(bar_data->hwnd);
+    struct W32AppBar* bar = index >= 0 ? w32_appbar_of(index)
+                                       : (struct W32AppBar*)0;
+    switch (message) {
+    case 0: // ABM_NEW
+        if (index < 0 || !w32_win(index)) {
+            w32_last_error = 1400; // ERROR_INVALID_WINDOW_HANDLE
+            return 0;
+        }
+        if (!bar) {
+            for (int i = 0; i < W32_MAX_APPBARS; ++i)
+                if (!w32_appbars[i].used) {
+                    bar = &w32_appbars[i];
+                    break;
+                }
+            if (!bar) {
+                w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+                return 0;
+            }
+            bar->used = 1;
+            bar->window_index = index;
+            bar->autohide = 0;
+            bar->edge = bar_data->edge;
+            bar->left = bar_data->left;
+            bar->top = bar_data->top;
+            bar->right = bar_data->right;
+            bar->bottom = bar_data->bottom;
+        }
+        bar->callback_message = bar_data->callback_message;
+        return 1;
+    case 1: // ABM_REMOVE
+        if (!bar) return 0;
+        bar->used = 0;
+        return 1;
+    case 2: // ABM_QUERYPOS
+        w32_appbar_query_pos(bar, bar_data->edge, &bar_data->left,
+                             &bar_data->top, &bar_data->right,
+                             &bar_data->bottom);
+        return 1;
+    case 3: // ABM_SETPOS
+        w32_appbar_query_pos(bar, bar_data->edge, &bar_data->left,
+                             &bar_data->top, &bar_data->right,
+                             &bar_data->bottom);
+        if (bar) {
+            bar->edge = bar_data->edge;
+            bar->left = bar_data->left;
+            bar->top = bar_data->top;
+            bar->right = bar_data->right;
+            bar->bottom = bar_data->bottom;
+        }
+        return 1;
+    case 4: // ABM_GETSTATE: ABS_AUTOHIDE 1, ABS_ALWAYSONTOP 2
+        return (unsigned long)((bar && bar->autohide ? 1 : 0) | 2);
+    case 5: { // ABM_GETTASKBARPOS
+        struct W32AppBar* taskbar = (struct W32AppBar*)0;
+        for (int i = 0; i < W32_MAX_APPBARS; ++i)
+            if (w32_appbars[i].used && w32_appbars[i].edge == 3)
+                taskbar = &w32_appbars[i];
+        w32_probe_screen();
+        bar_data->edge = 3; // ABE_BOTTOM
+        if (taskbar) {
+            bar_data->left = taskbar->left;
+            bar_data->top = taskbar->top;
+            bar_data->right = taskbar->right;
+            bar_data->bottom = taskbar->bottom;
+        } else {
+            bar_data->left = 0;
+            bar_data->top = w32_screen_h - 40;
+            bar_data->right = w32_screen_w;
+            bar_data->bottom = w32_screen_h;
+        }
+        return 1;
+    }
+    case 6: // ABM_ACTIVATE
+    case 9: // ABM_WINDOWPOSCHANGED
+        return bar ? 1 : 0;
+    case 7: // ABM_GETAUTOHIDEBAR: hwnd of the autohide bar, or NULL
+        for (int i = 0; i < W32_MAX_APPBARS; ++i)
+            if (w32_appbars[i].used && w32_appbars[i].autohide &&
+                w32_appbars[i].edge == bar_data->edge)
+                return (unsigned long)(w32_appbars[i].window_index + 1);
+        return 0;
+    case 8: // ABM_SETAUTOHIDEBAR (lParam = TRUE/FALSE)
+        if (!bar) return 0;
+        bar->autohide = bar_data->param != 0;
+        return 1;
+    case 10: // ABM_SETSTATE (lParam = ABS_* state)
+        if (!bar) return 0;
+        bar->autohide = (bar_data->param & 1) != 0;
+        return 1;
+    default:
+        w32_last_error = 87;
+        return 0;
+    }
+}
+// Called from DestroyWindow: registrations die with the window.
+static void w32_shell_window_destroyed(int index) {
+    struct W32AppBar* bar = w32_appbar_of(index);
+    if (bar) bar->used = 0;
+    if (w32_shell_window_index == index) w32_shell_window_index = -1;
+    for (int i = 0; i < 8; ++i)
+        if (w32_shell_hook_windows[i] == index)
+            w32_shell_hook_windows[i] = -1;
 }
 W32_SHELL_API w32_u32 w32_ExtractIconExW(const unsigned short* file,
                                          int index, void** large,
@@ -4591,16 +4807,48 @@ W32_SHELL_API void w32_InitCommonControls(void) {
     // Registers the common-control classes above (predefined kinds).
 }
 W32_SHELL_API void* w32_GetShellWindow(void) {
-    return (void*)0; // no shell window exists yet
+    if (w32_shell_window_index < 0 ||
+        !w32_win(w32_shell_window_index))
+        return (void*)0;
+    return w32_hwnd_of(w32_shell_window_index);
+}
+W32_SHELL_API int w32_SetShellWindow(void* hwnd) {
+    int index = w32_index_of(hwnd);
+    if (hwnd && (index < 0 || !w32_win(index))) {
+        w32_last_error = 1400; // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    w32_shell_window_index = hwnd ? index : -1;
+    print("win32 trace: SetShellWindow hwnd=");
+    w32_trace_int(index + 1);
+    print("\n");
+    return 1;
 }
 W32_SHELL_API int w32_RegisterShellHookWindow(void* hwnd) {
-    (void)hwnd;
-    w32_last_error = 120;
+    int index = w32_index_of(hwnd);
+    print("win32 trace: RegisterShellHookWindow hwnd=");
+    w32_trace_int(index + 1); print("\n");
+    if (index < 0 || !w32_win(index)) {
+        w32_last_error = 1400;
+        return 0;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (w32_shell_hook_windows[i] == index) return 1;
+        if (w32_shell_hook_windows[i] < 0) {
+            w32_shell_hook_windows[i] = index;
+            return 1;
+        }
+    }
+    w32_last_error = 8;
     return 0;
 }
 W32_SHELL_API int w32_DeregisterShellHookWindow(void* hwnd) {
-    (void)hwnd;
-    w32_last_error = 120;
+    int index = w32_index_of(hwnd);
+    for (int i = 0; i < 8; ++i)
+        if (w32_shell_hook_windows[i] == index) {
+            w32_shell_hook_windows[i] = -1;
+            return 1;
+        }
     return 0;
 }
 
@@ -4636,6 +4884,9 @@ static __attribute__((used)) void w32_shell_reset(void) {
     w32_reg_seed();
     w32_explorer_server_mode = 0;
     w32_shell_dde_initialised = 0;
+    for (int i = 0; i < W32_MAX_APPBARS; ++i) w32_appbars[i].used = 0;
+    w32_shell_window_index = -1;
+    for (int i = 0; i < 8; ++i) w32_shell_hook_windows[i] = -1;
 }
 
 // ---- connection points (for the parent agent) --------------------------

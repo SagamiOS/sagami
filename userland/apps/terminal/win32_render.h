@@ -151,6 +151,12 @@ struct W32Window {
     int font_weight;
     int font_italic;
     int font_underline;
+    // cbWndExtra bytes: framework window procedures store their
+    // object pointer at offset 0 during WM_NCCREATE and read it
+    // back on every later message. Zero-initialised at creation,
+    // as on Windows. 64 bytes covers DLGWINDOWEXTRA (30) and
+    // the usual one/two-pointer classes.
+    unsigned char extra[64];
 };
 
 struct W32Class {
@@ -162,6 +168,9 @@ struct W32Class {
     void* icon;
     void* cursor;
     unsigned long menu_name; // lpszMenuName (resource id or name ptr)
+    int cls_extra;           // cbClsExtra
+    int wnd_extra;           // cbWndExtra
+    unsigned char extra[64]; // class extra bytes
 };
 
 static struct W32Window w32_windows[W32_MAX_WINDOWS];
@@ -340,6 +349,11 @@ static w32_u32 w32_last_error;
 static int w32_quit;
 static int w32_quit_code;
 static void* w32_image_base;
+static w32_u32 w32_image_size; // SizeOfImage of the running PE
+// Set by the DXGI/D3D11 layer (win32_dx.h): blits presented
+// swap-chain buffers over their windows during compositing, so a
+// repaint does not erase DirectX content.
+static void (*w32_dx_composite_hook)(void);
 static char w32_cmdline[256];
 static char w32_exe_path[128];
 
@@ -563,6 +577,33 @@ static int w32_top_ancestor(int index) {
 // Shown on the virtual desktop (not hidden, not minimized).
 static int w32_window_shown(struct W32Window* win) {
     return win && win->parent < 0 && win->visible && !win->minimized;
+}
+// A top-level window only gets the Aero caption frame when its
+// style asks for one (WS_CAPTION = WS_BORDER | WS_DLGFRAME).
+// Popup windows without it -- taskbars, tool windows, splash
+// screens, tooltips -- are client area edge to edge (plus a
+// one-pixel border when WS_BORDER / WS_DLGFRAME / an edge
+// ex-style asks for it), exactly as on Windows. Drawing a
+// caption over them both hides their content and reports a
+// client rect smaller than the window they created.
+static int w32_window_has_caption(struct W32Window* win) {
+    return win && win->parent < 0 &&
+           (win->style & 0x00C00000u) == 0x00C00000u;
+}
+static void w32_frame_insets(struct W32Window* win, int* left,
+                             int* top, int* right, int* bottom) {
+    if (w32_window_has_caption(win)) {
+        *left = *right = *bottom = W32_BORDER;
+        *top = W32_CAPTION;
+    } else if (win && win->parent < 0 &&
+               ((win->style & 0x00C00000u) != 0 ||
+                (win->ex_style & 0x00000200u) != 0 || // CLIENTEDGE
+                (win->ex_style & 0x00020000u) != 0 || // STATICEDGE
+                (win->ex_style & 0x00000100u) != 0)) { // WINDOWEDGE
+        *left = *top = *right = *bottom = 1;
+    } else {
+        *left = *top = *right = *bottom = 0;
+    }
 }
 static int w32_any_minimized(void) {
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
@@ -990,8 +1031,10 @@ static struct W32Canvas w32_frame_canvas(void) {
 // Client-area origin inside the frame for a top-level window.
 static void w32_client_origin_for(struct W32Window* win, int* ox,
                                   int* oy) {
-    *ox = win->x + W32_BORDER;
-    *oy = win->y + W32_CAPTION + w32_menu_bar_height(win);
+    int left, top, right, bottom;
+    w32_frame_insets(win, &left, &top, &right, &bottom);
+    *ox = win->x + left;
+    *oy = win->y + top + w32_menu_bar_height(win);
 }
 // Client origin of the active window (GDI's default DC origin).
 static void w32_client_origin(int* ox, int* oy) {
@@ -1004,8 +1047,10 @@ static void w32_client_origin(int* ox, int* oy) {
     }
 }
 static void w32_client_size(struct W32Window* win, int* cw, int* ch) {
-    *cw = win->w - W32_BORDER * 2;
-    *ch = win->h - W32_CAPTION - W32_BORDER - w32_menu_bar_height(win);
+    int left, top, right, bottom;
+    w32_frame_insets(win, &left, &top, &right, &bottom);
+    *cw = win->w - left - right;
+    *ch = win->h - top - bottom - w32_menu_bar_height(win);
     if (*cw < 0) *cw = 0;
     if (*ch < 0) *ch = 0;
 }
@@ -1422,7 +1467,9 @@ static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
                                   int* x, int* y, int* w, int* h) {
     int menu = w32_menu_index_of(win->menu);
     if (menu < 0) return 0;
-    int cx = win->x + W32_BORDER + 2;
+    int inset_l, inset_t, inset_r, inset_b;
+    w32_frame_insets(win, &inset_l, &inset_t, &inset_r, &inset_b);
+    int cx = win->x + inset_l + 2;
     int count = w32_menu_item_count(menu);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(menu, i);
@@ -1445,7 +1492,7 @@ static int w32_menu_bar_item_rect(struct W32Window* win, int pos,
         }
         if (i == pos) {
             *x = cx;
-            *y = win->y + W32_CAPTION;
+            *y = win->y + inset_t;
             *w = iw;
             *h = W32_MENUBAR_H;
             return 1;
@@ -1584,9 +1631,11 @@ static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
     struct W32Window* win = w32_win(index);
     if (!win || !w32_menu_bar_height(win)) return;
     int menu = w32_menu_index_of(win->menu);
-    int x0 = win->x + W32_BORDER;
-    int y0 = win->y + W32_CAPTION;
-    int w = win->w - W32_BORDER * 2;
+    int inset_l, inset_t, inset_r, inset_b;
+    w32_frame_insets(win, &inset_l, &inset_t, &inset_r, &inset_b);
+    int x0 = win->x + inset_l;
+    int y0 = win->y + inset_t;
+    int w = win->w - inset_l - inset_r;
     w32_u32 bg = w32_rgb(255, 255, 255);
     w32_menu_bg_color(menu, &bg);
     w32_fill_rect(c, x0, y0, w, W32_MENUBAR_H, bg);
@@ -2383,7 +2432,9 @@ static void w32_render_background_for(int index) {
     struct W32Window* top = w32_win(index);
     if (!top || !w32_frame_open) return;
     struct W32Canvas c = w32_window_canvas(top);
-    w32_draw_aero_frame(&c, index, index == w32_top_index);
+    int has_caption = w32_window_has_caption(top);
+    if (has_caption)
+        w32_draw_aero_frame(&c, index, index == w32_top_index);
     int ox, oy, cw, ch;
     w32_client_origin_for(top, &ox, &oy);
     w32_client_size(top, &cw, &ch);
@@ -2398,6 +2449,18 @@ static void w32_render_background_for(int index) {
             }
             break;
         }
+    }
+    if (!has_caption) {
+        // No frame: the class background covers the whole window
+        // (the program's WM_PAINT draws over it), with the
+        // one-pixel border its style asked for, if any.
+        w32_fill_rect(&c, top->x, top->y, top->w, top->h, bg);
+        int left, top_inset, right, bottom;
+        w32_frame_insets(top, &left, &top_inset, &right, &bottom);
+        if (left || top_inset || right || bottom)
+            w32_frame_rect(&c, top->x, top->y, top->w, top->h,
+                           w32_rgba(120, 130, 145, 255));
+        return;
     }
     w32_fill_rect(&c, ox, oy, cw, ch, bg);
     // Client edge.
@@ -2420,12 +2483,14 @@ static void w32_render_controls_for(int index) {
         if (win && win->visible) w32_draw_control(&c, children[i], ox, oy);
     }
     w32_draw_menu_bar(&c, index);
-    w32_draw_caption_button(&c, index, 0,
-                            (top->style & 0x00020000u) != 0);
-    w32_draw_caption_button(&c, index, 1,
-                            (top->style & 0x00010000u) != 0);
-    w32_draw_caption_button(&c, index, 2,
-                            (top->style & 0x00080000u) != 0);
+    if (w32_window_has_caption(top)) {
+        w32_draw_caption_button(&c, index, 0,
+                                (top->style & 0x00020000u) != 0);
+        w32_draw_caption_button(&c, index, 1,
+                                (top->style & 0x00010000u) != 0);
+        w32_draw_caption_button(&c, index, 2,
+                                (top->style & 0x00080000u) != 0);
+    }
     // Application caret (CreateCaret/ShowCaret), in the client
     // coordinates of its window, blinking like the EDIT caret.
     if (w32_caret_window >= 0 && w32_caret_shown > 0 &&
