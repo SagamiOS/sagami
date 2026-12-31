@@ -219,6 +219,15 @@ static int w32_control_kind_of(const char* class_name) {
     if (w32_streq_ci(class_name, "RebarWindow32")) return W32_CTRL_REBAR;
     if (w32_streq_ci(class_name, "tooltips_class32"))
         return W32_CTRL_TOOLTIP;
+    if (w32_streq_ci(class_name, "SysPager")) return W32_CTRL_PAGER;
+    if (w32_streq_ci(class_name, "msctls_updown32"))
+        return W32_CTRL_SCROLLBAR;
+    if (w32_streq_ci(class_name, "SysDateTimePick32") ||
+        w32_streq_ci(class_name, "SysMonthCal32") ||
+        w32_streq_ci(class_name, "SysIPAddress32") ||
+        w32_streq_ci(class_name, "SysLink") ||
+        w32_streq_ci(class_name, "ComboBoxEx32"))
+        return W32_CTRL_STATIC;
     return W32_CTRL_NONE;
 }
 static struct W32Class* w32_find_class(const char* name) {

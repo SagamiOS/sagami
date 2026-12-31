@@ -102,6 +102,7 @@ enum W32ControlKind {
     W32_CTRL_TOOLBAR,
     W32_CTRL_REBAR,
     W32_CTRL_TOOLTIP,
+    W32_CTRL_PAGER,
 };
 
 struct W32Window {
