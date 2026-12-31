@@ -64,6 +64,7 @@ struct W32WinuiObject {
     char class_name[96];
     // Qualifier map storage (IMap<String,String>) and language list.
     int entry_count;
+    char path[256]; // StorageFolder path / async result path
     char entry_keys[16][48];
     char entry_values[16][96];
 };
@@ -127,6 +128,51 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
             is_interop == 1 ? w32_winui_desktop_interop_vtable
                             : w32_winui_interop_vtable;
         *out = interop;
+        return W32_S_OK;
+    }
+    // IAsyncInfo {00000036-0000-0000-C000-000000000046} is a
+    // separate interface from IAsyncOperation<T>: its vtable
+    // slots (Id/Status/ErrorCode/Cancel/Close) overlap the
+    // operation's own (Completed/GetResults), so it needs its
+    // own object.
+    static const unsigned char async_info_iid[16] = {
+        0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+    int is_async_info = 1;
+    for (int i = 0; i < 16; ++i)
+        if (g[i] != async_info_iid[i]) is_async_info = 0;
+    if (is_async_info &&
+        (streq(object->class_name,
+               "Windows.Foundation.IAsyncOperation<StorageFolder>") ||
+         streq(object->class_name,
+               "Windows.Foundation.IAsyncOperation<StorageFile>") ||
+         streq(object->class_name,
+               "Windows.Foundation.IAsyncOperation<String>") ||
+         streq(object->class_name,
+               "Windows.Foundation.IAsyncAction"))) {
+        void* info = w32_winui_create_object(
+            "Windows.Foundation.IAsyncInfo", 0);
+        if (!info) return W32_E_OUTOFMEMORY;
+        w32_copy_str(((struct W32WinuiObject*)info)->path,
+                     sizeof(((struct W32WinuiObject*)info)->path),
+                     object->path);
+        *out = info;
+        return W32_S_OK;
+    }
+    // IJsonValue is a separate interface from IJsonObject with
+    // overlapping slots (ValueType/GetString/GetNumber/...).
+    static const unsigned char json_value_iid[16] = {
+        0x25, 0xA7, 0xD9, 0xC9, 0x6B, 0x78, 0x13, 0x51,
+        0xB4, 0xB7, 0x9B, 0x61, 0x76, 0x4C, 0x22, 0x0B};
+    int is_json_value = 1;
+    for (int i = 0; i < 16; ++i)
+        if (g[i] != json_value_iid[i]) is_json_value = 0;
+    if (is_json_value &&
+        streq(object->class_name, "Windows.Data.Json.JsonObject")) {
+        void* value = w32_winui_create_object(
+            "Windows.Data.Json.IJsonValue", 0);
+        if (!value) return W32_E_OUTOFMEMORY;
+        *out = value;
         return W32_S_OK;
     }
     ++object->ref_count;
@@ -202,6 +248,25 @@ static const char* w32_winui_ui_settings =
     "Windows.UI.ViewManagement.UISettings";
 static const char* w32_winui_speech_preferences =
     "Windows.Media.Speech.UserSpeechPreferences";
+static const char* w32_winui_storage_folder =
+    "Windows.Storage.StorageFolder";
+static const char* w32_winui_async_folder =
+    "Windows.Foundation.IAsyncOperation<StorageFolder>";
+static const char* w32_winui_async_info =
+    "Windows.Foundation.IAsyncInfo";
+static const char* w32_winui_storage_file =
+    "Windows.Storage.StorageFile";
+static const char* w32_winui_async_file =
+    "Windows.Foundation.IAsyncOperation<StorageFile>";
+static const char* w32_winui_file_io = "Windows.Storage.FileIO";
+static const char* w32_winui_async_string =
+    "Windows.Foundation.IAsyncOperation<String>";
+static const char* w32_winui_async_action =
+    "Windows.Foundation.IAsyncAction";
+static const char* w32_winui_json_object =
+    "Windows.Data.Json.JsonObject";
+static const char* w32_winui_json_value =
+    "Windows.Data.Json.IJsonValue";
 W32_WINUI_HELPER int w32_winui_is(struct W32WinuiObject* o,
                                   const char* name) {
     return streq(o->class_name, name);
@@ -281,6 +346,41 @@ W32_WINUI_HELPER int w32_winui_is_composition(
            w32_winui_is(object, w32_winui_graphics_device) ||
            w32_winui_is(object, w32_winui_surface);
 }
+// IStorageFolder async item operations (CreateFileAsync /
+// CreateFolderAsync / GetFileAsync / GetFolderAsync /
+// GetItemAsync): resolve the name under the folder path and
+// hand back an already-completed operation. The item itself is
+// materialised by GetResults; existence in the VFS is not
+// checked yet (documented partial).
+W32_WINUI_HELPER w32_hresult w32_winui_folder_async(
+    struct W32WinuiObject* folder, int slot, void* a, void* b,
+    void* c) {
+    void** out = (void**)((slot == 7 || slot == 9) ? c : b);
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    int want_file = slot == 6 || slot == 7 || slot == 10 ||
+                    slot == 12;
+    struct W32WinuiObject* op = (struct W32WinuiObject*)
+        w32_winui_create_object(
+            want_file ? w32_winui_async_file
+                      : w32_winui_async_folder,
+            0);
+    if (!op) return W32_E_OUTOFMEMORY;
+    char name[128];
+    w32_winui_hstring_to_char(a, name, sizeof(name));
+    int at = 0;
+    for (; folder->path[at] && at < 200; ++at)
+        op->path[at] = folder->path[at];
+    op->path[at] = '\\';
+    ++at;
+    for (int i = 0; name[i] && at < 255; ++i) op->path[at++] = name[i];
+    op->path[at] = 0;
+    print("win32 trace: StorageFolder async slot=");
+    print_uint((unsigned int)slot);
+    print(" name="); print(name); print("\n");
+    *out = op;
+    return W32_S_OK;
+}
 W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
                                                  void* b, void* c,
                                                  void* d) {
@@ -292,6 +392,98 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
     // class it creates; checking the class name first would
     // answer an instance method on the factory and hand back a
     // NULL/garbage instance with S_OK.
+    if (object->is_factory &&
+        w32_winui_is(object, w32_winui_storage_folder)) {
+        // IStorageFolderStatics::GetFolderFromPathAsync(path, op**)
+        // StorageFolder has no default constructor, so a factory
+        // for it only serves the statics interface. The folder is
+        // resolved against the runtime VFS paths the Win32 layer
+        // already maps (C:\\... -> /tmp/...); the operation is
+        // already completed, which the cooperative model allows.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        struct W32WinuiObject* op = (struct W32WinuiObject*)
+            w32_winui_create_object(w32_winui_async_folder, 0);
+        if (!op) return W32_E_OUTOFMEMORY;
+        w32_winui_hstring_to_char(a, op->path, sizeof(op->path));
+        print("win32 trace: StorageFolder::GetFolderFromPathAsync path=");
+        print(op->path); print("\n");
+        *(void**)b = op;
+        return W32_S_OK;
+    }
+    if (object->is_factory &&
+        w32_winui_is(object, w32_winui_file_io)) {
+        // IFileIOStatics::ReadTextAsync(file, op**). The file is
+        // not in this runtime's VFS yet; GetResults answers an
+        // empty JSON object for .json paths, empty otherwise
+        // (documented partial, existence not modelled).
+        if (!b) return W32_E_POINTER;
+        struct W32WinuiObject* file = (struct W32WinuiObject*)a;
+        struct W32WinuiObject* op = (struct W32WinuiObject*)
+            w32_winui_create_object(w32_winui_async_string, 0);
+        if (!op) return W32_E_OUTOFMEMORY;
+        if (file >= w32_winui_objects &&
+            file < w32_winui_objects + 64)
+            w32_copy_str(op->path, sizeof(op->path), file->path);
+        print("win32 trace: FileIO::ReadTextAsync path=");
+        print(op->path); print("\n");
+        *(void**)b = op;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_info)) {
+        // IAsyncInfo::get_Id
+        if (!out) return W32_E_POINTER;
+        *(w32_u32*)out = 1;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder) ||
+        w32_winui_is(object, w32_winui_async_file) ||
+        w32_winui_is(object, w32_winui_async_string) ||
+        w32_winui_is(object, w32_winui_async_action)) {
+        // IAsyncOperation::put_Completed(handler): already
+        // completed, so invoke now with (operation, Completed).
+        if (a) {
+            typedef w32_hresult (*completed_fn)(void*, void*,
+                                                w32_u32);
+            void** handler_vtable = *(void***)a;
+            if (handler_vtable && handler_vtable[3])
+                ((completed_fn)handler_vtable[3])(a, self, 1);
+        }
+        return W32_S_OK;
+    }
+    if (object->is_factory &&
+        w32_winui_is(object, w32_winui_json_object)) {
+        // IJsonObjectStatics::Parse(input, result**): only the
+        // empty object is modelled (the runtime's own FileIO
+        // answer); other input is accepted as an empty object
+        // too, documented partial.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = w32_winui_create_object(w32_winui_json_object,
+                                             0);
+        return *(void**)b ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        // IJsonValue::get_ValueType -> Object (5)
+        if (!out) return W32_E_POINTER;
+        *(w32_u32*)out = 5;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        // IJsonObject::GetNamedValue(name, value**): empty object
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu; // E_BOUNDS
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder)) {
+        // IStorageFolder::CreateFileAsync(name, op**)
+        return w32_winui_folder_async(object, 6, a, b, c);
+    }
+    if (w32_winui_is(object, w32_winui_storage_file)) {
+        // IStorageFile::OpenAsync(accessMode, op**) is slot 6 in
+        // the file's own interface; not modelled yet.
+        print("win32: WinRT unimplemented StorageFile slot 6\n");
+        return W32_E_NOTIMPL;
+    }
     if (object->is_factory) {
         // IActivationFactory::ActivateInstance(instance)
         if (!out) return W32_E_POINTER;
@@ -476,6 +668,46 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self, void* a,
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(7, a, b);
     void** out = (void**)a;
+    if (w32_winui_is(object, w32_winui_async_info)) {
+        // IAsyncInfo::get_Status -> Completed (1). The folder
+        // path is resolved against the runtime VFS mapping; the
+        // operation completes synchronously in this model.
+        if (!out) return W32_E_POINTER;
+        *(w32_u32*)out = 1;
+        print("win32 trace: IAsyncInfo::get_Status -> Completed\n");
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder) ||
+        w32_winui_is(object, w32_winui_async_file) ||
+        w32_winui_is(object, w32_winui_async_string) ||
+        w32_winui_is(object, w32_winui_async_action)) {
+        // IAsyncOperation::get_Completed -> no handler stored
+        if (!out) return W32_E_POINTER;
+        *out = (void*)0;
+        return W32_S_OK;
+    }
+    if (object->is_factory &&
+        w32_winui_is(object, w32_winui_json_object)) {
+        // IJsonObjectStatics::TryParse(input, result**, success*)
+        if (!b || !c) return W32_E_POINTER;
+        *(void**)b = w32_winui_create_object(w32_winui_json_object,
+                                             0);
+        *(unsigned char*)c = *(void**)b != (void*)0;
+        return *(void**)b ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!out) return W32_E_POINTER;
+        return w32_winui_char_to_hstring("{}", out);
+    }
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        // IJsonObject::GetNamedString(name, value*): not present
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder)) {
+        return w32_winui_folder_async(object, 7, a, b, c);
+    }
     if (w32_winui_is(object, w32_winui_composition_target)) {
         // ICompositionTarget::put_Root(visual): accepted; no
         // composition rendering yet (documented partial).
@@ -544,6 +776,71 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
     print("win32: WinRT slot 8 class="); print(object->class_name); print("\n");
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(8, a, b);
+    if (w32_winui_is(object, w32_winui_async_info)) {
+        // IAsyncInfo::get_ErrorCode -> S_OK
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 0;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder)) {
+        // IAsyncOperation<StorageFolder>::GetResults(folder**)
+        if (!a) return W32_E_POINTER;
+        struct W32WinuiObject* folder = (struct W32WinuiObject*)
+            w32_winui_create_object(w32_winui_storage_folder, 0);
+        if (!folder) return W32_E_OUTOFMEMORY;
+        w32_copy_str(folder->path, sizeof(folder->path),
+                     object->path);
+        print("win32 trace: IAsyncOperation::GetResults folder\n");
+        *(void**)a = folder;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!a) return W32_E_POINTER;
+        *(double*)a = 0.0; // IJsonValue::GetNumber
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder)) {
+        return w32_winui_folder_async(object, 8, a, b, c);
+    }
+    if (w32_winui_is(object, w32_winui_async_string)) {
+        // IAsyncOperation<String>::GetResults(hstring*)
+        if (!a) return W32_E_POINTER;
+        int json = 0;
+        for (int i = 0; object->path[i]; ++i)
+            if (object->path[i] == '.' &&
+                object->path[i + 1] == 'j')
+                json = 1;
+        return w32_winui_char_to_hstring(json ? "{}" : "",
+                                         (void**)a);
+    }
+    if (w32_winui_is(object, w32_winui_async_action)) {
+        return W32_S_OK; // IAsyncAction::GetResults
+    }
+    if (object->is_factory &&
+        w32_winui_is(object, w32_winui_file_io)) {
+        // IFileIOStatics::WriteTextAsync(file, contents, op**):
+        // writes are not persisted yet (documented partial).
+        if (!c) return W32_E_POINTER;
+        *(void**)c = w32_winui_create_object(w32_winui_async_action,
+                                             0);
+        return *(void**)c ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_async_file)) {
+        // IAsyncOperation<StorageFile>::GetResults(file**)
+        if (!a) return W32_E_POINTER;
+        struct W32WinuiObject* file = (struct W32WinuiObject*)
+            w32_winui_create_object(w32_winui_storage_file, 0);
+        if (!file) return W32_E_OUTOFMEMORY;
+        w32_copy_str(file->path, sizeof(file->path), object->path);
+        print("win32 trace: IAsyncOperation::GetResults file\n");
+        *(void**)a = file;
+        return W32_S_OK;
+    }
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)b);
     if (w32_winui_is_composition(object) ||
@@ -597,12 +894,38 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
     print("win32: WinRT slot 9 class="); print(object->class_name); print("\n");
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(9, a, b);
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!a) return W32_E_POINTER;
+        *(double*)a = 0.0; return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!a) return W32_E_POINTER;
+        *(unsigned char*)a = 0; return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!a) return W32_E_POINTER;
+        *(void**)a = w32_winui_create_object(w32_winui_json_object, 0); return *(void**)a ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_json_value)) {
+        if (!a) return W32_E_POINTER;
+        *(void**)a = (void*)0; return (w32_hresult)0x8000000Bu;
+    }
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu; // not present
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder))
+        return w32_winui_folder_async(object, 9, a, b, c);
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)a);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
         return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_info)) {
+        return W32_S_OK; // IAsyncInfo::Cancel (already completed)
     }
     if (w32_winui_is(object, w32_winui_resource_context)) {
         // IResourceContext::Clone(context)
@@ -645,12 +968,22 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_10_impl(void* self, void* a,
     print("win32: WinRT slot 10 class="); print(object->class_name); print("\n");
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(10, a, b);
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu; // not present
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder))
+        return w32_winui_folder_async(object, 10, a, b, c);
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)c);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
         return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_info)) {
+        return W32_S_OK; // IAsyncInfo::Close
     }
     if (w32_winui_is(object, w32_winui_extension_factory)) {
         // IExtensionFactory slot 10, as Explorer calls it for the
@@ -705,10 +1038,22 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
     print("win32: WinRT slot 11 class="); print(object->class_name); print("\n");
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(11, a, b);
+    if (w32_winui_is(object, w32_winui_json_object)) {
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu; // not present
+    }
+    if (w32_winui_is(object, w32_winui_storage_folder))
+        return w32_winui_folder_async(object, 11, a, b, c);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
         return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder) ||
+        w32_winui_is(object, w32_winui_async_info)) {
+        print("win32: WinRT unimplemented interface slot 11\n");
+        return W32_E_NOTIMPL;
     }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
         // IMap::Remove(key)
@@ -740,10 +1085,17 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_12_impl(void* self, void* a,
     print("win32: WinRT slot 12 class="); print(object->class_name); print("\n");
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(12, a, b);
+    if (w32_winui_is(object, w32_winui_storage_folder))
+        return w32_winui_folder_async(object, 12, a, b, c);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
         return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder) ||
+        w32_winui_is(object, w32_winui_async_info)) {
+        print("win32: WinRT unimplemented interface slot 12\n");
+        return W32_E_NOTIMPL;
     }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
         object->entry_count = 0; // IMap::Clear
@@ -770,6 +1122,11 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
         return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_async_folder) ||
+        w32_winui_is(object, w32_winui_async_info)) {
+        print("win32: WinRT unimplemented interface slot 13\n");
+        return W32_E_NOTIMPL;
     }
     if (w32_winui_is(object, w32_winui_resource_map)) {
         // TryGetValue(resource, candidate): null candidate, S_OK.
@@ -945,6 +1302,7 @@ W32_WINUI_HELPER void* w32_winui_create_object(const char* class_name,
         object->ref_count = 1;
         object->is_factory = is_factory;
         object->entry_count = 0;
+        object->path[0] = 0;
         w32_copy_str(object->class_name, 96, class_name);
         return object;
     }
@@ -1018,6 +1376,9 @@ W32_WINUI_API w32_hresult w32_winui_RoGetActivationFactory(
         w32_winui_class_is(class_id, w32_winui_extension_factory) ||
         w32_winui_class_is(class_id, w32_winui_ui_settings) ||
         w32_winui_class_is(class_id, w32_winui_speech_preferences) ||
+        w32_winui_class_is(class_id, w32_winui_storage_folder) ||
+        w32_winui_class_is(class_id, w32_winui_file_io) ||
+        w32_winui_class_is(class_id, w32_winui_json_object) ||
         w32_winui_class_is(class_id, w32_winui_resource_context)) {
         const char* name =
             w32_winui_class_is(class_id, w32_winui_resource_manager)
@@ -1032,9 +1393,21 @@ W32_WINUI_API w32_hresult w32_winui_RoGetActivationFactory(
                                   ? w32_winui_ui_settings
                                   : w32_winui_class_is(
                                             class_id,
-                                            w32_winui_speech_preferences)
-                                        ? w32_winui_speech_preferences
-                                        : w32_winui_resource_context;
+                                            w32_winui_storage_folder)
+                                        ? w32_winui_storage_folder
+                                        : w32_winui_class_is(
+                                              class_id,
+                                              w32_winui_file_io)
+                                              ? w32_winui_file_io
+                                              : w32_winui_class_is(
+                                                    class_id,
+                                                    w32_winui_json_object)
+                                                    ? w32_winui_json_object
+                                                    : w32_winui_class_is(
+                                              class_id,
+                                              w32_winui_speech_preferences)
+                                              ? w32_winui_speech_preferences
+                                              : w32_winui_resource_context;
         *factory = w32_winui_create_object(name, 1);
         return *factory ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
