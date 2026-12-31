@@ -1037,3 +1037,64 @@ Next step: find why the tray `WM_CREATE` handler returns -1
 after registering the `Start` class, then tray sizing,
 appbar registration, `ShowWindow` and painting; only after
 that, the folder-window path.
+
+
+## Shell GUI rendering: tray WM_CREATE progresses past Start
+
+Three further stop causes in the tray `WM_CREATE` path were
+found and fixed generically:
+
+1. `oleacc!GetRoleTextW` now follows the oleacc string-id model
+   (`1100 + (int)role` into oleaccrc). Shell code asks for role
+   -829, string id 271, "Start", as the Start button's
+   accessible name; returning 0 there made Start creation fail
+   with `E_FAIL`, which propagated as `WM_CREATE` returning -1.
+   Standard role names were also corrected to the oleaccrc
+   wording, the NULL-buffer length no longer counts the
+   terminator, and the call is traced.
+2. comctl32 subclass functions are resolvable by ordinal
+   (#410 SetWindowSubclass, #411 GetWindowSubclass, #412
+   RemoveWindowSubclass, #413 DefSubclassProc) and now keep a
+   real subclass chain: the most recent subclass runs first and
+   `DefSubclassProc` walks to the next entry and finally to the
+   base window/control procedure, instead of replacing the
+   window procedure outright.
+3. `CLSID_CAccPropServices` / `IAccPropServices` (oleacc dynamic
+   annotation) is implemented as a real annotation store
+   (identity string + MSAAPROPID -> VARIANT or IAccPropServer),
+   with the full 18-slot vtable including the SetHwndProp /
+   SetHmenuProp families and identity-string compose/decompose.
+   Class atoms are also honoured everywhere a class name is
+   accepted (`CreateWindowExA/W`, `FindWindowA/W`,
+   `FindWindowExA/W`, `UnregisterClassA/W`, `GetClassInfoExA/W`),
+   and `GetClassWord(GCW_ATOM)` returns the registered atom.
+
+With that, in QEMU the genuine Explorer tray `WM_CREATE`
+creates, in order: the `Start` child (title "Start"), a
+`TrayButton`, a `TrayDummySearchControl`, and inside the tray
+button a `Static`, a `Button`, a `ToolbarWindow32` and a
+`DynamicContent1` search-highlights window, annotating the
+latter through `IAccPropServices::SetHwndProp`. It then faults
+on a null dereference (RIP RVA `0x14341A`, `cr2=0`) in a
+destructor-like path after `DynamicContent1` creation, before
+the tray is sized, shown or painted. The kernel exception log
+now also dumps registers and the user stack so return addresses
+name the caller chain.
+
+Verification status (QEMU, genuine Windows 10 Explorer):
+
+1. Explorer load: PASS
+2. Shell thread runs: PASS
+3. `WM_CREATE` runs: PASS (tray and children)
+4. `Shell_TrayWnd` created: PASS (still `0,0 0x0`, hidden)
+5. `Shell_TrayWnd` shown: FAIL (not reached)
+6. Tray `WM_PAINT`: FAIL (not reached)
+7. Taskbar drawn on screen: FAIL (screenshot shows only the
+   SagamiOS desktop/terminal; no Explorer taskbar)
+8. Explorer desktop: FAIL (not reached)
+9. File manager window: FAIL (not reached)
+
+Imports measure 1,111 of 1,292 implemented (181 missing).
+Next step: identify the null member dereferenced after
+`DynamicContent1` creation (which earlier call was expected to
+initialise it), then tray sizing/appbar/`ShowWindow`/paint.

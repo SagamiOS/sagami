@@ -44,7 +44,9 @@ the kernel.
   cannot be redistributed. Both fonts are SIL OFL 1.1 (see
   fonts/MPLUS1-OFL.txt and fonts/CascadiaMono-OFL.txt) and are stored
   base64-encoded in fonts/ so the repository stays text-only.
-  Glyphs cover printable ASCII; Japanese text is not rendered yet
+  Glyphs cover printable ASCII plus kana and common Japanese
+  punctuation (Noto Sans CJK JP subset); kanji glyphs are not
+  included yet and render as "?"
 - Userland ELF loading with a small shell
 - Basic virtual filesystem and device entries
 - Writable ramfs at `/tmp` (create/write/truncate/rename/unlink, lost
@@ -79,12 +81,31 @@ the kernel.
   PE loader plus user32/gdi32/kernel32 compatibility layer in the
   terminal (`win32` runs a bundled sample .exe, `win32 path.exe`
   runs one from the filesystem); the program's own window is drawn
-  with a Windows 7 Aero frame. A real Windows Notepad.exe (your
-  own licensed copy, never bundled) starts, shows its menu bar
-  and accepts typed text in QEMU; see
-  `docs/notepad-compatibility.md`. 32-bit/.NET programs and SEH
-  unwinding are not supported yet; see
-  `docs/win32-compatibility.md`
+  with a Windows 7 Aero frame. x64 SEH (including C++ exceptions
+  through `__C_specific_handler`), cooperative threads, COM
+  activation for the built-in shell classes, and a DXGI/D3D11
+  subset (device/context, swap chain, CPU rasteriser; DXBC
+  shaders are validated, not executed) are implemented. A real
+  Windows Notepad.exe (your own licensed copy, never bundled)
+  starts in QEMU with menu bar, text input, Ctrl+S/O, file
+  dialogs, clipboard, multi-line scrolling, font scaling,
+  selection and caret; see `docs/notepad-compatibility.md`
+  (301/301 imports implemented). A real Windows 10 Explorer.exe
+  (also never bundled) loads, runs its shell thread, and creates
+  the `Shell_TrayWnd` window: its `WM_CREATE` handler now runs
+  through Start/TrayButton/search-control child creation
+  (1,111 of 1,292 imports implemented), but the taskbar is not
+  yet sized, shown or painted, and the desktop icons and file
+  manager window are not reached; see
+  `docs/explorer-compatibility.md`. 32-bit/.NET programs are not
+  supported yet; see `docs/win32-compatibility.md`
+- Intel/NVIDIA GPU support is Phase 1 detection only: PCI
+  display devices are identified (Intel generation table,
+  NVIDIA Fermi-to-Blackwell ranges), BARs probed and reported
+  by the `devices` command. No modesetting, acceleration,
+  Vulkan or DirectX 9-12 on real GPUs yet, and real Intel/
+  NVIDIA hardware is unverified; display stays on the firmware
+  framebuffer or the virtual GPU
 - Linux compatibility: statically linked Linux x86-64 ELF programs
   (ET_EXEC and PIE) run under a Linux syscall personality with
   argc/argv/envp/auxv; a glibc static-PIE hello (printf/malloc/
