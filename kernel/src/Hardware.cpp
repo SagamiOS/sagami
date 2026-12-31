@@ -4,6 +4,7 @@
 #include "sagami/kernel/GpuMemory.hpp"
 #include "sagami/kernel/Hda.hpp"
 #include "sagami/kernel/IntelGpu.hpp"
+#include "sagami/kernel/IntelGpuInit.hpp"
 #include "sagami/kernel/NvidiaGpu.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Uhci.hpp"
@@ -169,6 +170,10 @@ void appendIntelGpuSummary(char* out, uint32_t& index, uint32_t capacity) {
             }
         }
         appendCapsSummary(out, index, capacity, info.capabilities);
+        appendText(out, index, capacity, " init=");
+        appendText(out, index, capacity,
+                   intelGpuInitStateName(
+                       intelGpuInitReport().state));
         appendText(out, index, capacity, "\n");
     }
 }
@@ -357,6 +362,7 @@ void initializeHardwareDevices() {
     initializeIntelGpus();
     initializeNvidiaGpus();
     initializeGpuMemory();
+    initializeIntelGpuInit();
     pciScan(scanCallback, nullptr);
     serialWrite("hardware: pci device scan complete\n");
 }

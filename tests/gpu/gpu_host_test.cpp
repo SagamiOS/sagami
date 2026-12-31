@@ -7,6 +7,7 @@
 
 #include "sagami/kernel/GpuInfo.hpp"
 #include "sagami/kernel/GpuMemory.hpp"
+#include "sagami/kernel/IntelGpuInit.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,10 @@ namespace sagami::kernel {
 uint32_t pciReadConfig32(uint8_t, uint8_t, uint8_t, uint8_t) {
     return 0xFFFFFFFFu;
 }
+// IntelGpuInit.cpp queries the detected-GPU table; the host
+// test drives the pure precondition evaluator directly.
+uint32_t intelGpuCount() { return 0; }
+bool intelGpuAt(uint32_t, IntelGpuInfo&) { return false; }
 } // namespace sagami::kernel
 
 static int g_failures = 0;
@@ -160,10 +165,75 @@ static void testPoolsUnavailable() {
     CHECK(!gpuMemoryPoolAvailable(GpuMemoryPoolKind::DeviceLocal));
 }
 
+static IntelGpuInfo makeHd620() {
+    static const IntelGpuModel model {
+        0x5916, IntelGpuGeneration::Gen9,
+        IntelGpuFormFactor::Integrated, "HD Graphics 620",
+        "Kaby Lake"};
+    IntelGpuInfo info {};
+    info.pci.vendor_id = 0x8086;
+    info.pci.device_id = 0x5916;
+    info.pci.class_code = 0x03;
+    info.model = &model;
+    info.command = 0x0006; // memory decode + bus master
+    info.bar_present[0] = true;
+    info.bars[0].is64 = true;
+    info.bars[0].base = 0xE0000000ull;
+    info.bars[0].size = 16ull * 1024 * 1024;
+    info.bars[0].size_known = true;
+    info.capabilities.pm_present = true;
+    info.capabilities.pm_power_state = 0;
+    return info;
+}
+
+static void testIntelInitPreconditions() {
+    IntelGpuInfo info = makeHd620();
+    IntelGpuInitReport report = intelGpuEvaluateInit(info, false);
+    CHECK(report.state == IntelGpuInitState::ReadyToProbe);
+    CHECK(report.blockers == kIntelBlockerNone);
+    CHECK(report.bus_master);
+    CHECK(!report.opt_in_compiled);
+
+    // A neighbouring Gen9 part is not silently accepted.
+    info.pci.device_id = 0x5917;
+    report = intelGpuEvaluateInit(info, true);
+    CHECK(report.state == IntelGpuInitState::UnsupportedDevice);
+
+    info = makeHd620();
+    info.command = 0x0004; // memory decode off
+    report = intelGpuEvaluateInit(info, true);
+    CHECK(report.state == IntelGpuInitState::Blocked);
+    CHECK((report.blockers & kIntelBlockerMemoryDecodeOff) != 0);
+
+    info = makeHd620();
+    info.bars[0].base = 0x800000000ull; // above 4 GiB, in map
+    report = intelGpuEvaluateInit(info, true);
+    CHECK(report.state == IntelGpuInitState::ReadyToProbe);
+    info.bars[0].base = 64ull * 1024 * 1024 * 1024; // at limit
+    report = intelGpuEvaluateInit(info, true);
+    CHECK((report.blockers & kIntelBlockerBar0Range) != 0);
+
+    info = makeHd620();
+    info.bars[0].size = 2ull * 1024 * 1024;
+    report = intelGpuEvaluateInit(info, true);
+    CHECK((report.blockers & kIntelBlockerBar0Size) != 0);
+
+    info = makeHd620();
+    info.capabilities.pm_power_state = 3; // D3hot
+    report = intelGpuEvaluateInit(info, true);
+    CHECK((report.blockers & kIntelBlockerPowerState) != 0);
+
+    info = makeHd620();
+    info.bar_present[0] = false;
+    report = intelGpuEvaluateInit(info, true);
+    CHECK((report.blockers & kIntelBlockerBar0Missing) != 0);
+}
+
 int main() {
     testCapabilities();
     testAllocator();
     testPoolsUnavailable();
+    testIntelInitPreconditions();
     std::printf("gpu host tests: %d checks, %d failures\n",
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

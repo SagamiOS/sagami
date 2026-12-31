@@ -99,6 +99,14 @@ endif
 ifeq ($(SAGAMI_RUN_INIT_ELF),1)
 CXXFLAGS += -DSAGAMI_RUN_INIT_ELF=1
 endif
+# Opt-in, read-only Intel HD Graphics 620 (8086:5916) MMIO probe.
+# Default off: real-hardware MMIO reads stay disabled until a
+# builder explicitly asks for them. Toggling this needs a clean
+# rebuild (make clean) because flag changes are not tracked.
+SAGAMI_INTEL_GPU_MMIO_PROBE ?= 0
+ifeq ($(SAGAMI_INTEL_GPU_MMIO_PROBE),1)
+CXXFLAGS += -DSAGAMI_INTEL_GPU_MMIO_PROBE=1
+endif
 
 KERNEL_ASM_SOURCES := \
 	kernel/arch/x86/boot.S \
@@ -190,6 +198,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Storage/Fat32.cpp \
 	kernel/drivers/Video/Bga.cpp \
 	kernel/drivers/Video/IntelGpu.cpp \
+	kernel/drivers/Video/IntelGpuInit.cpp \
 	kernel/drivers/Usb/Uhci.cpp \
 	kernel/drivers/Usb/UsbCore.cpp \
 	kernel/drivers/Usb/UsbHid.cpp \
@@ -247,6 +256,7 @@ test-host-gpu:
 		tests/gpu/gpu_host_test.cpp \
 		kernel/src/GpuInfo.cpp \
 		kernel/src/GpuMemory.cpp \
+		kernel/drivers/Video/IntelGpuInit.cpp \
 		-o build/tests/gpu_host_test
 	./build/tests/gpu_host_test
 

@@ -1,6 +1,7 @@
 #include "sagami/kernel/InitProcess.hpp"
 
 #include "sagami/kernel/ElfLoader.hpp"
+#include "sagami/kernel/IntelGpuInit.hpp"
 #include "sagami/kernel/Interrupt.hpp"
 #include "sagami/kernel/Paging.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
@@ -197,6 +198,11 @@ void runEmbeddedInitProcess() {
 
     initializePaging();
     serialWrite("init: paging enabled\n");
+    // The opt-in Intel GPU MMIO probe is deferred to here: GPU
+    // detection runs before paging, when a BAR above the boot
+    // identity map would fault if read. No-op unless the probe
+    // was compiled in and preconditions passed.
+    intelGpuProbeMmioAfterPaging();
 
     g_init_process = UserProcess{};
     g_init_process.linux_personality = image.linux_personality;
