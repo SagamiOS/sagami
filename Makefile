@@ -161,6 +161,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/UserModeTest.cpp \
 	kernel/src/UserProcess.cpp \
 	kernel/src/Vfs.cpp \
+	kernel/src/WindowManager.cpp \
 	kernel/src/VgaText.cpp \
 	kernel/src/VideoDriver.cpp \
 	kernel/src/main.cpp \

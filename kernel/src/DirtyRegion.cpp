@@ -59,6 +59,20 @@ void DirtyRegion::add(Rect rect) {
     if (rect.width <= 0 || rect.height <= 0) {
         return;
     }
+    // Coalesce with any overlapping or touching rect instead of
+    // repainting the same pixels twice.
+    for (uint32_t i = 0; i < count; ++i) {
+        const Rect other = rects[i];
+        const bool touches =
+            rect.x <= other.x + other.width &&
+            other.x <= rect.x + rect.width &&
+            rect.y <= other.y + other.height &&
+            other.y <= rect.y + rect.height;
+        if (touches) {
+            rects[i] = unionRect(other, rect);
+            return;
+        }
+    }
     if (count < max_rects) {
         rects[count++] = rect;
         return;

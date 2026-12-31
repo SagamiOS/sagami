@@ -24,6 +24,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/VmwareGuest.hpp"
 #include "sagami/kernel/Vfs.hpp"
+#include "sagami/kernel/WindowManager.hpp"
 
 namespace sagami::kernel {
 namespace {
@@ -343,7 +344,12 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
             displayed_cursor_rect = new_cursor_rect;
             last_render_tick = tick;
             dirty_region.clear();
-        } else if (drag_commit_requested || ((dirty && !moving_window && !selecting_region) && tick != last_render_tick)) {
+        } else if (drag_commit_requested || ((dirty && !moving_window && !selecting_region) &&
+                                              wm::frameDue(tick, last_render_tick, 2))) {
+            // Frame pacing: scene presents at most every 2 ticks
+            // (60 Hz at the 120 Hz timer). No hardware VSync signal
+            // exists on GOP, so this is pacing, not true VSync.
+            // Drag/cursor paths above are not paced.
             const Rect screen_rect {0, 0, static_cast<int32_t>(framebuffer.width()), static_cast<int32_t>(framebuffer.height())};
             if (drag_commit_requested || dirty_region.empty()) {
                 dirty_region.addFullScreen();

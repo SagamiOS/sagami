@@ -33,6 +33,9 @@ struct WindowModel {
     bool snapped = false;
     bool opening = false;
     bool closing = false;
+    bool topmost = false;  // always-on-top band (WindowManager)
+    bool modal = false;    // blocks activation of other windows
+    uint8_t opacity = 255; // compositor alpha for the frame
     uint8_t opening_progress = 255;
 };
 

@@ -1,5 +1,6 @@
 #include "sagami/kernel/File.hpp"
 #include "sagami/kernel/DesktopInternal.hpp"
+#include "sagami/kernel/WindowManager.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
@@ -50,12 +51,11 @@ void Desktop::resize(uint32_t screen_width, uint32_t screen_height) {
             windows_[i].frame = {0, 28, static_cast<int32_t>(screen_width_), static_cast<int32_t>(screen_height_) - 28};
             continue;
         }
-        if (windows_[i].frame.x + windows_[i].frame.width > static_cast<int32_t>(screen_width_)) {
-            windows_[i].frame.x = maxInt(0, static_cast<int32_t>(screen_width_) - windows_[i].frame.width);
-        }
-        if (windows_[i].frame.y + windows_[i].frame.height > static_cast<int32_t>(screen_height_)) {
-            windows_[i].frame.y = maxInt(28, static_cast<int32_t>(screen_height_) - windows_[i].frame.height);
-        }
+        // Resolution / monitor change: keep every frame reachable
+        // inside the work area (top bar .. taskbar).
+        windows_[i].frame = wm::clampFrameToWorkArea(
+            windows_[i].frame, screen_width_, screen_height_, 28,
+            kTaskbarHeight);
     }
 
     context_menu_open_ = false;

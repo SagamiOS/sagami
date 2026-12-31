@@ -6,6 +6,7 @@
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Rtc.hpp"
+#include "sagami/kernel/WindowManager.hpp"
 
 
 namespace sagami::kernel {
@@ -133,6 +134,23 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
         return;
     }
 
+    // Soft shadow (layered translucent rects approximating blur)
+    // under every window; deeper for the focused window.
+    if (!rendered_window.maximized) {
+        wm::ShadowLayer layers[4] {};
+        const uint32_t layer_count = wm::shadowLayers(
+            rendered_window.focused, rendered_window.opacity, layers, 4);
+        for (uint32_t i = 0; i < layer_count; ++i) {
+            const Rect shadow {
+                rendered_window.frame.x + layers[i].offset_x - layers[i].spread,
+                rendered_window.frame.y + layers[i].offset_y - layers[i].spread,
+                rendered_window.frame.width + layers[i].spread * 2,
+                rendered_window.frame.height + layers[i].spread * 2,
+            };
+            framebuffer.blendRect(shadow, {0, 0, 0, 255}, layers[i].alpha);
+        }
+    }
+
     int32_t hover_button = -1;
     if (rendered_window.focused) {
         for (int32_t index = 0; index < 3; ++index) {
@@ -145,11 +163,11 @@ void Desktop::drawWindowContent(Framebuffer& framebuffer, const WindowModel& win
         }
     }
     if (theme_ == AppTheme::Light) {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {200, 208, 220, 255}, {250, 251, 253, 255}, {255, 255, 255, 255}, {32, 41, 56, 255}, 255, hover_button);
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {200, 208, 220, 255}, {250, 251, 253, 255}, {255, 255, 255, 255}, {32, 41, 56, 255}, rendered_window.opacity, hover_button);
     } else if (theme_ == AppTheme::Blue) {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {84, 139, 214, 255}, {34, 92, 170, 255}, {5, 12, 24, 255}, {238, 246, 255, 255}, 255, hover_button);
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {84, 139, 214, 255}, {34, 92, 170, 255}, {5, 12, 24, 255}, {238, 246, 255, 255}, rendered_window.opacity, hover_button);
     } else {
-        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {82, 88, 104, 255}, {44, 48, 58, 255}, {10, 12, 16, 255}, {236, 239, 244, 255}, 255, hover_button);
+        framebuffer.drawWindow(rendered_window.frame, rendered_window.title, iconForWindowKind(rendered_window.kind), rendered_window.focused, rendered_window.maximized, {82, 88, 104, 255}, {44, 48, 58, 255}, {10, 12, 16, 255}, {236, 239, 244, 255}, rendered_window.opacity, hover_button);
     }
 
     if (rendered_window.kind == WindowKind::Terminal) {

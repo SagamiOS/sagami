@@ -5,6 +5,7 @@
 #include "sagami/kernel/VideoDriver.hpp"
 #include "sagami/kernel/Pit.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
+#include "sagami/kernel/WindowManager.hpp"
 
 
 namespace sagami::kernel {
@@ -118,6 +119,22 @@ void Desktop::focusWindow(uint32_t index) {
     if (index >= window_count) {
         return;
     }
+    // Modal windows block activation of others (Windows behaviour);
+    // the modal window itself takes focus instead.
+    bool modal_flags[16] {};
+    bool visible_flags[16] {};
+    bool topmost_flags[16] {};
+    const uint32_t count = window_count < 16 ? window_count : 16;
+    for (uint32_t i = 0; i < count; ++i) {
+        modal_flags[i] = windows_[i].modal;
+        visible_flags[i] = windows_[i].visible && !windows_[i].minimized;
+        topmost_flags[i] = windows_[i].topmost;
+    }
+    const int32_t blocker =
+        wm::modalBlocker(modal_flags, visible_flags, count, index);
+    if (blocker >= 0) {
+        index = static_cast<uint32_t>(blocker);
+    }
 
     WindowModel selected = windows_[index];
     const bool opening = !selected.visible || selected.minimized || selected.closing;
@@ -128,13 +145,19 @@ void Desktop::focusWindow(uint32_t index) {
         windows_[i].focused = false;
     }
 
+    // Raise within its band: normal windows stay below topmost ones.
+    const uint32_t insert =
+        wm::raiseInsertionIndex(topmost_flags, count, index);
     for (uint32_t i = index; i + 1 < window_count; ++i) {
         windows_[i] = windows_[i + 1];
     }
-    windows_[window_count - 1] = selected;
-    windows_[window_count - 1].visible = true;
-    windows_[window_count - 1].minimized = false;
-    windows_[window_count - 1].focused = true;
+    for (uint32_t i = window_count - 1; i > insert; --i) {
+        windows_[i] = windows_[i - 1];
+    }
+    windows_[insert] = selected;
+    windows_[insert].visible = true;
+    windows_[insert].minimized = false;
+    windows_[insert].focused = true;
 }
 
 void Desktop::beginOpenAnimation(WindowModel& window) {
