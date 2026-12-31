@@ -196,6 +196,12 @@ static const char* w32_winui_surface =
     "Windows.UI.Composition.CompositionDrawingSurface";
 static const char* w32_winui_languages =
     "Windows.Foundation.Collections.IVectorView`1<String>";
+static const char* w32_winui_extension_factory =
+    "WindowsUdk.ApplicationModel.AppExtensions.ExtensionFactory";
+static const char* w32_winui_ui_settings =
+    "Windows.UI.ViewManagement.UISettings";
+static const char* w32_winui_speech_preferences =
+    "Windows.Media.Speech.UserSpeechPreferences";
 W32_WINUI_HELPER int w32_winui_is(struct W32WinuiObject* o,
                                   const char* name) {
     return streq(o->class_name, name);
@@ -282,6 +288,16 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 6 class="); print(object->class_name); print("\n");
     void** out = (void**)a;
+    // A factory object's slot 6 is ActivateInstance, whatever
+    // class it creates; checking the class name first would
+    // answer an instance method on the factory and hand back a
+    // NULL/garbage instance with S_OK.
+    if (object->is_factory) {
+        // IActivationFactory::ActivateInstance(instance)
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(object->class_name, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
     if (w32_winui_is(object, w32_winui_resource_manager)) {
         // IResourceManager::get_MainResourceMap
         if (!out) return W32_E_POINTER;
@@ -313,11 +329,11 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
             return (w32_hresult)0x8000000Bu; // E_BOUNDS
         return w32_winui_char_to_hstring("ja-JP", (void**)b);
     }
-    if (object->is_factory) {
-        // IActivationFactory::ActivateInstance(instance)
+    if (w32_winui_is(object, w32_winui_ui_settings)) {
+        // IUISettings::get_HandPreference (0 = right-handed)
         if (!out) return W32_E_POINTER;
-        *out = w32_winui_create_object(object->class_name, 0);
-        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+        *(w32_u32*)out = 0;
+        return W32_S_OK;
     }
     if (w32_winui_is(object, w32_winui_dq_controller)) {
         // IDispatcherQueueController::get_DispatcherQueue
@@ -366,11 +382,99 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
     print("win32: WinRT unimplemented interface slot 6\n");
     return W32_E_NOTIMPL;
 }
+
+W32_WINUI_HELPER w32_hresult w32_winui_ui_settings_slot(
+    int slot, void* a, void* b) {
+    // IUISettings / IUISettings2 / IUISettings3 layout (slot 6 is
+    // handled in slot_6_impl). Values are the runtime's real
+    // settings: 96 DPI, animations on, standard caret/mouse
+    // timings, light theme colours.
+    switch (slot) {
+    case 7: // get_CursorSize -> Size {32, 32}
+    case 8: // get_ScrollBarArrowSize -> Size {17, 17}
+    case 9: // get_ScrollBarSize -> Size {17, 17}
+    case 10: { // get_ScrollBarThumbBoxSize -> Size {17, 17}
+        if (!a) return W32_E_POINTER;
+        float size = slot == 7 ? 32.0f : 17.0f;
+        ((float*)a)[0] = size;
+        ((float*)a)[1] = size;
+        return W32_S_OK;
+    }
+    case 11: // get_MessageDuration (seconds)
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 5;
+        return W32_S_OK;
+    case 12: // get_AnimationsEnabled
+        if (!a) return W32_E_POINTER;
+        *(unsigned char*)a = 1;
+        return W32_S_OK;
+    case 13: // get_CaretBrowsingEnabled
+        if (!a) return W32_E_POINTER;
+        *(unsigned char*)a = 0;
+        return W32_S_OK;
+    case 14: // get_CaretBlinkRate (ms)
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 530;
+        return W32_S_OK;
+    case 15: // get_CaretWidth
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 1;
+        return W32_S_OK;
+    case 16: // get_DoubleClickTime (ms)
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 500;
+        return W32_S_OK;
+    case 17: // get_MouseHoverTime (ms)
+        if (!a) return W32_E_POINTER;
+        *(w32_u32*)a = 400;
+        return W32_S_OK;
+    case 18: { // get_ColorValue(UIColorType, Color*)
+        if (!b) return W32_E_POINTER;
+        w32_u32 type = (w32_u32)(unsigned long)a;
+        unsigned char* color = (unsigned char*)b; // A, R, G, B
+        color[0] = 255;
+        if (type == 0) { // Background (light theme)
+            color[1] = 240; color[2] = 240; color[3] = 240;
+        } else if (type == 1) { // Foreground
+            color[1] = 0; color[2] = 0; color[3] = 0;
+        } else { // Accent and shades
+            color[1] = 0; color[2] = 120; color[3] = 215;
+        }
+        return W32_S_OK;
+    }
+    case 19: // add_ColorValuesChanged(handler, token*)
+    case 22: // add_TextScaleFactorChanged
+    case 25: // add_AdvancedEffectsEnabledChanged
+    case 28: // add_AutoHideScrollBarsChanged
+        if (!b) return W32_E_POINTER;
+        *(w32_i64*)b = 1;
+        return W32_S_OK;
+    case 20: // remove_ColorValuesChanged(token)
+    case 23:
+    case 26:
+    case 29:
+        (void)a;
+        return W32_S_OK;
+    case 21: // get_TextScaleFactor (double)
+        if (!a) return W32_E_POINTER;
+        *(double*)a = 1.0;
+        return W32_S_OK;
+    case 24: // get_AdvancedEffectsEnabled
+    case 27: // get_AutoHideScrollBars
+        if (!a) return W32_E_POINTER;
+        *(unsigned char*)a = slot == 24 ? 1 : 0;
+        return W32_S_OK;
+    default:
+        return W32_E_NOTIMPL;
+    }
+}
 W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self, void* a,
                                                  void* b, void* c) {
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 7 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(7, a, b);
     void** out = (void**)a;
     if (w32_winui_is(object, w32_winui_composition_target)) {
         // ICompositionTarget::put_Root(visual): accepted; no
@@ -438,6 +542,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 8 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(8, a, b);
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)b);
     if (w32_winui_is_composition(object) ||
@@ -489,6 +595,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
                                                  void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 9 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(9, a, b);
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)a);
     if (w32_winui_is_composition(object) ||
@@ -535,11 +643,33 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_10_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 10 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(10, a, b);
     if (w32_winui_is(object, w32_winui_compositor))
         return w32_winui_composition_out((void**)c);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_extension_factory)) {
+        // IExtensionFactory slot 10, as Explorer calls it for the
+        // search-appearance extension: (contract name, extension
+        // class name, extension**). No app extensions are
+        // installed in this runtime, so the honest result is a
+        // NULL extension with S_OK, which Explorer's caller
+        // handles (it checks for NULL before QueryInterface).
+        char contract[96], extension_class[96];
+        w32_winui_hstring_to_char(a, contract, sizeof(contract));
+        w32_winui_hstring_to_char(b, extension_class,
+                                  sizeof(extension_class));
+        print("win32: ExtensionFactory request contract=");
+        print(contract);
+        print(" class=");
+        print(extension_class);
+        print(" -> no extension installed\n");
+        if (!c) return W32_E_POINTER;
+        *(void**)c = (void*)0;
         return W32_S_OK;
     }
     if (w32_winui_is(object, w32_winui_qualifier_map)) {
@@ -573,6 +703,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 11 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(11, a, b);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
@@ -606,6 +738,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_12_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 12 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(12, a, b);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
@@ -630,6 +764,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 13 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(13, a, b);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
@@ -656,6 +792,8 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 14 class="); print(object->class_name); print("\n");
+    if (w32_winui_is(object, w32_winui_ui_settings))
+        return w32_winui_ui_settings_slot(14, a, b);
     if (w32_winui_is_composition(object) ||
         w32_winui_is(object, w32_winui_dispatcher_queue)) {
         (void)a; (void)b; (void)c;
@@ -683,6 +821,9 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
         print("win32: WinRT slot " #n " class=");                    \
         print(object ? object->class_name : "(null)");               \
         print("\n");                                                \
+        if (object &&                                                \
+            streq(object->class_name, w32_winui_ui_settings))        \
+            return w32_winui_ui_settings_slot(n, a, b);              \
         if (object &&                                                \
             streq(object->class_name, w32_winui_compositor)) {       \
             void** out = (void**)(n == 24 ? b : a);                 \
@@ -839,13 +980,26 @@ W32_WINUI_API w32_hresult w32_winui_RoActivateInstance(void* class_id,
     if (!class_id) return W32_E_INVALIDARG;
     if (w32_winui_class_is(class_id, w32_winui_resource_manager) ||
         w32_winui_class_is(class_id, w32_winui_resource_context) ||
+        w32_winui_class_is(class_id, w32_winui_extension_factory) ||
+        w32_winui_class_is(class_id, w32_winui_ui_settings) ||
+        w32_winui_class_is(class_id, w32_winui_speech_preferences) ||
         w32_winui_class_is(class_id, w32_winui_compositor)) {
         const char* name =
             w32_winui_class_is(class_id, w32_winui_resource_manager)
                 ? w32_winui_resource_manager
                 : w32_winui_class_is(class_id, w32_winui_compositor)
                       ? w32_winui_compositor
-                      : w32_winui_resource_context;
+                      : w32_winui_class_is(
+                                class_id, w32_winui_extension_factory)
+                            ? w32_winui_extension_factory
+                            : w32_winui_class_is(
+                                      class_id, w32_winui_ui_settings)
+                                  ? w32_winui_ui_settings
+                                  : w32_winui_class_is(
+                                            class_id,
+                                            w32_winui_speech_preferences)
+                                        ? w32_winui_speech_preferences
+                                        : w32_winui_resource_context;
         *out = w32_winui_create_object(name, 0);
         return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
@@ -861,13 +1015,26 @@ W32_WINUI_API w32_hresult w32_winui_RoGetActivationFactory(
     if (!class_id) return W32_E_INVALIDARG;
     if (w32_winui_class_is(class_id, w32_winui_resource_manager) ||
         w32_winui_class_is(class_id, w32_winui_compositor) ||
+        w32_winui_class_is(class_id, w32_winui_extension_factory) ||
+        w32_winui_class_is(class_id, w32_winui_ui_settings) ||
+        w32_winui_class_is(class_id, w32_winui_speech_preferences) ||
         w32_winui_class_is(class_id, w32_winui_resource_context)) {
         const char* name =
             w32_winui_class_is(class_id, w32_winui_resource_manager)
                 ? w32_winui_resource_manager
                 : w32_winui_class_is(class_id, w32_winui_compositor)
                       ? w32_winui_compositor
-                      : w32_winui_resource_context;
+                      : w32_winui_class_is(
+                                class_id, w32_winui_extension_factory)
+                            ? w32_winui_extension_factory
+                            : w32_winui_class_is(
+                                      class_id, w32_winui_ui_settings)
+                                  ? w32_winui_ui_settings
+                                  : w32_winui_class_is(
+                                            class_id,
+                                            w32_winui_speech_preferences)
+                                        ? w32_winui_speech_preferences
+                                        : w32_winui_resource_context;
         *factory = w32_winui_create_object(name, 1);
         return *factory ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
