@@ -3821,6 +3821,25 @@ W32_SHELL_API int w32_ShellDDEInit(int enable) {
     w32_shell_dde_initialised = enable != 0;
     return 1;
 }
+// #885 RunInstallUninstallStubs (ordinal identified from published
+// tables): runs per-user install/uninstall stub commands recorded
+// in the registry. This runtime seeds no such stubs, so there is
+// genuinely nothing to run; the call is recorded for diagnostics.
+static int w32_install_stubs_runs __attribute__((used));
+W32_SHELL_API w32_hresult w32_RunInstallUninstallStubs(void* reserved) {
+    (void)reserved;
+    ++w32_install_stubs_runs;
+    return W32_S_OK;
+}
+// LsaLookupUserAccountType: no LSA account database exists here,
+// so report the account type as unknown through the documented
+// failure status instead of inventing one.
+W32_SHELL_API int w32_LsaLookupUserAccountType(void* sid,
+                                               void* account_type) {
+    (void)sid;
+    if (account_type) *(int*)account_type = 0;
+    return (int)0xC0000022; // STATUS_ACCESS_DENIED
+}
 
 
 // ---- RPCRT4 / OLE bind context -----------------------------------------
