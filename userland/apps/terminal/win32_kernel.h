@@ -739,6 +739,8 @@ static W32_API void* w32_LoadLibraryA(const char* name) {
         "oleaut32", "msvcrt", "ucrtbase", "winmm", "ws2_32",
         "shlwapi", "version", "psapi", "imm32", "uxtheme", "dwmapi",
         "bcrypt", "crypt32", "secur32", "rpcrt4", "ntdll",
+        "kernel32", "user32", "gdi32", "shcore", "winlangdb",
+        "msimg32", "combase", "kernelbase",
     };
     char base[64];
     int bi = 0;

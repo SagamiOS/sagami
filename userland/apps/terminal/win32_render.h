@@ -446,7 +446,9 @@ static void w32_copy_wstr(char* dst, int cap,
                           const unsigned short* src) {
     int out = 0;
     if (cap <= 0) return;
-    if (!src) {
+    if (!src || (unsigned long)src < 0x10000) {
+        // NULL or an atom (MAKEINTRESOURCE) where a string was
+        // expected: not a readable wide string.
         dst[0] = '\0';
         return;
     }

@@ -226,6 +226,58 @@ static W32_API int w32_GetUserDefaultGeoName(unsigned short* out, int cap) {
     return w32_copy_to_wstr(out, cap, "JP") + 1;
 }
 static W32_API w32_u32 w32_GetThreadUILanguage(void) { return 0x0411; }
+// Preferred UI languages: one ja-JP entry, double-null terminated.
+static W32_API int w32_GetUserPreferredUILanguages(
+    w32_u32 flags, w32_u32* num_languages, unsigned short* buffer,
+    w32_u32* buffer_chars) {
+    (void)flags;
+    if (!num_languages || !buffer_chars) {
+        w32_last_error = 87;
+        return 0;
+    }
+    *num_languages = 1;
+    if (!buffer) {
+        *buffer_chars = 7; // "ja-JP\0\0"
+        return 1;
+    }
+    if (*buffer_chars < 7) {
+        *buffer_chars = 7;
+        w32_last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    w32_copy_to_wstr(buffer, 7, "ja-JP");
+    buffer[5] = 0;
+    buffer[6] = 0;
+    *buffer_chars = 7;
+    return 1;
+}
+
+static W32_API int w32_LCIDToLocaleName(w32_u32 locale,
+                                        unsigned short* out, int cap,
+                                        w32_u32 flags) {
+    (void)flags;
+    const char* name = "ja-JP";
+    if ((locale & 0xFFFF) == 0x0409) name = "en-US";
+    else if ((locale & 0xFFFF) == 0x0809) name = "en-GB";
+    else if ((locale & 0xFFFF) == 0x0411) name = "ja-JP";
+    if (!out || cap <= 0) return 6;
+    return w32_copy_to_wstr(out, cap, name) + 1;
+}
+
+static W32_API w32_u32 w32_LocaleNameToLCID(const unsigned short* name,
+                                            w32_u32 flags) {
+    (void)flags;
+    if (!name || (unsigned long)name < 0x10000) return 0;
+    char narrow[32];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    if (w32_streq_ci(narrow, "ja-JP") || w32_streq_ci(narrow, "ja"))
+        return 0x0411;
+    if (w32_streq_ci(narrow, "en-US") || w32_streq_ci(narrow, "en"))
+        return 0x0409;
+    if (w32_streq_ci(narrow, "en-GB")) return 0x0809;
+    w32_last_error = 87;
+    return 0;
+}
 
 // ---- error mode / elevation / version --------------------------------
 static W32_API w32_u32 w32_SetErrorMode(w32_u32 mode) {

@@ -3378,6 +3378,30 @@ W32_ES_API w32_hresult w32_RevokeScaleChangeEvent(unsigned long cookie) {
     return W32_S_OK;
 }
 
+// ---- shcore #162: SHQueueUserWorkItem ---------------------------------
+// Identified from the published shcore ordinal list (Wine shcore.spec:
+// 162 SHQueueUserWorkItem); signature per Microsoft's SHLWAPI wrapper
+// documentation. Single-thread model: like TrySubmitThreadpoolCallback
+// the work item runs synchronously before returning TRUE, so the
+// callback's effects are real rather than queued-and-lost. Returning
+// FALSE (the old unimplemented stub) made Explorer dereference a
+// null result during startup (cr2=0x19).
+typedef w32_u32 (*W32WorkItemFn)(void*) __attribute__((ms_abi));
+W32_ES_API int w32_SHQueueUserWorkItem(W32WorkItemFn callback,
+                                       void* context, long priority,
+                                       unsigned long tag,
+                                       unsigned long* id,
+                                       const char* module,
+                                       w32_u32 flags) {
+    (void)priority; (void)tag; (void)id; (void)module; (void)flags;
+    if (!callback) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    callback(context);
+    return 1;
+}
+
 // ---- shlwapi/shcore: thread reference ---------------------------------
 // SHCreateThread cannot start a thread in this runtime (the same
 // honest failure as CreateThread); the thread-reference object

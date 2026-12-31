@@ -843,6 +843,19 @@ W32_M2_API int w32_SHRegGetValueFromHKCUHKLM(
     if (status != 0 && size && *size == 0) *size = saved_size;
     return status;
 }
+// shcore #123 SHRegGetBoolValueFromHKCUHKLM (published ordinal list):
+// HKCU first, then HKLM; missing/unreadable value yields fDefault.
+W32_M2_API int w32_SHRegGetBoolValueFromHKCUHKLM(
+    const unsigned short* sub_key, const unsigned short* value,
+    int f_default) {
+    w32_u32 data = 0;
+    w32_u32 size = sizeof(data);
+    int status = w32_SHRegGetValueFromHKCUHKLM(
+        sub_key, value, 0x10u /* RRF_RT_REG_DWORD */, (w32_u32*)0,
+        &data, &size);
+    if (status != 0) return f_default ? 1 : 0;
+    return data != 0 ? 1 : 0;
+}
 W32_M2_API void* w32_SHOpenRegStream2W(void* key,
                                        const unsigned short* sub_key,
                                        const unsigned short* value,

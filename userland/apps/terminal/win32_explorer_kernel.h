@@ -35,7 +35,7 @@ struct W32ModuleTag {
     const char* name;
     unsigned long tag;
 };
-#define W32_MODULE_IMAGE_COUNT 27
+#define W32_MODULE_IMAGE_COUNT 32
 static unsigned char
     w32_module_images[W32_MODULE_IMAGE_COUNT][512]
         __attribute__((aligned(16)));
@@ -69,6 +69,8 @@ static const struct W32ModuleTag w32_module_tags[] = {
     {"dwmapi", 0x110F},   {"bcrypt", 0x1110},  {"crypt32", 0x1111},
     {"secur32", 0x1112},  {"rpcrt4", 0x1113},  {"ntdll", 0x1114},
     {"propsys", 0x1115},  {"winspool", 0x1116}, {"urlmon", 0x1117},
+    {"shcore", 0x1118},   {"winlangdb", 0x1119}, {"msimg32", 0x111A},
+    {"combase", 0x111B},  {"kernelbase", 0x111C},
 };
 static void w32_module_base_name(const char* name, char* base, int cap) {
     const char* p = name;

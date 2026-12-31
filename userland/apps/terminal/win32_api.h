@@ -847,6 +847,15 @@ static W32_API void* w32_CreateWindowExA(w32_u32 ex_style,
                                          void* parent, void* menu,
                                          void* instance, void* param) {
     int parent_index = w32_index_of(parent);
+    // Diagnostic: which windows a program actually creates is the
+    // Explorer stopping-point evidence (serial log only).
+    print("win32: CreateWindowEx class=");
+    print(class_name && (unsigned long)class_name >= 0x10000
+              ? class_name
+              : "(atom)");
+    print(" title=");
+    print(title && (unsigned long)title >= 0x10000 ? title : "(none)");
+    print("\n");
     int index = w32_create_window(ex_style, class_name, title, style, x, y,
                                   w, h, parent_index,
                                   (w32_i64)(unsigned long)menu, instance,

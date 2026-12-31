@@ -699,6 +699,135 @@ static W32_API int w32_StretchBlt(void* dst_dc, int dx, int dy, int dw,
     }
     return 1;
 }
+// AlphaBlend / GdiAlphaBlend: BLENDFUNCTION travels by value in one
+// register (BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat).
+// AC_SRC_ALPHA (1) uses per-pixel alpha; otherwise the constant.
+static W32_API int w32_AlphaBlend(void* dst_dc, int dx, int dy,
+                                  int dw, int dh, void* src_dc,
+                                  int sx, int sy, int sw, int sh,
+                                  w32_u32 blend) {
+    struct W32DC* dst = w32_dc_of(dst_dc);
+    struct W32DC* src = w32_dc_of(src_dc);
+    if (!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+        return 0;
+    struct W32Canvas dc_canvas, sc_canvas;
+    if (!w32_dc_canvas(dst, &dc_canvas)) return 0;
+    if (!w32_dc_canvas(src, &sc_canvas)) return 0;
+    int constant_alpha = (int)((blend >> 16) & 0xFF);
+    int per_pixel = (int)((blend >> 24) & 0xFF) == 1;
+    for (int j = 0; j < dh; ++j) {
+        for (int i = 0; i < dw; ++i) {
+            int px = sx + i * sw / dw + sc_canvas.origin_x;
+            int py = sy + j * sh / dh + sc_canvas.origin_y;
+            if (px < 0 || py < 0 || px >= sc_canvas.width ||
+                py >= sc_canvas.height)
+                continue;
+            w32_u32 s = sc_canvas.pixels[py * sc_canvas.stride + px];
+            int a = per_pixel ? (int)(s >> 24) : constant_alpha;
+            if (per_pixel)
+                a = a * constant_alpha / 255;
+            int tx = dx + i + dc_canvas.origin_x;
+            int ty = dy + j + dc_canvas.origin_y;
+            if (tx < 0 || ty < 0 || tx >= dc_canvas.width ||
+                ty >= dc_canvas.height)
+                continue;
+            w32_u32 d = dc_canvas.pixels[ty * dc_canvas.stride + tx];
+            w32_u32 out = 0xFF000000u;
+            for (int shift = 0; shift < 24; shift += 8) {
+                int sv = (int)((s >> shift) & 0xFF);
+                int dv = (int)((d >> shift) & 0xFF);
+                int v = (sv * a + dv * (255 - a)) / 255;
+                out |= (w32_u32)v << shift;
+            }
+            w32_canvas_put(&dc_canvas, dx + i, dy + j, out);
+        }
+    }
+    return 1;
+}
+// GradientFill / GdiGradientFill: TRIVERTEX {LONG x, y; COLOR16
+// Red, Green, Blue, Alpha} with GRADIENT_RECT (mode 0/1) or
+// GRADIENT_TRIANGLE (mode 2) meshes.
+struct W32TriVertex {
+    int x, y;
+    unsigned short red, green, blue, alpha;
+};
+static W32_API int w32_GradientFill(void* hdc, struct W32TriVertex* vertex,
+                                    w32_u32 vertex_count, void* mesh,
+                                    w32_u32 mesh_count, w32_u32 mode) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !vertex || !mesh) return 0;
+    struct W32Canvas c;
+    if (!w32_dc_canvas(dc, &c)) return 0;
+    const w32_u32* indices = (const w32_u32*)mesh;
+    for (w32_u32 m = 0; m < mesh_count; ++m) {
+        if (mode == 2) { // triangle: barycentric over bounding box
+            w32_u32 ia = indices[m * 3], ib = indices[m * 3 + 1],
+                    ic = indices[m * 3 + 2];
+            if (ia >= vertex_count || ib >= vertex_count ||
+                ic >= vertex_count)
+                return 0;
+            struct W32TriVertex a = vertex[ia], b = vertex[ib],
+                                d = vertex[ic];
+            int min_x = a.x, max_x = a.x, min_y = a.y, max_y = a.y;
+            if (b.x < min_x) min_x = b.x;
+            if (d.x < min_x) min_x = d.x;
+            if (b.x > max_x) max_x = b.x;
+            if (d.x > max_x) max_x = d.x;
+            if (b.y < min_y) min_y = b.y;
+            if (d.y < min_y) min_y = d.y;
+            if (b.y > max_y) max_y = b.y;
+            if (d.y > max_y) max_y = d.y;
+            long area = (long)(b.x - a.x) * (d.y - a.y) -
+                        (long)(d.x - a.x) * (b.y - a.y);
+            if (area == 0) continue;
+            for (int y = min_y; y <= max_y; ++y) {
+                for (int x = min_x; x <= max_x; ++x) {
+                    long w0 = (long)(b.x - x) * (d.y - y) -
+                              (long)(d.x - x) * (b.y - y);
+                    long w1 = (long)(d.x - x) * (a.y - y) -
+                              (long)(a.x - x) * (d.y - y);
+                    long w2 = area - w0 - w1;
+                    if ((area > 0 && (w0 < 0 || w1 < 0 || w2 < 0)) ||
+                        (area < 0 && (w0 > 0 || w1 > 0 || w2 > 0)))
+                        continue;
+                    int r = (int)((w0 * (a.red >> 8) +
+                                   w1 * (b.red >> 8) +
+                                   w2 * (d.red >> 8)) / area);
+                    int g = (int)((w0 * (a.green >> 8) +
+                                   w1 * (b.green >> 8) +
+                                   w2 * (d.green >> 8)) / area);
+                    int bl = (int)((w0 * (a.blue >> 8) +
+                                    w1 * (b.blue >> 8) +
+                                    w2 * (d.blue >> 8)) / area);
+                    w32_canvas_put(&c, x, y,
+                                   0xFF000000u | ((w32_u32)r << 16) |
+                                       ((w32_u32)g << 8) | (w32_u32)bl);
+                }
+            }
+        } else { // rect: horizontal (0) or vertical (1) gradient
+            w32_u32 ia = indices[m * 2], ib = indices[m * 2 + 1];
+            if (ia >= vertex_count || ib >= vertex_count) return 0;
+            struct W32TriVertex a = vertex[ia], b = vertex[ib];
+            int span = mode == 1 ? b.y - a.y : b.x - a.x;
+            if (span <= 0) span = 1;
+            for (int y = a.y; y < b.y; ++y) {
+                for (int x = a.x; x < b.x; ++x) {
+                    int t = mode == 1 ? y - a.y : x - a.x;
+                    int r = ((a.red >> 8) * (span - t) +
+                             (b.red >> 8) * t) / span;
+                    int g = ((a.green >> 8) * (span - t) +
+                             (b.green >> 8) * t) / span;
+                    int bl = ((a.blue >> 8) * (span - t) +
+                              (b.blue >> 8) * t) / span;
+                    w32_canvas_put(&c, x, y,
+                                   0xFF000000u | ((w32_u32)r << 16) |
+                                       ((w32_u32)g << 8) | (w32_u32)bl);
+                }
+            }
+        }
+    }
+    return 1;
+}
 static W32_API w32_u32 w32_SetPixel(void* hdc, int x, int y, w32_u32 color) {
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0xFFFFFFFFu;

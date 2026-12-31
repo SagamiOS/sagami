@@ -2641,19 +2641,64 @@ static W32_API int w32_RtlPublishWnfStateData(void* name, void* type,
     (void)scope;
     return W32_STATUS_NOT_SUPPORTED;
 }
-static W32_API int w32_RtlQueryWnfStateData(void* stamp, void* name,
-                                            void* type,
-                                            const void* scope,
-                                            void* buffer,
-                                            w32_u32* buffer_size) {
-    (void)stamp;
+// Real signature (5 args, callback form):
+// RtlQueryWnfStateData(PWNF_CHANGE_STAMP, WNF_STATE_NAME,
+//   PWNF_USER_CALLBACK, PVOID context, PWNF_TYPE_ID).
+// The previous 6-arg form wrote through a garbage 6th argument and
+// page-faulted Explorer (cr2 in its .rdata).
+static W32_API int w32_RtlQueryWnfStateData(w32_u32* stamp,
+                                            w32_u64 name,
+                                            void* callback,
+                                            void* context,
+                                            void* type) {
     (void)name;
+    (void)callback;
+    (void)context;
     (void)type;
-    (void)scope;
-    (void)buffer;
-    if (buffer_size) *buffer_size = 0;
+    if (stamp) *stamp = 0;
     return W32_STATUS_NOT_SUPPORTED;
 }
+// NtQuerySystemInformation for the classes with a real backing
+// here; anything else is STATUS_NOT_SUPPORTED, never fake success.
+static W32_API int w32_NtQuerySystemInformation(w32_u32 info_class,
+                                                void* buffer,
+                                                w32_u32 length,
+                                                w32_u32* return_length) {
+    unsigned char* out = (unsigned char*)buffer;
+    w32_u32 needed = 0;
+    if (info_class == 0) needed = 64;       // SystemBasicInformation
+    else if (info_class == 3) needed = 48;  // SystemTimeOfDayInformation
+    else if (info_class == 5) needed = 256; // SystemProcessInformation
+    else return W32_STATUS_NOT_SUPPORTED;
+    if (return_length) *return_length = needed;
+    if (!buffer || length < needed)
+        return (int)0xC0000004; // STATUS_INFO_LENGTH_MISMATCH
+    for (w32_u32 i = 0; i < needed; ++i) out[i] = 0;
+    if (info_class == 0) {
+        // Reserved, TimerResolution, PageSize, NumberOfPhysicalPages,
+        // LowestPhysicalPageNumber, HighestPhysicalPageNumber,
+        // AllocationGranularity, MinimumUserModeAddress,
+        // MaximumUserModeAddress, ActiveProcessorsAffinityMask,
+        // NumberOfProcessors.
+        *(w32_u32*)(out + 4) = 156250;      // 15.625ms in 100ns
+        *(w32_u32*)(out + 8) = 4096;
+        *(w32_u32*)(out + 12) = 262144;     // 1 GiB of pages
+        *(w32_u32*)(out + 20) = 262143;
+        *(w32_u32*)(out + 24) = 65536;
+        *(void**)(out + 32) = (void*)0x10000;
+        *(void**)(out + 40) = (void*)0x7FFFFFFFFFFFull;
+        *(w32_u64*)(out + 48) = 1;
+        out[56] = 1; // NumberOfProcessors
+    } else if (info_class == 5) {
+        // One process entry, NextEntryOffset = 0 (end of list).
+        *(w32_u32*)(out + 4) = 1;           // NumberOfThreads
+        *(w32_u64*)(out + 80) = 4;          // UniqueProcessId-ish slot
+    }
+    return 0; // STATUS_SUCCESS
+}
+// WinLangdb: the ja-JP profile this runtime reports already exists;
+// ensuring it is a no-op success.
+static W32_API int w32_EnsureLanguageProfileExists(void) { return 0; }
 static W32_API int w32_RtlSubscribeWnfStateChangeNotification(
     void** subscription, w32_u64 name, w32_u32 stamp, void* callback,
     void* context, void* type, w32_u32 group, w32_u32 reserved) {
