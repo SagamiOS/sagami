@@ -1420,3 +1420,55 @@ Tests (QEMU): `band_site_test` (including new aggregation
 checks), `tray_window_test`, `shell_test` and genuine
 Notepad PASS (exit code 0). All 41 Win32 test PEs build.
 Genuine Explorer reaches the message-loop wait, no exception.
+
+## Taskbar strip visible pass
+
+The tray paint was in fact reaching the Win32 frame (the
+1024x32 tray strip is fully opaque in the composite, and
+Start/search/TrayButton/ReBar/TrayNotify children all receive
+WM_PAINT), but it was not visible on screen: the desktop
+client window was clamped to the full screen height, so the
+frame's bottom strip sat under the SagamiOS taskbar, and the
+window did not follow later frame growth. The client window
+now fits the usable desktop area between the top bar and the
+taskbar and resizes when the submitted frame size changes.
+With that, the genuine Explorer taskbar strip is visible in
+the QEMU screenshot: a light band with the search box outline
+and the tray-notify segment. This is Explorer's own window
+tree painting through WM_PAINT, not a substitute taskbar.
+
+Supporting generic fixes from the same pass:
+`MsgWaitForMultipleObjects` honours QS_PAINT (synthesising
+WM_PAINT and reporting input available, so a shell waiting in
+MsgWait gets its first paint), child invalidation propagates
+to the top ancestor the pump watches, `RedrawWindow`
+RDW_UPDATENOW delivers WM_PAINT immediately (including first
+paint) and RDW_ALLCHILDREN invalidates the subtree, and
+`BeginBufferedPaint` shifts the memory DC viewport by the
+target rect origin so target-space painting lands correctly.
+
+ReBar band layout is now implemented: RB_INSERTBAND /
+RB_SETBANDINFO read hwndChild/cx/cxIdeal at the correct x64
+REBARBANDINFO offsets, bands are laid out left to right at
+the rebar height with the last band stretching, and the
+layout re-runs when the rebar is resized. BandSite `AddBand`
+registers the hosted band with the rebar control using the
+GetBandInfo ideal/min width; Explorer never sends
+RB_INSERTBAND for the task band, so the host sizing is what
+gives `MSTaskSwWClass` its real size (504x30, WM_PAINT
+delivered) instead of 0x0.
+
+Not yet reached: Start icon, clock text and task-list
+contents do not paint yet (`MSTaskListWClass` and
+`TrayClockWClass` remain width 0; Explorer computes those
+widths as 0, which is the next stopping point to isolate),
+and the desktop (Progman/WorkerW) and file-manager window
+remain unreached. Full taskbar/desktop/file-manager visual
+rendering is therefore not claimed; the visible strip above
+is the current measured state.
+
+Tests (QEMU): `band_site_test`, `tray_window_test` and
+`shell_test` PASS (exit code 0). Genuine Explorer reaches the
+message-loop wait with no exception and the taskbar strip
+visible in the screenshot. Notepad was not re-run in this
+pass.
