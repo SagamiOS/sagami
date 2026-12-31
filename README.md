@@ -94,10 +94,12 @@ the kernel.
   (also never bundled) loads, runs its shell thread, and creates
   the `Shell_TrayWnd` window: its `WM_CREATE` handler now runs
   through Start/TrayButton/search-control child creation,
-  composition-host initialisation, the Search registry watcher
-  and search-appearance extension lookup, but still returns -1
-  before sizing/showing the tray
-  (1,114 of 1,292 imports implemented), but the taskbar is not
+  composition-host initialisation, the Search registry watcher,
+  MUI string-block synthesis for tray button titles, the News
+  and interests control (Storage/FileIO/Json) and TrayNotify
+  child creation, but still returns -1 before sizing/showing
+  the tray (1,115 of 1,292 imports implemented), and the
+  taskbar is not
   yet sized, shown or painted, and the desktop icons and file
   manager window are not reached; see
   `docs/explorer-compatibility.md`. 32-bit/.NET programs are not

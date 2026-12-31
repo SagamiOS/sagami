@@ -1254,3 +1254,71 @@ candidates include the `TaskbarMonitor` window property never
 being set and the unimplemented `SHCORE.dll!#121` /
 `UserSpeechPreferences` voice method), then tray
 sizing/appbar/`ShowWindow`/`WM_PAINT`.
+
+## Past the search layout: MUI strings, Storage, Json, SysPager
+
+The tray `WM_CREATE` -1 after the search-control layout was
+traced to MUI string resources: Explorer reads tray button
+titles with `FindResourceExW(RT_STRING)` directly (Task View,
+string id 900), and explorer.exe carries no RT_STRING section
+(the strings live in its .mui file), so the lookup failed and
+button creation aborted. `FindResourceExW`/`FindResourceW` now
+synthesise the standard 16-string RT_STRING block from this
+layer's own built-in UI strings when the image has none, and
+`LoadResource`/`SizeofResource`/`LockResource` recognise the
+synthesised block. Resource misses are traced. `SHCORE.dll!#121`
+was identified as `SHRegSetValue` and implemented over the
+registry store.
+
+With that, genuine Explorer creates the Task View button, the
+News and interests (DynamicContent2) control and the tray
+notify window's children. That path needed, and now has:
+
+- `Windows.Storage.StorageFolder` statics
+  (`GetFolderFromPathAsync`), completed
+  `IAsyncOperation<StorageFolder/StorageFile/String>` and
+  `IAsyncAction` objects, and a separate `IAsyncInfo` object
+  (its slots overlap the operation's own Completed/GetResults
+  slots, so QueryInterface returns a distinct object).
+- `IStorageFolder` async item operations (Create/Get
+  File/Folder/Item) resolving names under the folder path.
+  Existence in the VFS is not checked yet.
+- `Windows.Storage.FileIO` `ReadTextAsync` (empty JSON object
+  for .json paths, empty otherwise; the file is not in the VFS
+  yet) and `WriteTextAsync` (not persisted yet).
+- `Windows.Data.Json.JsonObject` Parse/TryParse of the empty
+  object, named getters reporting not-present, and a separate
+  `IJsonValue` object (ValueType Object, GetObject, Stringify
+  "{}").
+- The predefined `SysPager` common-control class (plus
+  updown/datetime/monthcal/IP-address/link/combobox-ex class
+  names), whose absence made TrayNotifyWnd creation fail.
+
+Current stopping point: after IMEModeButton creation inside
+TrayInputIndicator, Explorer faults on a NULL+0xA2 read. The
+tray is still `0,0 0x0` and hidden; sizing, appbar,
+`ShowWindow`, `WM_PAINT` and taskbar drawing are not reached.
+Imports measure 1,115 of 1,292 implemented (177 missing);
+Notepad remains 301/301 and passes in QEMU.
+
+Verification status (QEMU, genuine Windows 10 Explorer):
+
+1. Explorer load / shell thread / SEH: PASS
+2. `Shell_TrayWnd` created, tray `WM_CREATE` runs: PASS
+   (still returns -1, now much later: Task View, search,
+   DynamicContent2 and TrayNotify children are created first)
+3. `Shell_TrayWnd` shown: FAIL (not reached)
+4. Tray `WM_PAINT`: FAIL (not reached)
+5. Taskbar drawn on screen: FAIL (screenshot shows no
+   Explorer taskbar)
+6. Explorer desktop: FAIL (not reached)
+7. File manager window: FAIL (not reached)
+
+Regression checks: `tray_window_test`, `hello`,
+`notepad_api_test`, `shell_test`, `winui_activation_test`,
+`coop_thread_test`, `shell_view_test`, `gui_gdi_com_test` and
+genuine Notepad PASS in QEMU; `child_window` and `seh_test`
+did not exit within the harness window in the same run
+(timing, not counted as PASS). Next step: the NULL+0xA2 fault
+after IMEModeButton creation, then tray sizing/appbar/show/
+paint.
