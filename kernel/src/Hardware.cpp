@@ -2,6 +2,8 @@
 
 #include "sagami/kernel/Ahci.hpp"
 #include "sagami/kernel/Hda.hpp"
+#include "sagami/kernel/IntelGpu.hpp"
+#include "sagami/kernel/NvidiaGpu.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Uhci.hpp"
 
@@ -38,6 +40,110 @@ void appendHex8(char* out, uint32_t& index, uint32_t capacity, uint8_t value) {
 void appendHex16(char* out, uint32_t& index, uint32_t capacity, uint16_t value) {
     appendHex8(out, index, capacity, static_cast<uint8_t>(value >> 8));
     appendHex8(out, index, capacity, static_cast<uint8_t>(value));
+}
+
+void appendDecimal(char* out, uint32_t& index, uint32_t capacity, uint64_t value) {
+    char buffer[20] {};
+    uint32_t count = 0;
+    if (value == 0) {
+        appendText(out, index, capacity, "0");
+        return;
+    }
+    while (value > 0 && count < sizeof(buffer)) {
+        buffer[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    }
+    while (count > 0) {
+        char text[2] {buffer[--count], '\0'};
+        appendText(out, index, capacity, text);
+    }
+}
+
+void appendSize(char* out, uint32_t& index, uint32_t capacity, uint64_t bytes) {
+    constexpr uint64_t kKiB = 1024ull;
+    constexpr uint64_t kMiB = 1024ull * kKiB;
+    constexpr uint64_t kGiB = 1024ull * kMiB;
+    if (bytes >= kGiB && bytes % kGiB == 0) {
+        appendDecimal(out, index, capacity, bytes / kGiB);
+        appendText(out, index, capacity, "GiB");
+    } else if (bytes >= kMiB && bytes % kMiB == 0) {
+        appendDecimal(out, index, capacity, bytes / kMiB);
+        appendText(out, index, capacity, "MiB");
+    } else if (bytes >= kKiB && bytes % kKiB == 0) {
+        appendDecimal(out, index, capacity, bytes / kKiB);
+        appendText(out, index, capacity, "KiB");
+    } else {
+        appendDecimal(out, index, capacity, bytes);
+        appendText(out, index, capacity, "B");
+    }
+}
+
+// Compact Intel GPU summary appended to the device list. The full
+// BAR/DSM report goes to the serial log; this keeps the list file
+// (a fixed 2 KiB virtual file) readable without truncating the
+// generic table on typical machines.
+void appendIntelGpuSummary(char* out, uint32_t& index, uint32_t capacity) {
+    appendText(out, index, capacity,
+               "\nIntel GPU (Phase 1 detection only; no acceleration, "
+               "no modesetting):\n");
+    if (intelGpuCount() == 0) {
+        appendText(out, index, capacity, "none detected\n");
+        return;
+    }
+    for (uint32_t i = 0; i < intelGpuCount(); ++i) {
+        IntelGpuInfo info {};
+        if (!intelGpuAt(i, info)) {
+            continue;
+        }
+        appendHex8(out, index, capacity, info.pci.bus);
+        appendText(out, index, capacity, ":");
+        appendHex8(out, index, capacity, info.pci.slot);
+        appendText(out, index, capacity, ".");
+        appendDecimal(out, index, capacity, info.pci.function);
+        appendText(out, index, capacity, " 8086:");
+        appendHex16(out, index, capacity, info.pci.device_id);
+        appendText(out, index, capacity, " Intel ");
+        if (info.model != nullptr) {
+            appendText(out, index, capacity, info.model->name);
+            appendText(out, index, capacity, " ");
+            appendText(out, index, capacity,
+                       intelGpuGenerationName(info.model->generation));
+            appendText(out, index, capacity, " ");
+            appendText(out, index, capacity, info.model->codename);
+            appendText(out, index, capacity, " ");
+            appendText(out, index, capacity,
+                       intelGpuFormFactorName(info.model->form_factor));
+        } else {
+            appendText(out, index, capacity,
+                       "display controller (unknown model)");
+        }
+        if (info.bar_present[0]) {
+            appendText(out, index, capacity, " BAR0=");
+            if (info.bars[0].size_known) {
+                appendSize(out, index, capacity, info.bars[0].size);
+            } else {
+                appendText(out, index, capacity, "unknown");
+            }
+        }
+        if (info.bar_present[2]) {
+            appendText(out, index, capacity, " BAR2-aperture=");
+            if (info.bars[2].size_known) {
+                appendSize(out, index, capacity, info.bars[2].size);
+            } else {
+                appendText(out, index, capacity, "unknown");
+            }
+        }
+        if (info.model != nullptr &&
+            info.model->form_factor == IntelGpuFormFactor::Integrated) {
+            appendText(out, index, capacity, " DSM=");
+            if (info.stolen_known) {
+                appendSize(out, index, capacity, info.stolen_size);
+            } else {
+                appendText(out, index, capacity, "unknown");
+            }
+        }
+        appendText(out, index, capacity, "\n");
+    }
 }
 
 const char* usbControllerName(uint8_t prog_if) {
@@ -95,9 +201,40 @@ HardwareDevice classifyDevice(const PciDevice& pci) {
         break;
     case 0x03:
         device.category = HardwareCategory::Display;
-        device.driver = "gpu";
-        device.description = pci.subclass == 0x00 ? "VGA compatible display controller" : "Display controller";
-        device.supported = true;
+        if (isIntelGpuPciDevice(pci)) {
+            // Phase 1 is detection only: no modesetting and no
+            // acceleration, so this must not claim a driver.
+            const IntelGpuModel* model = intelGpuLookupModel(pci.device_id);
+            device.driver = "intel-gpu-detect";
+            device.description = model != nullptr
+                ? model->name
+                : "Intel display controller (unknown model)";
+            device.supported = false;
+        } else if (isNvidiaGpuPciDevice(pci)) {
+            // Phase 1 is detection only, same as Intel above.
+            device.driver = "nvidia-gpu-detect";
+            device.description =
+                "NVIDIA display controller (generation in summary)";
+            device.supported = false;
+        } else if (pci.vendor_id == 0x1234 && pci.device_id == 0x1111) {
+            device.driver = "bochs-bga";
+            device.description = "QEMU/Bochs VGA (BGA) display controller";
+            device.supported = true;
+        } else if (pci.vendor_id == 0x80EE && pci.device_id == 0xBEEF) {
+            device.driver = "virtualbox-bga";
+            device.description = "VirtualBox VGA (BGA) display controller";
+            device.supported = true;
+        } else if (pci.vendor_id == 0x15AD && pci.device_id == 0x0405) {
+            device.driver = "vmware-svga";
+            device.description = "VMware SVGA display controller";
+            device.supported = true;
+        } else {
+            device.driver = "display-detect";
+            device.description = pci.subclass == 0x00
+                ? "VGA compatible display controller (no native driver)"
+                : "Display controller (no native driver)";
+            device.supported = false;
+        }
         break;
     case 0x04:
         device.category = HardwareCategory::Audio;
@@ -147,6 +284,36 @@ void addDevice(const HardwareDevice& device) {
     g_devices[g_device_count++] = device;
 }
 
+void appendNvidiaGpuSummary(char* out, uint32_t& index,
+                            uint32_t capacity) {
+    appendText(out, index, capacity,
+               "\nNVIDIA GPU (Phase 1 detection only; no "
+               "acceleration, no modesetting):\n");
+    if (nvidiaGpuCount() == 0) {
+        appendText(out, index, capacity, "none detected\n");
+        return;
+    }
+    for (uint32_t i = 0; i < nvidiaGpuCount(); ++i) {
+        NvidiaGpuInfo info {};
+        if (!nvidiaGpuAt(i, info)) continue;
+        appendHex8(out, index, capacity, info.pci.bus);
+        appendText(out, index, capacity, ":");
+        appendHex8(out, index, capacity, info.pci.slot);
+        appendText(out, index, capacity, ".");
+        appendDecimal(out, index, capacity, info.pci.function);
+        appendText(out, index, capacity, " 10de:");
+        appendHex16(out, index, capacity, info.pci.device_id);
+        appendText(out, index, capacity, " NVIDIA ");
+        appendText(out, index, capacity,
+                   nvidiaGpuGenerationName(
+                       info.classification.generation));
+        appendText(out, index, capacity, " ");
+        appendText(out, index, capacity,
+                   nvidiaGpuSegmentName(info.classification.segment));
+        appendText(out, index, capacity, " VRAM unknown (Phase 1)\n");
+    }
+}
+
 void scanCallback(const PciDevice& pci, void*) {
     addDevice(classifyDevice(pci));
 }
@@ -155,6 +322,11 @@ void scanCallback(const PciDevice& pci, void*) {
 
 void initializeHardwareDevices() {
     g_device_count = 0;
+    // Probe Intel GPUs first so their serial report precedes the
+    // generic scan summary; classification below only reads the
+    // static model table.
+    initializeIntelGpus();
+    initializeNvidiaGpus();
     pciScan(scanCallback, nullptr);
     serialWrite("hardware: pci device scan complete\n");
 }
@@ -224,6 +396,8 @@ uint32_t formatHardwareDeviceList(char* out, uint32_t capacity) {
         appendText(out, index, capacity, device.description);
         appendText(out, index, capacity, "\n");
     }
+    appendIntelGpuSummary(out, index, capacity);
+    appendNvidiaGpuSummary(out, index, capacity);
     return index;
 }
 

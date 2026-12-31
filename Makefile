@@ -135,6 +135,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Framebuffer.cpp \
 	kernel/src/Gdt.cpp \
 	kernel/src/Hardware.cpp \
+	kernel/src/NvidiaGpu.cpp \
 	kernel/src/Idt.cpp \
 	kernel/src/InitProcess.cpp \
 	kernel/src/InputDevice.cpp \
@@ -186,6 +187,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/drivers/Storage/Ata.cpp \
 	kernel/drivers/Storage/Fat32.cpp \
 	kernel/drivers/Video/Bga.cpp \
+	kernel/drivers/Video/IntelGpu.cpp \
 	kernel/drivers/Usb/Uhci.cpp \
 	kernel/drivers/Usb/UsbCore.cpp \
 	kernel/drivers/Usb/UsbHid.cpp \
