@@ -801,3 +801,55 @@ NtQuerySystemInformation, and AlphaBlend/GradientFill pixels.
   framebuffer); per-window offscreen buffers are NOT
   implemented for native windows (full-screen back buffer +
   drag buffer, and the Win32 client frame, are what exist).
+
+### Window-display phase: cooperative threads
+
+API tracing (RegisterClass / CreateWindowEx / ShowWindow /
+GetMessage / CoInitializeEx / CoCreateInstance CLSID /
+SHCreateThread / waits) showed the real blocker: Explorer's main
+thread creates its shell thread with SHCreateThread (flags
+0x282A = CTF_THREAD_REF | CTF_COINIT_STA | CTF_REF_COUNTED |
+CTF_OLEINITIALIZE | CTF_NOADDREFLIB), and that call used to fail
+in this single-thread runtime. The main thread then registered
+"Worker Window" and waited in GetMessage for a window that could
+never be created.
+
+Fix: cooperative threads. CreateThread / SHCreateThread now run
+the thread procedure synchronously on the caller's stack (the
+model SHQueueUserWorkItem and the threadpool already used),
+with COM initialization per CTF flags, callback before procedure,
+CREATE_SUSPENDED + ResumeThread, real exit codes via
+GetExitCodeThread, WaitForSingleObject signaling on completion,
+and ExitThread unwinding only the cooperative frame (setjmp).
+Effects are real; parallelism is not. A procedure that enters a
+message loop keeps the program in that loop.
+
+With the shell thread actually running, the next stop was
+WinStationIsSessionRemoteable (delay-loaded, previously a
+return-0 stub that left its BOOL out-parameter untouched).
+Implemented for the local console session (remoteable = FALSE,
+returns TRUE), plus WinStationDisconnect honestly failing.
+shcore ordinal 190 also gained an implementation: its name is
+not in public export lists, call sites pass a GUID and test a
+BOOL, consistent with a feature-enabled query, so it reports
+disabled rather than guessing a name.
+
+Result: Explorer now runs its shell thread, initializes COM
+(STA then MTA), and reaches CoCreateInstance for
+CLSID_StartMenuCacheAndAppResolver
+{660B90C8-73A9-4B58-8CAE-355B7F55341B} and then an unidentified
+class {90AA3A4E-1CBA-4233-B2BB-535773D48449}, where a C++
+exception (WIL-style throw on the failed activation) ends the
+program with exit code 3 because SEH unwinding is not
+implemented. CreateWindowEx is still never called: window
+display, folder list, navigation and file operations remain
+FAIL (not reached). Imports measure 1,106 of 1,292 implemented
+(186 missing); Notepad stays 301/301. Remaining unresolved:
+TestCreate and WinSqmAddToStream via GetProcAddress, ordinal
+NInput.dll #2506 (still not guessed), and the two WinRT
+QueryInterface IIDs recorded earlier.
+
+Next step: identify {90AA3A4E-...} (and the AppResolver
+interface Explorer asks for) and implement those COM classes
+with real behavior, or implement enough SEH unwinding for
+WIL throws to be caught by Explorer's own handlers.
