@@ -655,3 +655,77 @@ SDDL conversion PASS (`winui_activation_test` in QEMU);
 `explorer_cc_test` and `notepad_api_test` PASS in QEMU;
 visible XAML / DispatcherQueue / ResourceMap methods NOT
 TESTED because they are not implemented.
+
+## Update: shell view, rename, resource context (2026-12-31)
+
+Imports measure 1,097 of 1,292 implemented after this series
+(195 missing);
+Notepad remains 301 of 301. Newly implemented, all with real
+behaviour rather than import-count stubs:
+
+- `IShellFolder::CreateViewObject` returns a real `IShellView`
+  (exact vtable order, `IOleWindow` included). `CreateViewWindow`
+  asks the caller's `IShellBrowser` for its window through
+  `IOleWindow::GetWindow`, creates a `SysListView32` child there,
+  and populates Name/Type columns from the folder's VFS directory.
+  `Refresh`, `SelectItem` (select/deselect-others/ensure-visible/
+  focused), `UIActivate`, `GetCurrentInfo`, `DestroyViewWindow`
+  work. Limits: 24 items (the list-view cap), category icons only
+  (no system image list), `GetItemObject` and
+  `AddPropertySheetPages` return `E_NOTIMPL`.
+- `IShellFolder::SetNameOf` renames through the VFS, rejecting
+  path separators, missing items (`ERROR_FILE_NOT_FOUND`) and
+  existing targets (`ERROR_ALREADY_EXISTS`), and returns the new
+  relative PIDL when asked.
+- SHELL32 ordinal #899 `SetExplorerServerMode` and #188
+  `ShellDDEInit` (identified from published ordinal tables) keep
+  real state. DDE conversations themselves remain unimplemented.
+- WinRT resources: `ResourceContext::QualifierValues` returns a
+  real `IMap<String,String>` (Lookup/Size/HasKey/GetView/Insert/
+  Remove/Clear, defaults language=ja-JP, scale=100,
+  contrast=standard, homeregion=JP, devicefamily=Desktop, matching
+  the runtime locale), `Languages` returns an
+  `IVectorView<String>` with ja-JP, `Clone` works, and
+  `ResourceMap` answers honestly for an empty map (ResourceCount
+  0, GetValue/GetSubtree `E_BOUNDS`, TryGetValue/TryGetSubtree
+  null with `S_OK`) because no PRI file is loaded. Map-change
+  notifications are not delivered. `ResourceContext` can also be
+  activated directly.
+- New test program `shell_view_test` (35 tests total) drives
+  desktop folder -> BindToObject -> CreateViewObject ->
+  CreateViewWindow with a test-supplied `IShellBrowser`, checks
+  the populated list count, renames a file through `SetNameOf`,
+  refreshes, and selects an item.
+
+Classification for this update is recorded after the QEMU run in
+the same change series; until then Explorer window / folder list /
+navigation / file operations remain FAIL (not reached), and
+visible XAML remains NOT TESTED (not implemented).
+
+### Verification results for this update
+
+- PASS: `make all` (warning-free), all 35 test PEs build.
+- PASS (QEMU): `shell_view_test`, `winui_activation_test`,
+  `explorer_cc_test`, `notepad_api_test`, `shell_test`,
+  `gui_gdi_com_test`.
+- PASS (regression, QEMU): the genuine Notepad.exe still starts,
+  accepts the driven input and exits with code 0 (301/301 imports).
+- Explorer imports now measure 1,097 of 1,292 implemented
+  (195 missing), up from 1,061. Also added in this series:
+  USER32 hooks registry, deferred window positioning,
+  SendMessageTimeout/Callback, EnumThreadWindows, GetUpdateRect,
+  GetWindowRgnBox, SetCoalescableTimer, GDI flush/bk-colour/
+  viewport origin, RPC string-binding compose/parse, UUID parse,
+  IBindCtx with an object-parameter map, ReleaseStgMedium, and
+  SHELL32 #885 RunInstallUninstallStubs. Hooks are registered but
+  WH_* callbacks are not dispatched by the input path yet.
+- FAIL (Explorer): the genuine Windows 10 Explorer.exe still does
+  not show a window, folder list, navigation or file operations.
+  It now gets past ResourceManager/ResourceContext activation
+  (QueryInterface IIDs 942bea94-cce9-e049-c0ff-ee64ca8f5b90 and
+  59e8258c-4210-a04d-9232-bf2aa8ff3726 logged) and past
+  SHELL32 #885, then page-faults after calling the unimplemented
+  SHCORE.dll #162 (cr2=0x19). NInput.dll #2506 and SHCORE #162
+  remain unidentified ordinal-only exports; they are not guessed.
+- NOT TESTED: visible XAML, DispatcherQueue, Explorer folder
+  navigation and file operations (not reached).
