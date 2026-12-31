@@ -101,6 +101,7 @@ PLANS = {
     "notepad_api_test": [("wait", 2.0)],  # self-driving checks
     "explorer_cc_test": [("wait", 2.0)],  # self-driving checks
     "winui_activation_test": [("wait", 2.0)],
+    "shell_view_test": [("wait", 2.0)],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
