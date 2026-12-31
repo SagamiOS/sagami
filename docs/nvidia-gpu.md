@@ -2,7 +2,12 @@
 
 Status: **Phase 1, detection only.** SagamiOS can identify an
 NVIDIA display controller on the PCI bus, name its architecture
-generation from the device ID, and report its BAR layout. It
+generation from the device ID, and report its BAR layout,
+conventional PCI capabilities (PM/MSI/PCIe/MSI-X) and PCIe
+link state. Extended capabilities (Resizable BAR etc.) are
+reported unknown: they need ECAM/MMCONFIG, which is not
+implemented. The display/render fallback architecture
+(BasicDisplay/BasicRender) is in `docs/gpu.md`. It
 cannot set a mode, load firmware, or accelerate anything on an
 NVIDIA GPU. The firmware GOP/VBE framebuffer (or a virtual
 BGA/SVGA adapter under QEMU/VMware/VirtualBox) remains the only
@@ -237,8 +242,11 @@ matters more than breadth.
 - Firmware loading (GSP or signed falcon firmware), reclocking,
   power management, runtime-D3 wake for Optimus dGPUs.
 - Modesetting, EDID, DP/HDMI, multi-monitor, display output.
-- Command submission, GPU memory management, DMA, interrupts.
-- 2D/3D acceleration, Vulkan, OpenGL, CUDA, video decode/encode.
+- Command submission, DMA, interrupts. (The common GPU memory
+  allocator exists, but its device-local pool does not: VRAM
+  allocations fail as pool-unavailable. See `docs/gpu.md`.)
+- 2D/3D acceleration, Vulkan (skeleton only, zero devices;
+  see `docs/vulkan.md`), OpenGL, CUDA, video decode/encode.
 - DirectX translation (WineD3D/DXVK/vkd3d-proton) — needs a
   Vulkan driver first.
 - SLI/NVLink, virtual GPU (vGPU), ECC reporting.

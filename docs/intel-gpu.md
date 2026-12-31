@@ -10,7 +10,10 @@ does and, just as importantly, what it does not do yet.
 ## Phase 1: detection (implemented)
 
 Phase 1 identifies Intel GPUs and reports them honestly. It does
-not drive them:
+not drive them. Later stages (capability detail, DSM
+reservation, and a narrow opt-in probe for one device) are
+described under "Phase 2" below; the display/render fallback
+architecture is in `docs/gpu.md`.
 
 - PCI scan for vendor `0x8086` with display class `0x03` (any
   subclass). Virtual adapters are a separate path and are never
@@ -28,8 +31,12 @@ not drive them:
   32/64-bit, prefetchable), firmware-assigned base, and decoded
   size, using the standard write-all-ones sizing sequence with
   decode disabled and the original BAR values and command
-  register restored afterwards. MMIO registers are never read
-  or written.
+  register restored afterwards. Detection itself never reads
+  or writes MMIO (the opt-in probe below is separate).
+- Conventional PCI capabilities (PM/MSI/PCIe/MSI-X) and PCIe
+  link state, plus the command-register decode state. Extended
+  capabilities (Resizable BAR etc.) are reported unknown:
+  they need ECAM/MMCONFIG, which is not implemented.
 - For integrated parts, the firmware Data Stolen Memory (DSM)
   reservation is decoded from the GMCH graphics-mode-select field
   and the BDSM base register (config `0x5C`, or `0xC0`/`0xC4` on
@@ -90,12 +97,44 @@ intel-gpu: none detected (no PCI 8086 class 03 device); display stays on the fir
 It does **not** mean the GPU can be modeset or accelerated yet;
 every row above is detection-only in Phase 1.
 
+## Phase 2: detail, DSM reservation, opt-in probe (implemented)
+
+- The DSM range, when decoded, is explicitly reserved in the
+  physical-memory allocator immediately after it is
+  initialised, so no allocation can be handed frames the
+  firmware set aside for the GPU — including firmware that
+  reports DSM as ordinary available memory. This protects the
+  range; nothing reads or writes it.
+- Initialisation preconditions are evaluated for exactly one
+  device, HD Graphics 620 (`8086:5916`, Gen9 integrated):
+  BAR0 is the expected 16 MiB GTTMMADR window (2 MiB MMIO +
+  6 MiB reserved + 8 MiB GGTT at BAR0+0x800000), firmware
+  assigned it inside the 64 GiB identity map, memory decode
+  is on, and the device is in D0. Other Intel GPUs stay
+  detection-only; a generation name is not proof that
+  register offsets match.
+- With a build-time opt-in (`make SAGAMI_INTEL_GPU_MMIO_PROBE=1`,
+  clean rebuild; default off), a read-only probe runs after
+  paging is enabled — detection runs before paging, when a
+  BAR above the boot identity map would fault if read. It
+  reads always-powered display registers only (CPU_VGACNTRL
+  `0x41000`, PIPECONF A/B/C, PLANE_CTL_1 A/B/C, plane A
+  surface/size; offsets from the i915 register definitions).
+  GT registers below `0x40000` need forcewake and are not
+  touched, and there is no single identity register (the PCI
+  ID is the identity). All-ones readback is reported as
+  probe-unreliable. The terminal state is
+  "probe-ok-not-initialised": no MMIO writes, no GGTT
+  programming, no reset, no modeset, and real hardware is
+  unverified until this is measured on a real HD 620 machine.
+
 ## Not implemented yet
 
 - Modesetting / display engine (pipes, planes, DDI, DP/HDMI,
   EDID): the firmware GOP/VBE framebuffer remains the display
   path on real hardware, at the firmware's resolution.
-- MMIO register access, GTT/GGTT programming, stolen-memory use.
+- MMIO writes, GTT/GGTT programming, stolen-memory use
+  (beyond reserving it), forcewake, rings, GuC/HuC.
 - Command submission (rings, GuC/HuC firmware), interrupts,
   power management, reset/recovery.
 - 2D/3D acceleration, shader compilation, video decode.
@@ -107,11 +146,12 @@ every row above is detection-only in Phase 1.
 
 ## Planned phases
 
-1. **Detection** (this phase): PCI identification, generation
-   table, BAR/DSM reporting.
-2. **MMIO and memory**: map GTTMMADR, read identity/fuse
-   registers, program the GGTT, use stolen memory for a
-   scanout buffer, with per-generation register layouts.
+1. **Detection** (done): PCI identification, generation
+   table, BAR/DSM/capability reporting.
+2. **MMIO and memory** (started, narrow): DSM reservation and
+   the opt-in read-only display-register probe above. Still
+   to do: forcewake, GGTT programming, stolen-memory scanout,
+   per-generation register layouts verified per device.
 3. **Display engine**: pipe/plane programming and connector
    bring-up (DP/HDMI), EDID, native resolution modesetting
    without relying on the firmware framebuffer.

@@ -8,6 +8,7 @@
 #include "sagami/kernel/IntelGpu.hpp"
 #include "sagami/kernel/IntelGpuInit.hpp"
 #include "sagami/kernel/NvidiaGpu.hpp"
+#include "sagami/kernel/SagamiVulkan.hpp"
 #include "sagami/kernel/Serial.hpp"
 #include "sagami/kernel/Uhci.hpp"
 
@@ -370,6 +371,7 @@ void initializeHardwareDevices() {
     // initialised, which is always the case today.
     initializeBasicDisplay();
     initializeBasicRender();
+    initializeSagamiVulkan();
     pciScan(scanCallback, nullptr);
     serialWrite("hardware: pci device scan complete\n");
 }
@@ -454,6 +456,9 @@ uint32_t formatHardwareDeviceList(char* out, uint32_t capacity) {
                basicRenderHardwareAccelerated()
                    ? " (hardware accelerated)\n"
                    : " (software, no GPU acceleration)\n");
+    appendText(out, index, capacity, "Vulkan: ");
+    appendText(out, index, capacity, sagamiVulkanStatus());
+    appendText(out, index, capacity, "\n");
     return index;
 }
 

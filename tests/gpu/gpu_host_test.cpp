@@ -11,6 +11,7 @@
 #include "sagami/kernel/GpuInfo.hpp"
 #include "sagami/kernel/GpuMemory.hpp"
 #include "sagami/kernel/IntelGpuInit.hpp"
+#include "sagami/kernel/SagamiVulkan.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -345,6 +346,19 @@ int main() {
     testIntelInitPreconditions();
     testCpu2d();
     testDriverSelection();
+    // Vulkan skeleton: version answers, everything else is an
+    // honest incompatible-driver failure with zero devices.
+    uint32_t version = 0;
+    CHECK(sagamiVkEnumerateInstanceVersion(version) ==
+          SagamiVkResult::Success);
+    CHECK(version == kSagamiVkSkeletonVersion);
+    CHECK(sagamiVkCreateInstance() ==
+          SagamiVkResult::ErrorIncompatibleDriver);
+    uint32_t device_count = 12345;
+    CHECK(sagamiVkEnumeratePhysicalDevices(device_count) ==
+          SagamiVkResult::ErrorIncompatibleDriver);
+    CHECK(device_count == 0);
+    CHECK(sagamiVulkanPhysicalDeviceCount() == 0);
     std::printf("gpu host tests: %d checks, %d failures\n",
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

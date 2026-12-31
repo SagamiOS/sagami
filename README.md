@@ -104,13 +104,19 @@ the kernel.
   manager window are not reached; see
   `docs/explorer-compatibility.md`. 32-bit/.NET programs are not
   supported yet; see `docs/win32-compatibility.md`
-- Intel/NVIDIA GPU support is Phase 1 detection only: PCI
-  display devices are identified (Intel generation table,
-  NVIDIA Fermi-to-Blackwell ranges), BARs probed and reported
-  by the `devices` command. No modesetting, acceleration,
-  Vulkan or DirectX 9-12 on real GPUs yet, and real Intel/
-  NVIDIA hardware is unverified; display stays on the firmware
-  framebuffer or the virtual GPU
+- Display and rendering are two independent basic systems
+  (BasicDisplay / BasicRender, modelled on Microsoft's Basic
+  Display Adapter / Basic Render Driver): the firmware or
+  virtual framebuffer guarantees scanout and a software
+  renderer guarantees drawing, with vendor drivers able to
+  replace either side later. Intel/NVIDIA GPUs are identified
+  in detail (generation, BARs, PCI capabilities, link state,
+  Intel stolen memory reserved), and HD Graphics 620 has
+  initialisation precondition checks plus an opt-in read-only
+  MMIO probe, but no GPU is initialised: no modesetting,
+  hardware acceleration, Vulkan (skeleton only, zero devices)
+  or DirectX 9-12 on real GPUs yet, and real Intel/NVIDIA
+  hardware is unverified; see `docs/gpu.md`
 - Linux compatibility: statically linked Linux x86-64 ELF programs
   (ET_EXEC and PIE) run under a Linux syscall personality with
   argc/argv/envp/auxv; a glibc static-PIE hello (printf/malloc/
