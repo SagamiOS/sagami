@@ -2369,15 +2369,20 @@ struct W32BandSite {
     struct {
         void** vtbl;
         struct W32BandSite* owner;
-    } desk_band; // {EB0FE175-...} asked for by the tray
+    } desk_bar_client; // IDeskBarClient {EB0FE175-...}
     void* hwnd; // rebar window, created on first GetWindow
+    void* desk_bar_site; // punk from SetDeskBarSite
+    w32_u32 desk_bar_mode;
+    w32_u32 desk_bar_ui_state;
 };
 static void* w32_band_site_vtbl[11];
 static void* w32_band_site_with_site_vtbl[5];
 static void* w32_band_site_ole_window_vtbl[5];
 static void* w32_band_site_command_vtbl[5];
 static void* w32_band_site_persist_vtbl[8];
-static void* w32_band_site_desk_vtbl[16];
+static void* w32_band_site_desk_vtbl[9];
+// IID_IDeskBarClient: IOleWindow plus SetDeskBarSite,
+// SetModeDBC, UIActivateDBC, GetSize.
 static const W32Guid w32_iid_band_site_desk = {
     0xEB0FE175u, 0x1A3A, 0x11D0,
     {0x89, 0xB3, 0x00, 0xA0, 0xC9, 0x0A, 0x90, 0xAC}};
@@ -2431,7 +2436,7 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_qi(
     }
     if (w32_guid_equal(iid, &w32_iid_band_site_desk)) {
         ++site->ref_count;
-        *out = &site->desk_band;
+        *out = &site->desk_bar_client;
         return W32_S_OK;
     }
     // Aggregated, but this is the non-delegating unknown the
@@ -2452,6 +2457,8 @@ w32_band_site_release(void* self) {
     int refs = --site->ref_count;
     return refs > 0 ? (w32_u32)refs : 0;
 }
+static W32_API w32_hresult w32_band_site_get_window(void* self,
+                                                    void** hwnd);
 static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
     void* self, void* punk) {
     struct W32BandSite* site = (struct W32BandSite*)self;
@@ -2464,6 +2471,52 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
     site->bands[site->band_count].id = site->next_band_id++;
     site->bands[site->band_count].state = 0;
     ++site->band_count;
+    // Host the band for real: give it this site, parent its
+    // window into the rebar window, and ShowDW it. A band that
+    // does not implement IDeskBand/IObjectWithSite is still
+    // kept (EnumBands/QueryBand work); hosting is best-effort
+    // exactly where Windows tolerates missing interfaces.
+    static const W32Guid iid_desk_band = {
+        0xEB0FE172u, 0x1A3A, 0x11D0,
+        {0x89, 0xB3, 0x00, 0xA0, 0xC9, 0x0A, 0x90, 0xAC}};
+    void* with_site = (void*)0;
+    if (((W32ComQueryInterfaceFn)vtbl[0])(
+            punk, &w32_iid_object_with_site, &with_site) >= 0 &&
+        with_site) {
+        typedef w32_hresult (*SetSiteFn)(void*, void*)
+            __attribute__((ms_abi));
+        void** sv = *(void***)with_site;
+        if (sv[3]) ((SetSiteFn)sv[3])(with_site, self);
+        ((W32ComRefFn)sv[2])(with_site);
+    }
+    void* desk_band = (void*)0;
+    if (((W32ComQueryInterfaceFn)vtbl[0])(punk, &iid_desk_band,
+                                          &desk_band) >= 0 &&
+        desk_band) {
+        void** dv = *(void***)desk_band;
+        typedef w32_hresult (*GetWindowFn)(void*, void**)
+            __attribute__((ms_abi));
+        typedef w32_hresult (*ShowDWFn)(void*, int)
+            __attribute__((ms_abi));
+        void* band_hwnd = (void*)0;
+        void* rebar = (void*)0;
+        if (dv[3] && ((GetWindowFn)dv[3])(desk_band, &band_hwnd) >= 0 &&
+            band_hwnd &&
+            w32_band_site_get_window(&site->ole_window, &rebar) >= 0 &&
+            rebar) {
+            int band_index = w32_index_of(band_hwnd);
+            int rebar_index = w32_index_of(rebar);
+            struct W32Window* band_win =
+                band_index >= 0 ? w32_win(band_index) : (void*)0;
+            if (band_win && rebar_index >= 0) {
+                band_win->parent = rebar_index;
+                band_win->visible = 1;
+                w32_invalidate_all_tops();
+            }
+        }
+        if (dv[5]) ((ShowDWFn)dv[5])(desk_band, 1);
+        ((W32ComRefFn)dv[2])(desk_band);
+    }
     return W32_S_OK;
 }
 static W32_API __attribute__((used)) w32_hresult w32_band_site_enum_bands(
@@ -2639,11 +2692,45 @@ w32_band_site_query_status(void* self, const W32Guid* group,
 static W32_API __attribute__((used)) w32_hresult w32_band_site_exec(
     void* self, const W32Guid* group, w32_u32 cmd_id, w32_u32 cmd_opt,
     void* in, void* out) {
-    (void)self; (void)group; (void)cmd_opt; (void)in; (void)out;
+    (void)cmd_opt; (void)in; (void)out;
     print("win32 trace: BandSite Exec cmd=");
     print_uint(cmd_id);
     print("\n");
-    return W32_S_OK;
+    // CGID_DeskBand (= IID_IDeskBand) commands. BANDINFOCHANGED
+    // and DELAYINIT/FINISHINIT need no state change here: band
+    // info is read back through QueryBand/GetBandInfo, and bands
+    // are hosted synchronously by AddBand. SHOWONLY shows or
+    // hides the rebar window for real. The rest are not
+    // implemented and say so.
+    static const W32Guid cgid_desk_band = {
+        0xEB0FE172u, 0x1A3A, 0x11D0,
+        {0x89, 0xB3, 0x00, 0xA0, 0xC9, 0x0A, 0x90, 0xAC}};
+    if (!group || !w32_guid_equal(group, &cgid_desk_band))
+        return W32_E_NOTIMPL;
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    switch (cmd_id) {
+    case 0: // DBID_BANDINFOCHANGED
+    case 4: // DBID_DELAYINIT
+    case 5: // DBID_FINISHINIT
+        return W32_S_OK;
+    case 1: { // DBID_SHOWONLY, pvaIn VT_I4 DBC_SHOW/DBC_HIDE
+        void* hwnd = (void*)0;
+        w32_hresult hr = w32_band_site_get_window(self, &hwnd);
+        if (hr < 0) return hr;
+        int show = 1;
+        if (in) {
+            // VARIANT: vt at +0, lVal at +8.
+            show = ((int*)in)[2] != 0;
+        }
+        w32_ShowWindow(hwnd, show ? 5 : 0);
+        (void)owner;
+        return W32_S_OK;
+    }
+    default:
+        return W32_E_NOTIMPL;
+    }
 }
 static W32_API __attribute__((used)) w32_hresult
 w32_band_site_get_class_id(void* self, W32Guid* clsid) {
@@ -2679,59 +2766,60 @@ w32_band_site_get_size_max(void* self, void* size) {
     return W32_S_OK;
 }
 
-#define W32_BAND_DESK_SLOT(n)                                          \
-    static W32_API __attribute__((used)) w32_hresult                  \
-        w32_band_site_desk_slot_##n(void* self, void* a, void* b,      \
-                                    void* c, void* d) {                \
-        (void)self; (void)a; (void)b; (void)c; (void)d;                \
-        print("win32 trace: BandSite desk slot " #n "\n");             \
-        return W32_S_OK;                                               \
-    }
-W32_BAND_DESK_SLOT(4)
-W32_BAND_DESK_SLOT(6)
-W32_BAND_DESK_SLOT(7)
-W32_BAND_DESK_SLOT(8)
-W32_BAND_DESK_SLOT(9)
-W32_BAND_DESK_SLOT(10)
-W32_BAND_DESK_SLOT(11)
-W32_BAND_DESK_SLOT(12)
-W32_BAND_DESK_SLOT(13)
-W32_BAND_DESK_SLOT(14)
-W32_BAND_DESK_SLOT(15)
-#undef W32_BAND_DESK_SLOT
-
-// {EB0FE175-...} behaves as the docking-window side of the
-// band site: slot 3 is GetWindow(HWND*), slot 5 is
-// ShowDW(BOOL). The tray called ShowDW then GetWindow before
-// parenting the rebar (measured in QEMU).
+// IDeskBarClient slots beyond IOleWindow. SetDeskBarSite keeps
+// the site punk (the tray's desk-bar side); mode/UI state are
+// real stored state; GetSize reports the rebar window's size.
 static W32_API __attribute__((used)) w32_hresult
-w32_band_site_desk_slot_3(void* self, void* a, void* b, void* c,
-                          void* d) {
-    (void)b; (void)c; (void)d;
-    print("win32 trace: BandSite desk slot3 a=");
-    w32_trace_hex32((w32_u32)(unsigned long)a);
-    print(" b=");
-    w32_trace_hex32((w32_u32)(unsigned long)b);
-    print("\n");
-    return w32_band_site_get_window(self, (void**)a);
-}
-static W32_API __attribute__((used)) w32_hresult
-w32_band_site_desk_slot_5(void* self, void* a, void* b, void* c,
-                          void* d) {
-    (void)b; (void)c; (void)d;
+w32_band_site_set_desk_bar_site(void* self, void* punk_site) {
     struct W32BandSite* owner =
         ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
             ->owner;
-    print("win32 trace: BandSite desk slot5 a=");
-    w32_trace_hex32((w32_u32)(unsigned long)a);
-    print(" b=");
-    w32_trace_hex32((w32_u32)(unsigned long)b);
-    print(" c=");
-    w32_trace_hex32((w32_u32)(unsigned long)c);
-    print("\n");
+    print("win32 trace: BandSite SetDeskBarSite\n");
+    if (owner->desk_bar_site)
+        ((W32ComRefFn)(*(void***)owner->desk_bar_site)[2])(
+            owner->desk_bar_site);
+    owner->desk_bar_site = punk_site;
+    if (owner->desk_bar_site)
+        ((W32ComRefFn)(*(void***)owner->desk_bar_site)[1])(
+            owner->desk_bar_site);
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_set_mode_dbc(void* self, w32_u32 mode) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    owner->desk_bar_mode = mode;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_ui_activate_dbc(void* self, w32_u32 state) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    owner->desk_bar_ui_state = state;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_get_size(void* self, w32_u32 which, int* rect) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    (void)which; // DBC_GS_IDEAL / DBC_GS_SIZEDOWN: same rect here
+    if (!rect) return W32_E_POINTER;
+    void* hwnd = (void*)0;
+    w32_hresult hr = w32_band_site_get_window(self, &hwnd);
+    if (hr < 0) return hr;
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = index >= 0 ? w32_win(index) : (void*)0;
+    rect[0] = 0;
+    rect[1] = 0;
+    rect[2] = win ? win->w : 0;
+    rect[3] = win ? win->h : 0;
     (void)owner;
     return W32_S_OK;
 }
+
 W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
                                                   const W32Guid* iid,
                                                   void** out) {
@@ -2789,19 +2877,25 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
         w32_band_site_persist_vtbl[6] = (void*)w32_band_site_save;
         w32_band_site_persist_vtbl[7] =
             (void*)w32_band_site_get_size_max;
+        // IDeskBarClient: IOleWindow, SetDeskBarSite,
+        // SetModeDBC, UIActivateDBC, GetSize.
         w32_band_site_desk_vtbl[0] = (void*)w32_band_site_sub_qi;
-        w32_band_site_desk_vtbl[1] = (void*)w32_band_site_sub_add_ref;
-        w32_band_site_desk_vtbl[2] = (void*)w32_band_site_sub_release;
-#define W32_BAND_DESK_ASSIGN(n)                                        \
-    w32_band_site_desk_vtbl[n] = (void*)w32_band_site_desk_slot_##n
-        W32_BAND_DESK_ASSIGN(3); W32_BAND_DESK_ASSIGN(4);
-        W32_BAND_DESK_ASSIGN(5); W32_BAND_DESK_ASSIGN(6);
-        W32_BAND_DESK_ASSIGN(7); W32_BAND_DESK_ASSIGN(8);
-        W32_BAND_DESK_ASSIGN(9); W32_BAND_DESK_ASSIGN(10);
-        W32_BAND_DESK_ASSIGN(11); W32_BAND_DESK_ASSIGN(12);
-        W32_BAND_DESK_ASSIGN(13); W32_BAND_DESK_ASSIGN(14);
-        W32_BAND_DESK_ASSIGN(15);
-#undef W32_BAND_DESK_ASSIGN
+        w32_band_site_desk_vtbl[1] =
+            (void*)w32_band_site_sub_add_ref;
+        w32_band_site_desk_vtbl[2] =
+            (void*)w32_band_site_sub_release;
+        w32_band_site_desk_vtbl[3] =
+            (void*)w32_band_site_get_window;
+        w32_band_site_desk_vtbl[4] =
+            (void*)w32_band_site_context_help;
+        w32_band_site_desk_vtbl[5] =
+            (void*)w32_band_site_set_desk_bar_site;
+        w32_band_site_desk_vtbl[6] =
+            (void*)w32_band_site_set_mode_dbc;
+        w32_band_site_desk_vtbl[7] =
+            (void*)w32_band_site_ui_activate_dbc;
+        w32_band_site_desk_vtbl[8] =
+            (void*)w32_band_site_get_size;
     }
     struct W32BandSite* site =
         (struct W32BandSite*)w32_alloc((int)sizeof(*site), 1);
@@ -2817,8 +2911,8 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
     site->command_target.owner = site;
     site->persist_stream.vtbl = w32_band_site_persist_vtbl;
     site->persist_stream.owner = site;
-    site->desk_band.vtbl = w32_band_site_desk_vtbl;
-    site->desk_band.owner = site;
+    site->desk_bar_client.vtbl = w32_band_site_desk_vtbl;
+    site->desk_bar_client.owner = site;
     if (w32_guid_equal(iid, &w32_iid_unknown) ||
         w32_guid_equal(iid, &w32_iid_band_site)) {
         *out = site;
@@ -2829,45 +2923,84 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
     --site->ref_count; // QI added one; creation ref transfers
     return W32_S_OK;
 }
+W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
+    const W32Guid* clsid, void* outer, const W32Guid* iid, void** out);
 // ---- Shell Band Site Menu ----------------------------------------
-// The tray creates this menu object inside WM_CREATE and asks
-// for its menu interface. Slots are traced individually and
-// return E_NOTIMPL until the exact methods Explorer drives are
-// measured; QI/AddRef/Release are real.
+// CLSID_BandSiteMenu: the tray creates it inside WM_CREATE,
+// sets its owner through IShellService::SetOwner, and asks for
+// IContextMenu3 for the band context menu. The menu itself has
+// no items yet (bands register theirs as they are added), so
+// QueryContextMenu adds nothing and InvokeCommand fails
+// honestly instead of pretending a command ran.
 struct W32BandSiteMenu {
-    void** vtbl;
+    void** vtbl; // IContextMenu3
     int ref_count;
+    void* owner; // IShellService owner punk
+    struct {
+        void** vtbl;
+        struct W32BandSiteMenu* owner;
+    } shell_service; // IShellService
+    struct {
+        void** vtbl;
+        struct W32BandSiteMenu* owner;
+    } with_site; // IObjectWithSite
+    struct {
+        void** vtbl;
+        struct W32BandSiteMenu* owner;
+    } band_host; // IBandHost {8D79A7D3-...}
+    struct {
+        void** vtbl;
+        struct W32BandSiteMenu* owner;
+    } cmd_target; // IOleCommandTarget
+    void* site;
 };
-static void* w32_band_site_menu_vtbl[32];
+static void* w32_band_site_menu_vtbl[8];
+static void* w32_band_site_menu_service_vtbl[4];
+static void* w32_band_site_menu_site_vtbl[5];
+static void* w32_band_site_menu_host_vtbl[6];
+static void* w32_band_site_menu_cmd_vtbl[5];
+static const W32Guid w32_iid_context_menu3 = {
+    0xBCFCE0A0u, 0xEC17, 0x11D0,
+    {0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19}};
+static const W32Guid w32_iid_band_host = {
+    0x8D79A7D3u, 0x6397, 0x48EE,
+    {0xBC, 0x1F, 0x1F, 0x02, 0x1F, 0x8F, 0xFF, 0x1C}};
+static const W32Guid w32_iid_shell_service = {
+    0x5836FB00u, 0x8187, 0x11CF,
+    {0xA1, 0x2B, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37}};
 static W32_API __attribute__((used)) w32_hresult
 w32_band_site_menu_qi(void* self, const W32Guid* iid, void** out) {
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
     if (!iid) return W32_E_POINTER;
+    struct W32BandSiteMenu* menu = (struct W32BandSiteMenu*)self;
     print("win32 trace: BandSiteMenu QueryInterface iid=");
     w32_print_guid(iid);
     print("\n");
-    // The interface the tray requested at creation
-    // {BCFCE0A0-EC17-11D0-8D10-00A0C90F2719} plus the usual
-    // site/window interfaces share this vtable for now; slot
-    // traces show which methods are actually driven.
-    static const W32Guid menu_iid = {
-        0xBCFCE0A0u, 0xEC17, 0x11D0,
-        {0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19}};
-    static const W32Guid menu_iid2 = {
-        0x5836FB00u, 0x8187, 0x11CF,
-        {0xA1, 0x2B, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37}};
-    static const W32Guid menu_iid3 = {
-        0x8D79A7D3u, 0x6397, 0x48EE,
-        {0xBC, 0x1F, 0x1F, 0x02, 0x1F, 0x8F, 0xFF, 0x1C}};
     if (w32_guid_equal(iid, &w32_iid_unknown) ||
-        w32_guid_equal(iid, &menu_iid) ||
-        w32_guid_equal(iid, &menu_iid2) ||
-        w32_guid_equal(iid, &menu_iid3) ||
-        w32_guid_equal(iid, &w32_iid_object_with_site) ||
-        w32_guid_equal(iid, &w32_iid_ole_window)) {
-        ++((struct W32BandSiteMenu*)self)->ref_count;
+        w32_guid_equal(iid, &w32_iid_context_menu3)) {
+        ++menu->ref_count;
         *out = self;
+        return W32_S_OK;
+    }
+    if (w32_guid_equal(iid, &w32_iid_shell_service)) {
+        ++menu->ref_count;
+        *out = &menu->shell_service;
+        return W32_S_OK;
+    }
+    if (w32_guid_equal(iid, &w32_iid_object_with_site)) {
+        ++menu->ref_count;
+        *out = &menu->with_site;
+        return W32_S_OK;
+    }
+    if (w32_guid_equal(iid, &w32_iid_band_host)) {
+        ++menu->ref_count;
+        *out = &menu->band_host;
+        return W32_S_OK;
+    }
+    if (w32_guid_equal(iid, &w32_iid_ole_command_target)) {
+        ++menu->ref_count;
+        *out = &menu->cmd_target;
         return W32_S_OK;
     }
     return W32_E_NOINTERFACE;
@@ -2882,80 +3015,285 @@ w32_band_site_menu_release(void* self) {
     int refs = --menu->ref_count;
     return refs > 0 ? (w32_u32)refs : 0;
 }
-#define W32_BAND_MENU_SLOT(n)                                          \
-    static W32_API __attribute__((used)) w32_hresult                  \
-        w32_band_site_menu_slot_##n(void* self, void* a, void* b,      \
-                                    void* c, void* d) {                \
-        (void)self; (void)d;                                           \
-        print("win32 trace: BandSiteMenu slot " #n " a=");             \
-        w32_trace_hex32((w32_u32)(unsigned long)a);                    \
-        print(" b=");                                                  \
-        w32_trace_hex32((w32_u32)(unsigned long)b);                    \
-        print(" c=");                                                  \
-        w32_trace_hex32((w32_u32)(unsigned long)c);                    \
-        print("\n");                                                   \
-        return W32_S_OK;                                               \
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_sub_qi(void* self, const W32Guid* iid, void** out) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    return w32_band_site_menu_qi(owner, iid, out);
+}
+static W32_API __attribute__((used)) w32_u32
+w32_band_site_menu_sub_add_ref(void* self) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    return w32_band_site_menu_add_ref(owner);
+}
+static W32_API __attribute__((used)) w32_u32
+w32_band_site_menu_sub_release(void* self) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    return w32_band_site_menu_release(owner);
+}
+// IShellService::SetOwner: keep the owner punk; the menu asks
+// it for band state when the context menu is built.
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_set_owner(void* self, void* punk_owner) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    print("win32 trace: BandSiteMenu SetOwner\n");
+    if (owner->owner)
+        ((W32ComRefFn)(*(void***)owner->owner)[2])(owner->owner);
+    owner->owner = punk_owner;
+    if (owner->owner)
+        ((W32ComRefFn)(*(void***)owner->owner)[1])(owner->owner);
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_set_site(void* self, void* site_unknown) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    if (owner->site)
+        ((W32ComRefFn)(*(void***)owner->site)[2])(owner->site);
+    owner->site = site_unknown;
+    if (owner->site)
+        ((W32ComRefFn)(*(void***)owner->site)[1])(owner->site);
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_get_site(void* self, const W32Guid* iid, void** out) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!owner->site) return W32_E_FAIL;
+    return ((W32ComQueryInterfaceFn)(*(void***)owner->site)[0])(
+        owner->site, iid, out);
+}
+// IContextMenu3 with no band items registered yet.
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_query_context_menu(void* self, void* menu,
+                                      w32_u32 index_menu,
+                                      w32_u32 id_first, w32_u32 id_last,
+                                      w32_u32 flags) {
+    (void)self; (void)menu; (void)index_menu; (void)id_first;
+    (void)id_last; (void)flags;
+    return W32_S_OK; // zero items added: severity/code = 0
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_invoke_command(void* self, void* info) {
+    (void)self; (void)info;
+    return W32_E_FAIL; // no items, so no command can run
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_get_command_string(void* self, unsigned long id,
+                                      w32_u32 type, w32_u32* reserved,
+                                      char* name, w32_u32 chars) {
+    (void)self; (void)id; (void)type; (void)reserved;
+    if (name && chars > 0) name[0] = 0;
+    return W32_E_INVALIDARG;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_handle_msg(void* self, w32_u32 msg, unsigned long w,
+                              long l) {
+    (void)self; (void)msg; (void)w; (void)l;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_handle_msg2(void* self, w32_u32 msg, unsigned long w,
+                               long l, long* result) {
+    (void)self; (void)msg; (void)w; (void)l;
+    if (result) *result = 0;
+    return W32_S_OK;
+}
+// IOleCommandTarget on the menu forwards to the owner band
+// site's command target (the tray queries band commands
+// through the menu object it holds).
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_query_status(void* self, const W32Guid* group,
+                                w32_u32 count, void* cmds,
+                                void* text) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    print("win32 trace: BandSiteMenu QueryStatus\n");
+    if (!owner->owner) return W32_E_NOTIMPL;
+    void* target = (void*)0;
+    if (((W32ComQueryInterfaceFn)(*(void***)owner->owner)[0])(
+            owner->owner, &w32_iid_ole_command_target, &target) < 0 ||
+        !target)
+        return W32_E_NOTIMPL;
+    typedef w32_hresult (*QueryStatusFn)(void*, const W32Guid*,
+                                         w32_u32, void*, void*)
+        __attribute__((ms_abi));
+    void** tv = *(void***)target;
+    w32_hresult hr = tv[3] ? ((QueryStatusFn)tv[3])(target, group,
+                                                    count, cmds, text)
+                           : W32_E_NOTIMPL;
+    ((W32ComRefFn)tv[2])(target);
+    return hr;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_exec(void* self, const W32Guid* group, w32_u32 cmd,
+                        w32_u32 options, void* in, void* out) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    print("win32 trace: BandSiteMenu Exec cmd=");
+    w32_trace_hex32(cmd);
+    print("\n");
+    if (!owner->owner) return W32_E_NOTIMPL;
+    void* target = (void*)0;
+    if (((W32ComQueryInterfaceFn)(*(void***)owner->owner)[0])(
+            owner->owner, &w32_iid_ole_command_target, &target) < 0 ||
+        !target)
+        return W32_E_NOTIMPL;
+    typedef w32_hresult (*ExecFn)(void*, const W32Guid*, w32_u32,
+                                  w32_u32, void*, void*)
+        __attribute__((ms_abi));
+    void** tv = *(void***)target;
+    w32_hresult hr = tv[4] ? ((ExecFn)tv[4])(target, group, cmd,
+                                              options, in, out)
+                           : W32_E_NOTIMPL;
+    ((W32ComRefFn)tv[2])(target);
+    return hr;
+}
+// IBandHost: create a band by CLSID and add it to the owner
+// band site. Classes this runtime does not provide (for
+// example a peopleband.dll band) fail with
+// REGDB_E_CLASSNOTREG, as on a Windows install without them.
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_create_band(void* self, const W32Guid* clsid,
+                               int available, int visible,
+                               const W32Guid* iid, void** out) {
+    struct W32BandSiteMenu* owner =
+        ((struct { void** vtbl; struct W32BandSiteMenu* owner; }*)self)
+            ->owner;
+    (void)available;
+    (void)visible;
+    print("win32 trace: BandSiteMenu CreateBand clsid=");
+    if (clsid) w32_print_guid(clsid);
+    print("\n");
+    if (!clsid || !iid || !out) return W32_E_POINTER;
+    *out = (void*)0;
+    void* band = (void*)0;
+    static const W32Guid iid_unknown_local = {
+        0x00000000u, 0x0000, 0x0000,
+        {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    w32_hresult hr = w32_shell_create_instance(
+        clsid, (void*)0, &iid_unknown_local, &band);
+    if (hr < 0) return hr;
+    if (owner->owner) {
+        void* site = (void*)0;
+        if (((W32ComQueryInterfaceFn)(*(void***)owner->owner)[0])(
+                owner->owner, &w32_iid_band_site, &site) >= 0 &&
+            site) {
+            typedef w32_hresult (*AddBandFn)(void*, void*)
+                __attribute__((ms_abi));
+            void** sv = *(void***)site;
+            if (sv[3]) ((AddBandFn)sv[3])(site, band);
+            ((W32ComRefFn)sv[2])(site);
+        }
     }
-W32_BAND_MENU_SLOT(3)
-W32_BAND_MENU_SLOT(4)
-W32_BAND_MENU_SLOT(5)
-W32_BAND_MENU_SLOT(6)
-W32_BAND_MENU_SLOT(7)
-W32_BAND_MENU_SLOT(8)
-W32_BAND_MENU_SLOT(9)
-W32_BAND_MENU_SLOT(10)
-W32_BAND_MENU_SLOT(11)
-W32_BAND_MENU_SLOT(12)
-W32_BAND_MENU_SLOT(13)
-W32_BAND_MENU_SLOT(14)
-W32_BAND_MENU_SLOT(15)
-W32_BAND_MENU_SLOT(16)
-W32_BAND_MENU_SLOT(17)
-W32_BAND_MENU_SLOT(18)
-W32_BAND_MENU_SLOT(19)
-W32_BAND_MENU_SLOT(20)
-W32_BAND_MENU_SLOT(21)
-W32_BAND_MENU_SLOT(22)
-W32_BAND_MENU_SLOT(23)
-W32_BAND_MENU_SLOT(24)
-W32_BAND_MENU_SLOT(25)
-W32_BAND_MENU_SLOT(26)
-W32_BAND_MENU_SLOT(27)
-W32_BAND_MENU_SLOT(28)
-W32_BAND_MENU_SLOT(29)
-W32_BAND_MENU_SLOT(30)
-W32_BAND_MENU_SLOT(31)
-#undef W32_BAND_MENU_SLOT
+    hr = ((W32ComQueryInterfaceFn)(*(void***)band)[0])(band, iid, out);
+    ((W32ComRefFn)(*(void***)band)[2])(band);
+    return hr;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_set_band_availability(void* self,
+                                         const W32Guid* clsid,
+                                         int available) {
+    (void)self;
+    (void)clsid;
+    (void)available;
+    return W32_E_NOTIMPL;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_menu_destroy_band(void* self, const W32Guid* clsid) {
+    (void)self;
+    (void)clsid;
+    return W32_E_NOTIMPL;
+}
 W32_SHELL_HELPER w32_hresult w32_band_site_menu_create(
     const W32Guid* iid, void** out) {
     if (!w32_band_site_menu_vtbl[0]) {
+        // IContextMenu3: IContextMenu, HandleMenuMsg,
+        // HandleMenuMsg2.
         w32_band_site_menu_vtbl[0] = (void*)w32_band_site_menu_qi;
-        w32_band_site_menu_vtbl[1] = (void*)w32_band_site_menu_add_ref;
-        w32_band_site_menu_vtbl[2] = (void*)w32_band_site_menu_release;
-#define W32_BAND_MENU_ASSIGN(n)                                        \
-    w32_band_site_menu_vtbl[n] = (void*)w32_band_site_menu_slot_##n
-        W32_BAND_MENU_ASSIGN(3); W32_BAND_MENU_ASSIGN(4);
-        W32_BAND_MENU_ASSIGN(5); W32_BAND_MENU_ASSIGN(6);
-        W32_BAND_MENU_ASSIGN(7); W32_BAND_MENU_ASSIGN(8);
-        W32_BAND_MENU_ASSIGN(9); W32_BAND_MENU_ASSIGN(10);
-        W32_BAND_MENU_ASSIGN(11); W32_BAND_MENU_ASSIGN(12);
-        W32_BAND_MENU_ASSIGN(13); W32_BAND_MENU_ASSIGN(14);
-        W32_BAND_MENU_ASSIGN(15); W32_BAND_MENU_ASSIGN(16);
-        W32_BAND_MENU_ASSIGN(17); W32_BAND_MENU_ASSIGN(18);
-        W32_BAND_MENU_ASSIGN(19); W32_BAND_MENU_ASSIGN(20);
-        W32_BAND_MENU_ASSIGN(21); W32_BAND_MENU_ASSIGN(22);
-        W32_BAND_MENU_ASSIGN(23); W32_BAND_MENU_ASSIGN(24);
-        W32_BAND_MENU_ASSIGN(25); W32_BAND_MENU_ASSIGN(26);
-        W32_BAND_MENU_ASSIGN(27); W32_BAND_MENU_ASSIGN(28);
-        W32_BAND_MENU_ASSIGN(29); W32_BAND_MENU_ASSIGN(30);
-        W32_BAND_MENU_ASSIGN(31);
-#undef W32_BAND_MENU_ASSIGN
+        w32_band_site_menu_vtbl[1] =
+            (void*)w32_band_site_menu_add_ref;
+        w32_band_site_menu_vtbl[2] =
+            (void*)w32_band_site_menu_release;
+        w32_band_site_menu_vtbl[3] =
+            (void*)w32_band_site_menu_query_context_menu;
+        w32_band_site_menu_vtbl[4] =
+            (void*)w32_band_site_menu_invoke_command;
+        w32_band_site_menu_vtbl[5] =
+            (void*)w32_band_site_menu_get_command_string;
+        w32_band_site_menu_vtbl[6] =
+            (void*)w32_band_site_menu_handle_msg;
+        w32_band_site_menu_vtbl[7] =
+            (void*)w32_band_site_menu_handle_msg2;
+        w32_band_site_menu_service_vtbl[0] =
+            (void*)w32_band_site_menu_sub_qi;
+        w32_band_site_menu_service_vtbl[1] =
+            (void*)w32_band_site_menu_sub_add_ref;
+        w32_band_site_menu_service_vtbl[2] =
+            (void*)w32_band_site_menu_sub_release;
+        w32_band_site_menu_service_vtbl[3] =
+            (void*)w32_band_site_menu_set_owner;
+        w32_band_site_menu_site_vtbl[0] =
+            (void*)w32_band_site_menu_sub_qi;
+        w32_band_site_menu_site_vtbl[1] =
+            (void*)w32_band_site_menu_sub_add_ref;
+        w32_band_site_menu_site_vtbl[2] =
+            (void*)w32_band_site_menu_sub_release;
+        w32_band_site_menu_site_vtbl[3] =
+            (void*)w32_band_site_menu_set_site;
+        w32_band_site_menu_site_vtbl[4] =
+            (void*)w32_band_site_menu_get_site;
+        // IBandHost: CreateBand, SetBandAvailability,
+        // DestroyBand.
+        w32_band_site_menu_host_vtbl[0] =
+            (void*)w32_band_site_menu_sub_qi;
+        w32_band_site_menu_host_vtbl[1] =
+            (void*)w32_band_site_menu_sub_add_ref;
+        w32_band_site_menu_host_vtbl[2] =
+            (void*)w32_band_site_menu_sub_release;
+        w32_band_site_menu_host_vtbl[3] =
+            (void*)w32_band_site_menu_create_band;
+        w32_band_site_menu_host_vtbl[4] =
+            (void*)w32_band_site_menu_set_band_availability;
+        w32_band_site_menu_host_vtbl[5] =
+            (void*)w32_band_site_menu_destroy_band;
+        w32_band_site_menu_cmd_vtbl[0] =
+            (void*)w32_band_site_menu_sub_qi;
+        w32_band_site_menu_cmd_vtbl[1] =
+            (void*)w32_band_site_menu_sub_add_ref;
+        w32_band_site_menu_cmd_vtbl[2] =
+            (void*)w32_band_site_menu_sub_release;
+        w32_band_site_menu_cmd_vtbl[3] =
+            (void*)w32_band_site_menu_query_status;
+        w32_band_site_menu_cmd_vtbl[4] =
+            (void*)w32_band_site_menu_exec;
     }
     struct W32BandSiteMenu* menu =
         (struct W32BandSiteMenu*)w32_alloc((int)sizeof(*menu), 1);
     if (!menu) return W32_E_OUTOFMEMORY;
     menu->vtbl = w32_band_site_menu_vtbl;
     menu->ref_count = 1;
+    menu->shell_service.vtbl = w32_band_site_menu_service_vtbl;
+    menu->shell_service.owner = menu;
+    menu->with_site.vtbl = w32_band_site_menu_site_vtbl;
+    menu->with_site.owner = menu;
+    menu->band_host.vtbl = w32_band_site_menu_host_vtbl;
+    menu->band_host.owner = menu;
+    menu->cmd_target.vtbl = w32_band_site_menu_cmd_vtbl;
+    menu->cmd_target.owner = menu;
     if (w32_guid_equal(iid, &w32_iid_unknown)) {
         *out = menu;
         return W32_S_OK;
