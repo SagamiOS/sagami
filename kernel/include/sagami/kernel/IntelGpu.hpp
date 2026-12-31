@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sagami/kernel/GpuInfo.hpp"
 #include "sagami/kernel/Pci.hpp"
 
 #include <stdint.h>
@@ -74,6 +75,15 @@ struct IntelGpuInfo {
     uint64_t stolen_base = 0;
     uint64_t stolen_size = 0;
     uint32_t gmch_raw = 0;
+    // Conventional PCI capabilities (PM/MSI/PCIe/MSI-X) and link
+    // state. Extended capabilities (ReBAR etc.) stay unknown:
+    // they need ECAM, which is not implemented. See GpuInfo.hpp.
+    PciCapabilityInfo capabilities;
+    // True once the DSM range has been explicitly reserved in
+    // the physical-memory allocator, so no other allocation can
+    // be handed frames the firmware set aside for the GPU. This
+    // is protection, not use: nothing reads or writes DSM yet.
+    bool stolen_reserved = false;
 };
 
 // True for PCI vendor 0x8086 with display class 0x03 (any subclass:

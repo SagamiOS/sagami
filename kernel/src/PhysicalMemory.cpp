@@ -238,6 +238,16 @@ void initializePhysicalMemory(const Multiboot2Info* info) {
     serialWrite("\n");
 }
 
+void reservePhysicalRange(uint64_t base, uint64_t size) {
+    if (!g_initialized || size == 0 || base >= kManagedLimit) {
+        return;
+    }
+    const uint64_t end = base + size;
+    // Overflow wraps to a small end; treat that as "to the limit"
+    // rather than reserving nothing.
+    markReserved(base, end > base ? end : kManagedLimit);
+}
+
 uintptr_t allocateFrames(uint32_t frame_count) {
     if (!g_initialized || frame_count == 0 || frame_count > g_total_frames - g_used_frames) {
         return 0;

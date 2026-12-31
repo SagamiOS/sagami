@@ -133,6 +133,7 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/File.cpp \
 	kernel/src/Font.cpp \
 	kernel/src/Framebuffer.cpp \
+	kernel/src/GpuInfo.cpp \
 	kernel/src/Gdt.cpp \
 	kernel/src/Hardware.cpp \
 	kernel/src/NvidiaGpu.cpp \

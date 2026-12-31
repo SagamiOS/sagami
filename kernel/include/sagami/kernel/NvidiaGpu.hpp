@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sagami/kernel/GpuInfo.hpp"
 #include "sagami/kernel/Pci.hpp"
 
 #include <stdint.h>
@@ -142,6 +143,10 @@ struct NvidiaGpuInfo {
     PciBarInfo bars[6] {};
     bool bar_present[6] {};
     NvidiaGpuVramInfo vram;
+    // Conventional PCI capabilities (PM/MSI/PCIe/MSI-X) and link
+    // state. Extended capabilities (ReBAR etc.) stay unknown:
+    // they need ECAM, which is not implemented. See GpuInfo.hpp.
+    PciCapabilityInfo capabilities;
 };
 
 // True for PCI vendor 0x10DE with display class 0x03 (any

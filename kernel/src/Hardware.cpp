@@ -82,6 +82,31 @@ void appendSize(char* out, uint32_t& index, uint32_t capacity, uint64_t bytes) {
 // BAR/DSM report goes to the serial log; this keeps the list file
 // (a fixed 2 KiB virtual file) readable without truncating the
 // generic table on typical machines.
+// Compact capability tail shared by the Intel/NVIDIA summaries:
+// interrupt mechanism presence and PCIe link, with extended
+// capabilities (ReBAR etc.) honestly unknown without ECAM.
+void appendCapsSummary(char* out, uint32_t& index, uint32_t capacity,
+                       const PciCapabilityInfo& caps) {
+    if (caps.msix_present) {
+        appendText(out, index, capacity, " MSI-X");
+    } else if (caps.msi_present) {
+        appendText(out, index, capacity, " MSI");
+    }
+    if (caps.pcie_present) {
+        appendText(out, index, capacity, " PCIe link=");
+        if (caps.link_known) {
+            appendText(out, index, capacity,
+                       pciLinkSpeedName(caps.link_current_speed));
+            appendText(out, index, capacity, "x");
+            appendDecimal(out, index, capacity,
+                          caps.link_current_width);
+        } else {
+            appendText(out, index, capacity, "unknown");
+        }
+    }
+    appendText(out, index, capacity, " ReBAR=unknown");
+}
+
 void appendIntelGpuSummary(char* out, uint32_t& index, uint32_t capacity) {
     appendText(out, index, capacity,
                "\nIntel GPU (Phase 1 detection only; no acceleration, "
@@ -142,6 +167,7 @@ void appendIntelGpuSummary(char* out, uint32_t& index, uint32_t capacity) {
                 appendText(out, index, capacity, "unknown");
             }
         }
+        appendCapsSummary(out, index, capacity, info.capabilities);
         appendText(out, index, capacity, "\n");
     }
 }
@@ -310,7 +336,9 @@ void appendNvidiaGpuSummary(char* out, uint32_t& index,
         appendText(out, index, capacity, " ");
         appendText(out, index, capacity,
                    nvidiaGpuSegmentName(info.classification.segment));
-        appendText(out, index, capacity, " VRAM unknown (Phase 1)\n");
+        appendText(out, index, capacity, " VRAM unknown (Phase 1)");
+        appendCapsSummary(out, index, capacity, info.capabilities);
+        appendText(out, index, capacity, "\n");
     }
 }
 

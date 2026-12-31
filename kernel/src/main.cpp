@@ -10,6 +10,7 @@
 #include "sagami/kernel/Hardware.hpp"
 #include "sagami/kernel/Hda.hpp"
 #include "sagami/kernel/Idt.hpp"
+#include "sagami/kernel/IntelGpu.hpp"
 #include "sagami/kernel/Multiboot.hpp"
 #include "sagami/kernel/Network.hpp"
 #include "sagami/kernel/PhysicalMemory.hpp"
@@ -113,6 +114,13 @@ extern "C" void kernel_main(uintptr_t multiboot_magic, uintptr_t multiboot_info)
 
         boot.stage("Memory and ACPI");
         initializePhysicalMemory(info);
+        // Intel GPU detection is PCI-config only (no MMIO), so it
+        // is safe this early, and it must be: probing reserves
+        // the firmware stolen-memory range in the frame allocator
+        // before any driver allocation can be handed those frames.
+        // initializeHardwareDevices() re-runs the scan later for
+        // the device list; probing is idempotent.
+        initializeIntelGpus();
         initializeBootModules(info);
         initializeAcpiPower(info);
         boot.stage("Interrupt controller and processors");

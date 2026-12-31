@@ -1,5 +1,6 @@
 #include "sagami/kernel/IntelGpu.hpp"
 
+#include "sagami/kernel/PhysicalMemory.hpp"
 #include "sagami/kernel/Serial.hpp"
 
 namespace sagami::kernel {
@@ -548,8 +549,22 @@ void logGpu(const IntelGpuInfo& info) {
         }
         serialWrite(" gmch=");
         serialWriteHexFixed(info.gmch_raw, 8);
+        if (info.stolen_reserved) {
+            serialWrite(" reserved-in-pmm");
+        }
         serialWrite("\n");
     }
+    const PciCommandState command = decodePciCommand(info.command);
+    serialWrite("intel-gpu:   decode mem=");
+    serialWrite(command.memory_decode ? "on" : "off");
+    serialWrite(" io=");
+    serialWrite(command.io_decode ? "on" : "off");
+    serialWrite(" bus-master=");
+    serialWrite(command.bus_master ? "on" : "off");
+    serialWrite(" intx=");
+    serialWrite(command.intx_disabled ? "disabled" : "enabled");
+    serialWrite("\n");
+    logPciCapabilities("intel-gpu:   ", info.capabilities);
 }
 
 // Decode the firmware Data Stolen Memory reservation for an
@@ -636,6 +651,15 @@ void probeGpu(const PciDevice& pci) {
         }
     }
     probeStolenMemory(info);
+    if (info.stolen_known) {
+        // Firmware sometimes reports DSM as ordinary available
+        // memory. Reserve it explicitly so no allocation is ever
+        // handed frames set aside for the GPU. This protects the
+        // range; it does not use it (no GGTT or scanout writes).
+        reservePhysicalRange(info.stolen_base, info.stolen_size);
+        info.stolen_reserved = true;
+    }
+    info.capabilities = probePciCapabilities(pci);
     g_gpus[g_gpu_count++] = info;
     logGpu(info);
 }

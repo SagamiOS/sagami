@@ -335,6 +335,17 @@ void logGpu(const NvidiaGpuInfo& info) {
         serialWrite("unknown");
     }
     serialWrite(" vram=unknown (not probed in Phase 1)\n");
+    const PciCommandState command = decodePciCommand(info.command);
+    serialWrite("nvidia:   decode mem=");
+    serialWrite(command.memory_decode ? "on" : "off");
+    serialWrite(" io=");
+    serialWrite(command.io_decode ? "on" : "off");
+    serialWrite(" bus-master=");
+    serialWrite(command.bus_master ? "on" : "off");
+    serialWrite(" intx=");
+    serialWrite(command.intx_disabled ? "disabled" : "enabled");
+    serialWrite("\n");
+    logPciCapabilities("nvidia:   ", info.capabilities);
 }
 
 void scanCallback(const PciDevice& device, void*) {
@@ -365,6 +376,7 @@ void scanCallback(const PciDevice& device, void*) {
     info.interrupt_pin = static_cast<uint8_t>((interrupt >> 8) & 0xFFu);
     probeBars(info);
     deriveVramInfo(info);
+    info.capabilities = probePciCapabilities(device);
     ++g_gpu_count;
     logGpu(info);
 }
