@@ -1336,3 +1336,39 @@ Verification status (QEMU, genuine Windows 10 Explorer):
    Explorer taskbar)
 7. Explorer desktop: FAIL (not reached)
 8. File manager window: FAIL (not reached)
+
+## Taskbar / desktop / file-manager rendering pass
+
+The `{EB0FE175-...}` interface is `IDeskBarClient`
+(`SetDeskBarSite` / `SetModeDBC` / `UIActivateDBC` / `GetSize`),
+not a docking-window interface; it is now implemented as such,
+with the site punk retained. `CLSID_BandSiteMenu` is split into
+real sub-objects: `IContextMenu3` (no band items registered
+yet, so `QueryContextMenu` adds none), `IShellService`
+(`SetOwner` retains the owner), `IObjectWithSite`, `IBandHost`
+(`CreateBand` creates the band class through the normal COM
+registry and adds it to the owner site; classes this runtime
+does not provide fail with `REGDB_E_CLASSNOTREG`), and
+`IOleCommandTarget` forwarding to the owner site. BandSite
+`Exec` is honest per command: `DBID_BANDINFOCHANGED`,
+`DBID_DELAYINIT` and `DBID_FINISHINIT` succeed,
+`DBID_SHOWONLY` shows/hides the rebar window, other commands
+return `E_NOTIMPL`. `AddBand` now hosts the band: it calls
+`IObjectWithSite::SetSite`, reparents the band window into the
+rebar window and calls `IDeskBand::ShowDW(TRUE)`.
+
+Measured in QEMU with genuine Explorer after these changes:
+the tray still sizes to `0,692 1024x40` with the same child
+layout, and still faults at Explorer RVA 0x1D9C1 reading the
+NULL +0x60 member while adding a band, after
+`IUnknown_Exec` DBID_DELAYINIT. The tray is still hidden;
+`ShowWindow`, tray `WM_PAINT`, taskbar drawing, desktop and
+file manager remain unreached. The +0x60 member is set from
+the tray object in the wrapper constructor, so something
+between construction and band-adding clears or never sets it;
+that is the next stopping point to isolate.
+
+Tests (QEMU): `band_site_test` (new), `tray_window_test` and
+`shell_test` PASS (exit code 0). All 41 Win32 test PEs build.
+Genuine Explorer: NO-EXIT (fault above). Notepad regression
+was not re-run in this pass.
