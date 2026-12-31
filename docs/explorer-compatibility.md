@@ -1294,31 +1294,45 @@ notify window's children. That path needed, and now has:
   updown/datetime/monthcal/IP-address/link/combobox-ex class
   names), whose absence made TrayNotifyWnd creation fail.
 
-Current stopping point: after IMEModeButton creation inside
-TrayInputIndicator, Explorer faults on a NULL+0xA2 read. The
-tray is still `0,0 0x0` and hidden; sizing, appbar,
-`ShowWindow`, `WM_PAINT` and taskbar drawing are not reached.
-Imports measure 1,115 of 1,292 implemented (177 missing);
-Notepad remains 301/301 and passes in QEMU.
+Current stopping point: the tray `WM_CREATE` now succeeds.
+The NULL+0xA2 fault was the unimplemented-import stub writing
+its index into `rdi`, which is callee-saved in the MS x64 ABI;
+the stub now uses `r10`. COM vtable slots in the Explorer
+shell/misc layers were SysV-ABI and read `this` from `rdi`;
+they are now `ms_abi`. The Shell Rebar BandSite
+(`{ECD4FC4D-...}`, aggregated by Explorer's wrapper) and Shell
+Band Site Menu (`{ECD4FC4E-...}`) are implemented: IBandSite,
+IObjectWithSite, IOleWindow (owns a real `ReBarWindow32`
+child), IOleCommandTarget, IPersistStream, and the
+`{EB0FE175-...}` docking interface Explorer asks for.
+`IUnknown_Exec` (shlwapi #164) forwards to IOleCommandTarget,
+and `OpenRegStream` (shell32 #85, wide strings) returns an
+empty stream for missing values instead of NULL.
+
+Measured in QEMU with genuine Explorer: `Shell_TrayWnd`
+`WM_CREATE` result=1, tray sized `0,692 1024x40`, Start
+`0,0 48x38`, search `48,0 320x38`, Task View `368,0 48x38`,
+rebar `416,0 540x38`, TrayNotify `956,0 66x38`. The tray is
+still hidden (`visible=0`); `ShowWindow` for the tray itself,
+tray `WM_PAINT` and taskbar drawing are not reached yet.
+After `SetBandSiteInfo`, `Exec` cmd 0, `OpenRegStream` and
+BandSite `IPersistStream::Load`, Explorer faults reading a
+NULL member at offset +0x60 while adding a band
+(Explorer RVA 0x1D9C1). That member is the next stopping
+point; desktop (Progman/WorkerW) and the file-manager window
+remain unreached. Notepad regression was not re-run in this
+pass; `explorer_stop_test`, `tray_window_test` and
+`shell_view_test` ran without exceptions but did not exit
+within the harness window, so they are not counted as PASS.
 
 Verification status (QEMU, genuine Windows 10 Explorer):
 
 1. Explorer load / shell thread / SEH: PASS
-2. `Shell_TrayWnd` created, tray `WM_CREATE` runs: PASS
-   (still returns -1, now much later: Task View, search,
-   DynamicContent2 and TrayNotify children are created first)
-3. `Shell_TrayWnd` shown: FAIL (not reached)
-4. Tray `WM_PAINT`: FAIL (not reached)
-5. Taskbar drawn on screen: FAIL (screenshot shows no
+2. `Shell_TrayWnd` created, tray `WM_CREATE` succeeds: PASS
+3. Tray sizing and child layout: PASS (see rects above)
+4. `Shell_TrayWnd` shown: FAIL (not reached)
+5. Tray `WM_PAINT`: FAIL (not reached)
+6. Taskbar drawn on screen: FAIL (screenshot shows no
    Explorer taskbar)
-6. Explorer desktop: FAIL (not reached)
-7. File manager window: FAIL (not reached)
-
-Regression checks: `tray_window_test`, `hello`,
-`notepad_api_test`, `shell_test`, `winui_activation_test`,
-`coop_thread_test`, `shell_view_test`, `gui_gdi_com_test` and
-genuine Notepad PASS in QEMU; `child_window` and `seh_test`
-did not exit within the harness window in the same run
-(timing, not counted as PASS). Next step: the NULL+0xA2 fault
-after IMEModeButton creation, then tray sizing/appbar/show/
-paint.
+7. Explorer desktop: FAIL (not reached)
+8. File manager window: FAIL (not reached)

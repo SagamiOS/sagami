@@ -584,7 +584,7 @@ static const W32Guid w32_m2_iid_agile_reference __attribute__((used)) = {
     {0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2}};
 struct W32M2Agile { void** vtbl; int refs; void* unknown; W32Guid iid; };
 static void* w32_m2_agile_vtbl[4] __attribute__((used));
-W32_M2_HELPER w32_hresult w32_m2_agile_query(void* self,
+W32_M2_API w32_hresult w32_m2_agile_query(void* self,
                                              const W32Guid* iid, void** out) {
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
@@ -597,7 +597,7 @@ W32_M2_HELPER w32_hresult w32_m2_agile_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_M2_HELPER w32_hresult w32_m2_agile_resolve(void* self,
+W32_M2_API w32_hresult w32_m2_agile_resolve(void* self,
                                                const W32Guid* iid,
                                                void** out) {
     struct W32M2Agile* agile = (struct W32M2Agile*)self;
@@ -698,6 +698,39 @@ W32_M2_API w32_hresult w32_IUnknown_GetWindow(void* unknown, void** hwnd) {
     hr = vtbl && vtbl[3] ? ((GetWindowFn)vtbl[3])(ole_window, hwnd)
                          : W32_E_NOTIMPL;
     w32_m2_release(ole_window);
+    return hr;
+}
+
+// IUnknown_Exec (shlwapi ordinal 164): QI IOleCommandTarget and
+// forward Exec. The tray drives the band site this way
+// (CGID_DeskBand commands) while loading band state.
+W32_M2_API w32_hresult w32_IUnknown_Exec(void* unknown,
+                                         const W32Guid* cmd_group,
+                                         w32_u32 cmd_id, w32_u32 cmd_opt,
+                                         void* in, void* out) {
+    static const W32Guid iid_ole_command_target = {
+        0xB722BCCBu, 0x4E68, 0x101B,
+        {0xA2, 0xBC, 0x00, 0xAA, 0x00, 0x40, 0x47, 0x70}};
+    void* target = (void*)0;
+    w32_hresult hr = w32_m2_qi(unknown, &iid_ole_command_target, &target);
+    print("win32 trace: IUnknown_Exec cmd=");
+    print_uint(cmd_id);
+    print(" punk="); w32_trace_hex32((w32_u32)(unsigned long)unknown); print(" group=");
+    w32_print_guid(cmd_group);
+    print(" qi=");
+    w32_trace_hex32(hr);
+    print("\n");
+    if (hr < 0) return hr;
+    typedef w32_hresult (*ExecFn)(void*, const W32Guid*, w32_u32,
+                                  w32_u32, void*, void*)
+        __attribute__((ms_abi));
+    void** vtbl = w32_m2_vtbl_of(target);
+    // IOleCommandTarget: QueryStatus slot 3, Exec slot 4.
+    hr = vtbl && vtbl[4]
+             ? ((ExecFn)vtbl[4])(target, cmd_group, cmd_id, cmd_opt, in,
+                                 out)
+             : W32_E_NOTIMPL;
+    w32_m2_release(target);
     return hr;
 }
 
@@ -905,21 +938,33 @@ W32_M2_API void* w32_SHOpenRegStream2W(void* key,
                                        const unsigned short* sub_key,
                                        const unsigned short* value,
                                        w32_u32 mode) {
-    if (mode & 0x3u) { // STGM_WRITE / STGM_READWRITE: no write-back
-        w32_last_error = W32_M2_NOTIMPL_WIN32;
-        return (void*)0;
-    }
+    (void)mode;
     unsigned char raw[W32_REG_DATA_CAP];
     w32_u32 size = sizeof(raw);
     int status = w32_RegGetValueW(key, sub_key, value, 0xFFFFu,
                                   (w32_u32*)0, raw, &size);
     if (status != 0) {
-        w32_last_error = (w32_u32)status;
-        return (void*)0;
+        // A missing value is an empty stream, not a failure:
+        // the tray loads band state from these streams and
+        // dereferences the result without a NULL check, exactly
+        // as it can on Windows where the stream is created.
+        // Writes are not persisted back to the registry yet.
+        size = 0;
     }
     struct W32EsStream* stream = w32_es_stream_new(raw, size);
     if (!stream) w32_last_error = 8;
     return stream;
+}
+// OpenRegStream (shell32 ordinal 85): same stream over a
+// registry value. The genuine Explorer passes wide strings
+// here (measured in QEMU: narrow reading gave sub="D"
+// value="T" from UTF-16 text), so this is the wide form.
+W32_M2_API void* w32_SHOpenRegStreamW(void* key,
+                                      const unsigned short* sub_key,
+                                      const unsigned short* value,
+                                      w32_u32 mode) {
+    print("win32 trace: OpenRegStream\n");
+    return w32_SHOpenRegStream2W(key, sub_key, value, mode);
 }
 
 // ---- security: SID / ACL / security descriptors (advapi32) --------------
@@ -1512,7 +1557,7 @@ static const W32Guid w32_m2_iid_restricted_error __attribute__((used)) = {
     {0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E}};
 struct W32M2Restricted { void** vtbl; int refs; };
 static void* w32_m2_restricted_vtbl[5] __attribute__((used));
-W32_M2_HELPER w32_hresult w32_m2_restricted_query(void* self,
+W32_M2_API w32_hresult w32_m2_restricted_query(void* self,
                                                   const W32Guid* iid,
                                                   void** out) {
     if (!out) return W32_E_POINTER;
@@ -1526,7 +1571,7 @@ W32_M2_HELPER w32_hresult w32_m2_restricted_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_M2_HELPER w32_hresult w32_m2_restricted_details(
+W32_M2_API w32_hresult w32_m2_restricted_details(
     void* self, unsigned short** description, w32_hresult* error,
     unsigned short** restricted_description,
     unsigned short** capability_sid) {
@@ -1539,7 +1584,7 @@ W32_M2_HELPER w32_hresult w32_m2_restricted_details(
     if (capability_sid) *capability_sid = (unsigned short*)0;
     return W32_S_OK;
 }
-W32_M2_HELPER w32_hresult w32_m2_restricted_reference(
+W32_M2_API w32_hresult w32_m2_restricted_reference(
     void* self, unsigned short** reference) {
     (void)self;
     if (!reference) return W32_E_POINTER;
@@ -1732,7 +1777,7 @@ struct W32M2Assoc {
     int initialised;
 };
 static void* w32_m2_assoc_vtbl[8] __attribute__((used));
-W32_M2_HELPER w32_hresult w32_m2_assoc_query(void* self,
+W32_M2_API w32_hresult w32_m2_assoc_query(void* self,
                                              const W32Guid* iid, void** out) {
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
@@ -1745,7 +1790,7 @@ W32_M2_HELPER w32_hresult w32_m2_assoc_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_M2_HELPER w32_hresult w32_m2_assoc_init(void* self, w32_u32 flags,
+W32_M2_API w32_hresult w32_m2_assoc_init(void* self, w32_u32 flags,
                                             const unsigned short* assoc,
                                             void* progid_key, void* hwnd) {
     (void)flags; (void)progid_key; (void)hwnd;
@@ -1755,7 +1800,7 @@ W32_M2_HELPER w32_hresult w32_m2_assoc_init(void* self, w32_u32 flags,
     object->initialised = 1;
     return W32_S_OK;
 }
-W32_M2_HELPER w32_hresult w32_m2_assoc_get_string(
+W32_M2_API w32_hresult w32_m2_assoc_get_string(
     void* self, w32_u32 flags, int query, const unsigned short* extra,
     unsigned short* out, w32_u32* size) {
     struct W32M2Assoc* object = (struct W32M2Assoc*)self;
@@ -1764,7 +1809,7 @@ W32_M2_HELPER w32_hresult w32_m2_assoc_get_string(
     w32_copy_to_wstr(assoc_w, 260, object->assoc);
     return w32_AssocQueryStringW(flags, query, assoc_w, extra, out, size);
 }
-W32_M2_HELPER w32_hresult w32_m2_assoc_get_key(void* self, w32_u32 flags,
+W32_M2_API w32_hresult w32_m2_assoc_get_key(void* self, w32_u32 flags,
                                                int query,
                                                const unsigned short* extra,
                                                void** key) {
@@ -2525,7 +2570,7 @@ struct W32M2StgMedium {
     void* handle;
     void* unknown_for_release;
 };
-W32_M2_HELPER w32_hresult w32_m2_data_object_query(void* self,
+W32_M2_API w32_hresult w32_m2_data_object_query(void* self,
                                                    const W32Guid* iid,
                                                    void** out) {
     if (!out) return W32_E_POINTER;
@@ -2543,7 +2588,7 @@ W32_M2_HELPER int w32_m2_format_is_hdrop(const struct W32M2FormatEtc* format) {
     return format && format->format == 15 && // CF_HDROP
            (format->aspect & 1) && (format->tymed & 1); // CONTENT/HGLOBAL
 }
-W32_M2_HELPER w32_hresult w32_m2_data_object_get_data(
+W32_M2_API w32_hresult w32_m2_data_object_get_data(
     void* self, struct W32M2FormatEtc* format, struct W32M2StgMedium* medium) {
     struct W32M2DataObject* object = (struct W32M2DataObject*)self;
     if (!format || !medium) return W32_E_POINTER;
@@ -2583,14 +2628,14 @@ W32_M2_HELPER w32_hresult w32_m2_data_object_get_data(
     medium->handle = block;
     return W32_S_OK;
 }
-W32_M2_HELPER w32_hresult w32_m2_data_object_query_get_data(
+W32_M2_API w32_hresult w32_m2_data_object_query_get_data(
     void* self, struct W32M2FormatEtc* format) {
     (void)self;
     return w32_m2_format_is_hdrop(format)
                ? W32_S_OK
                : (w32_hresult)0x80040064u; // DV_E_FORMATETC
 }
-W32_M2_HELPER w32_hresult w32_m2_data_object_advise_unsupported(void* self) {
+W32_M2_API w32_hresult w32_m2_data_object_advise_unsupported(void* self) {
     (void)self;
     return (w32_hresult)0x80040003u; // OLE_E_ADVISENOTSUPPORTED
 }

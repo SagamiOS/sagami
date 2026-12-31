@@ -117,9 +117,14 @@ static void w32_install_teb(void* image) {
 static void w32_remove_teb(void) { sagami_set_user_gs_base((void*)0); }
 
 // One stub per missing import so the log can name it. Each stub is
-// 16 bytes: mov edi, index; jmp w32_stub_handler. The handler is
-// ms_abi-shaped at entry (rcx..r9 hold the caller's arguments) and
-// returns 0 in rax.
+// 16 bytes: mov r10d, index; jmp w32_stub_trampoline. The index
+// must ride in a volatile register: rdi is callee-saved in the MS
+// x64 ABI, and an earlier mov edi, index destroyed the caller's
+// object pointer across every unimplemented import (the genuine
+// Explorer faulted on NULL+0xA2 after creating IMEModeButton and
+// calling USER32 #2005). The trampoline preserves the MS
+// callee-saved registers the SysV handler may clobber (rdi/rsi)
+// and returns 0 in rax.
 static unsigned char w32_stub_code[W32_MAX_STUBS * 16]
     __attribute__((aligned(4096)));
 
@@ -136,14 +141,14 @@ __attribute__((used)) w32_i64 w32_stub_handler(int index) {
 __asm__(
     ".globl w32_stub_trampoline\n"
     "w32_stub_trampoline:\n"
-    // edi = stub index (set by the stub). Preserve the MS argument
-    // registers across the SysV call by moving index to edi (SysV
-    // first arg) and keeping rcx..r9 untouched; the handler only
-    // reads edi.
+    // r10d = stub index (set by the stub, volatile in MS x64).
+    // Save rdi/rsi (MS callee-saved, SysV argument registers),
+    // then move the index to edi (SysV first argument).
     "push %rbp\n"
     "mov %rsp, %rbp\n"
     "push %rdi\n"
     "push %rsi\n"
+    "mov %r10d, %edi\n"
     "and $-16, %rsp\n"
     "call w32_stub_handler\n"
     "lea -16(%rbp), %rsp\n"
@@ -176,18 +181,19 @@ static void* w32_make_stub(const char* dll, const char* name) {
     for (int i = 0; i <= wpos; ++i)
         w32_stub_names[index][i] = wanted[i];
     unsigned char* code = w32_stub_code + index * 16;
-    code[0] = 0xBF; // mov edi, imm32
-    code[1] = (unsigned char)(index & 0xFF);
-    code[2] = (unsigned char)((index >> 8) & 0xFF);
-    code[3] = 0;
+    code[0] = 0x41; // mov r10d, imm32 (volatile; never rdi)
+    code[1] = 0xBA;
+    code[2] = (unsigned char)(index & 0xFF);
+    code[3] = (unsigned char)((index >> 8) & 0xFF);
     code[4] = 0;
-    code[5] = 0xE9; // jmp rel32
-    long rel = (long)((unsigned char*)w32_stub_trampoline - (code + 10));
-    code[6] = (unsigned char)(rel & 0xFF);
-    code[7] = (unsigned char)((rel >> 8) & 0xFF);
-    code[8] = (unsigned char)((rel >> 16) & 0xFF);
-    code[9] = (unsigned char)((rel >> 24) & 0xFF);
-    for (int i = 10; i < 16; ++i) code[i] = 0xCC;
+    code[5] = 0;
+    code[6] = 0xE9; // jmp rel32
+    long rel = (long)((unsigned char*)w32_stub_trampoline - (code + 11));
+    code[7] = (unsigned char)(rel & 0xFF);
+    code[8] = (unsigned char)((rel >> 8) & 0xFF);
+    code[9] = (unsigned char)((rel >> 16) & 0xFF);
+    code[10] = (unsigned char)((rel >> 24) & 0xFF);
+    for (int i = 11; i < 16; ++i) code[i] = 0xCC;
     return code;
 }
 

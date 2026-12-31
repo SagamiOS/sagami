@@ -13,6 +13,67 @@
 
 __declspec(dllimport) void* LoadLibraryA(const char*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
+// Real USER32 entry point this layer does not implement yet, so
+// the loader binds it to the unimplemented-import stub. Calling
+// it must return 0 and preserve every MS callee-saved register
+// (the stub once loaded its index into edi and destroyed the
+// genuine Explorer's object pointer).
+__declspec(dllimport) int GetTouchInputInfo(void*, unsigned int,
+                                           void*, int);
+// Calls fn with sentinel values in rbx/rdi/rsi/r12 and returns a
+// mask of the registers that survived (15 = all), or -1 when the
+// stub did not return 0.
+__asm__(".globl stub_probe\n"
+        "stub_probe:\n"
+        "push %rbx\n"
+        "push %rdi\n"
+        "push %rsi\n"
+        "push %r12\n"
+        "sub $40, %rsp\n"
+        "mov %rcx, %rax\n"
+        "movabs $0x1111111111111111, %rbx\n"
+        "movabs $0x2222222222222222, %rdi\n"
+        "movabs $0x3333333333333333, %rsi\n"
+        "movabs $0x4444444444444444, %r12\n"
+        "xor %ecx, %ecx\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "xor %r9d, %r9d\n"
+        "call *%rax\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "xor %eax, %eax\n"
+        "movabs $0x1111111111111111, %rcx\n"
+        "cmp %rcx, %rbx\n"
+        "jne 2f\n"
+        "or $1, %eax\n"
+        "2:\n"
+        "movabs $0x2222222222222222, %rcx\n"
+        "cmp %rcx, %rdi\n"
+        "jne 3f\n"
+        "or $2, %eax\n"
+        "3:\n"
+        "movabs $0x3333333333333333, %rcx\n"
+        "cmp %rcx, %rsi\n"
+        "jne 4f\n"
+        "or $4, %eax\n"
+        "4:\n"
+        "movabs $0x4444444444444444, %rcx\n"
+        "cmp %rcx, %r12\n"
+        "jne 5f\n"
+        "or $8, %eax\n"
+        "5:\n"
+        "jmp 6f\n"
+        "1:\n"
+        "mov $-1, %eax\n"
+        "6:\n"
+        "add $40, %rsp\n"
+        "pop %r12\n"
+        "pop %rsi\n"
+        "pop %rdi\n"
+        "pop %rbx\n"
+        "ret\n");
+int stub_probe(void* fn);
 
 static int failures;
 static char report[4096];
@@ -83,6 +144,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
     void* gdi32 = LoadLibraryA("gdi32.dll");
     void* ntdll = LoadLibraryA("ntdll.dll");
     check(shcore && kernel32 && gdi32 && ntdll, "system DLLs load");
+    check(stub_probe((void*)GetTouchInputInfo) == 15,
+          "unimplemented-import stub preserves callee-saved regs");
 
     SHQueueFn queue =
         (SHQueueFn)GetProcAddress(shcore, "SHQueueUserWorkItem");

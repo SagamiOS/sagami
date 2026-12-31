@@ -300,3 +300,4 @@ EnumPropsExA
 EnumPropsExW
 SendMessageTimeoutW
 GetWindowCompositionAttribute
+GetTouchInputInfo

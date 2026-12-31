@@ -30,6 +30,13 @@
 // #8/#9 are NOT SysAllocStringLen/SysReAllocStringLen and
 // #15/#16/#23/#24 are SafeArray, not Variant, entry points.
 
+// W32_ES_API is ms_abi: every function a real program can reach
+// (imports and COM vtable slots alike) must use it, because the
+// caller passes `this`/arguments in rcx/rdx/r8/r9. Vtable slots
+// once pointed at SysV helpers and only worked while rdi happened
+// to hold the object pointer; the genuine Explorer faulted in
+// AddRef with rdi=1 during tray layout. W32_ES_HELPER is for
+// internal calls only.
 #define W32_ES_API static W32_API __attribute__((used))
 #define W32_ES_HELPER static __attribute__((used))
 
@@ -231,18 +238,18 @@ struct W32EsCom {
     void** vtbl;
     int refs;
 };
-W32_ES_HELPER w32_u32 w32_es_com_add_ref(void* self) {
+W32_ES_API w32_u32 w32_es_com_add_ref(void* self) {
     struct W32EsCom* com = (struct W32EsCom*)self;
     return (w32_u32)++com->refs;
 }
-W32_ES_HELPER w32_u32 w32_es_com_release(void* self) {
+W32_ES_API w32_u32 w32_es_com_release(void* self) {
     struct W32EsCom* com = (struct W32EsCom*)self;
     int refs = --com->refs;
     return refs > 0 ? (w32_u32)refs : 0;
 }
 // Unimplemented vtable slot. x64 callers clean the stack, so one
 // stub serves every arity; the slot returns E_NOTIMPL honestly.
-W32_ES_HELPER w32_hresult w32_es_notimpl_slot(void* self) {
+W32_ES_API w32_hresult w32_es_notimpl_slot(void* self) {
     (void)self;
     return W32_E_NOTIMPL;
 }
@@ -1072,7 +1079,7 @@ W32_ES_HELPER w32_hresult w32_es_file_property(
         return W32_S_FALSE;
     }
 }
-W32_ES_HELPER w32_hresult w32_es_store_query(void* self,
+W32_ES_API w32_hresult w32_es_store_query(void* self,
                                              const W32Guid* iid,
                                              void** out) {
     if (!out) return W32_E_POINTER;
@@ -1086,7 +1093,7 @@ W32_ES_HELPER w32_hresult w32_es_store_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_ES_HELPER w32_hresult w32_es_store_count(void* self, w32_u32* count) {
+W32_ES_API w32_hresult w32_es_store_count(void* self, w32_u32* count) {
     struct W32EsPropertyStore* store = (struct W32EsPropertyStore*)self;
     if (!count) return W32_E_POINTER;
     w32_u32 total = 0;
@@ -1100,7 +1107,7 @@ W32_ES_HELPER w32_hresult w32_es_store_count(void* self, w32_u32* count) {
     *count = total;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_store_at(
+W32_ES_API w32_hresult w32_es_store_at(
     void* self, w32_u32 index, struct W32EsPropertyKey* key) {
     struct W32EsPropertyStore* store = (struct W32EsPropertyStore*)self;
     if (!key) return W32_E_POINTER;
@@ -1124,7 +1131,7 @@ W32_ES_HELPER w32_hresult w32_es_store_at(
     }
     return W32_E_INVALIDARG;
 }
-W32_ES_HELPER w32_hresult w32_es_store_get(
+W32_ES_API w32_hresult w32_es_store_get(
     void* self, const struct W32EsPropertyKey* key,
     struct W32EsPropVariant* out) {
     struct W32EsPropertyStore* store = (struct W32EsPropertyStore*)self;
@@ -1136,7 +1143,7 @@ W32_ES_HELPER w32_hresult w32_es_store_get(
         return w32_es_file_property(store->winpath, key, out);
     return W32_S_OK; // VT_EMPTY, as Windows answers unknown keys
 }
-W32_ES_HELPER w32_hresult w32_es_store_set(
+W32_ES_API w32_hresult w32_es_store_set(
     void* self, const struct W32EsPropertyKey* key,
     const struct W32EsPropVariant* value) {
     struct W32EsPropertyStore* store = (struct W32EsPropertyStore*)self;
@@ -1156,7 +1163,7 @@ W32_ES_HELPER w32_hresult w32_es_store_set(
     if (hr >= 0) store->dirty = 1;
     return hr;
 }
-W32_ES_HELPER w32_hresult w32_es_store_commit(void* self) {
+W32_ES_API w32_hresult w32_es_store_commit(void* self) {
     struct W32EsPropertyStore* store = (struct W32EsPropertyStore*)self;
     if (store->kind == 1 && store->dirty)
         return W32_E_NOTIMPL; // no property persistence on files
@@ -1282,7 +1289,7 @@ struct W32EsPropDescription {
     const struct W32EsPropDesc* desc;
 };
 static void* w32_es_propdesc_vtbl[24] __attribute__((used));
-W32_ES_HELPER w32_hresult w32_es_propdesc_query(void* self,
+W32_ES_API w32_hresult w32_es_propdesc_query(void* self,
                                                 const W32Guid* iid,
                                                 void** out) {
     if (!out) return W32_E_POINTER;
@@ -1296,35 +1303,35 @@ W32_ES_HELPER w32_hresult w32_es_propdesc_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesc_key(
+W32_ES_API w32_hresult w32_es_propdesc_key(
     void* self, struct W32EsPropertyKey* key) {
     struct W32EsPropDescription* obj = (struct W32EsPropDescription*)self;
     if (!key) return W32_E_POINTER;
     *key = obj->desc->key;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesc_canonical(
+W32_ES_API w32_hresult w32_es_propdesc_canonical(
     void* self, unsigned short** name) {
     struct W32EsPropDescription* obj = (struct W32EsPropDescription*)self;
     if (!name) return W32_E_POINTER;
     *name = w32_es_dup_wide(obj->desc->canonical);
     return *name ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesc_type(void* self,
+W32_ES_API w32_hresult w32_es_propdesc_type(void* self,
                                                w32_u16* vt) {
     struct W32EsPropDescription* obj = (struct W32EsPropDescription*)self;
     if (!vt) return W32_E_POINTER;
     *vt = obj->desc->vt;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesc_display(
+W32_ES_API w32_hresult w32_es_propdesc_display(
     void* self, unsigned short** name) {
     struct W32EsPropDescription* obj = (struct W32EsPropDescription*)self;
     if (!name) return W32_E_POINTER;
     *name = w32_es_dup_wide(obj->desc->display);
     return *name ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesc_width(void* self,
+W32_ES_API w32_hresult w32_es_propdesc_width(void* self,
                                                 w32_u32* width) {
     struct W32EsPropDescription* obj = (struct W32EsPropDescription*)self;
     if (!width) return W32_E_POINTER;
@@ -1383,7 +1390,7 @@ struct W32EsPropDescList {
     const struct W32EsPropDesc* items[16];
 };
 static void* w32_es_propdesclist_vtbl[5] __attribute__((used));
-W32_ES_HELPER w32_hresult w32_es_propdesclist_query(void* self,
+W32_ES_API w32_hresult w32_es_propdesclist_query(void* self,
                                                     const W32Guid* iid,
                                                     void** out) {
     if (!out) return W32_E_POINTER;
@@ -1395,14 +1402,14 @@ W32_ES_HELPER w32_hresult w32_es_propdesclist_query(void* self,
     *out = self;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesclist_count(void* self,
+W32_ES_API w32_hresult w32_es_propdesclist_count(void* self,
                                                     w32_u32* count) {
     struct W32EsPropDescList* list = (struct W32EsPropDescList*)self;
     if (!count) return W32_E_POINTER;
     *count = (w32_u32)list->count;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_propdesclist_at(void* self, w32_u32 index,
+W32_ES_API w32_hresult w32_es_propdesclist_at(void* self, w32_u32 index,
                                                  const W32Guid* iid,
                                                  void** out) {
     struct W32EsPropDescList* list = (struct W32EsPropDescList*)self;
@@ -1768,7 +1775,7 @@ static void* w32_es_item_vtbl[8] __attribute__((used));
 static void* w32_es_item2_vtbl[19] __attribute__((used));
 static struct W32EsShellItem* w32_es_item_new(const char* winpath,
                                               int item2);
-W32_ES_HELPER w32_hresult w32_es_item_query(void* self,
+W32_ES_API w32_hresult w32_es_item_query(void* self,
                                             const W32Guid* iid,
                                             void** out) {
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
@@ -1809,7 +1816,7 @@ W32_ES_HELPER int w32_es_item_is_dir(struct W32EsShellItem* item) {
     int is_dir = 0;
     return w32_shell_stat_winpath(item->winpath, &is_dir) && is_dir;
 }
-W32_ES_HELPER w32_hresult w32_es_item_bind(void* self, void* bind_ctx,
+W32_ES_API w32_hresult w32_es_item_bind(void* self, void* bind_ctx,
                                            const W32Guid* bhid,
                                            const W32Guid* iid,
                                            void** out) {
@@ -1841,7 +1848,7 @@ W32_ES_HELPER w32_hresult w32_es_item_bind(void* self, void* bind_ctx,
     }
     return W32_E_NOTIMPL; // other handlers (property store etc.)
 }
-W32_ES_HELPER w32_hresult w32_es_item_parent(void* self,
+W32_ES_API w32_hresult w32_es_item_parent(void* self,
                                              const W32Guid* iid,
                                              void** out) {
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
@@ -1868,7 +1875,7 @@ W32_ES_HELPER w32_hresult w32_es_item_parent(void* self,
     *out = view;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_item_display_name(
+W32_ES_API w32_hresult w32_es_item_display_name(
     void* self, w32_u32 form, unsigned short** out) {
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
     if (!out) return W32_E_POINTER;
@@ -1897,7 +1904,7 @@ W32_ES_HELPER w32_hresult w32_es_item_display_name(
     *out = w32_es_dup_wide(shown);
     return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
-W32_ES_HELPER w32_hresult w32_es_item_attributes(void* self, w32_u32 mask,
+W32_ES_API w32_hresult w32_es_item_attributes(void* self, w32_u32 mask,
                                                  w32_u32* out) {
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
     if (!out) return W32_E_POINTER;
@@ -1911,7 +1918,7 @@ W32_ES_HELPER w32_hresult w32_es_item_attributes(void* self, w32_u32 mask,
     *out = mask ? (attrs & mask) : attrs;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_item_compare(void* self, void* other,
+W32_ES_API w32_hresult w32_es_item_compare(void* self, void* other,
                                               w32_u32 hint, int* order) {
     (void)hint;
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
@@ -1935,7 +1942,7 @@ W32_ES_HELPER w32_hresult w32_es_item_compare(void* self, void* other,
     return *order == 0 ? W32_S_OK : W32_S_FALSE;
 }
 // IShellItem2 extras.
-W32_ES_HELPER w32_hresult w32_es_item2_store(void* self, w32_u32 flags,
+W32_ES_API w32_hresult w32_es_item2_store(void* self, w32_u32 flags,
                                              const W32Guid* iid,
                                              void** out) {
     (void)flags; // GPS_* handler flags: default store here
@@ -1943,7 +1950,7 @@ W32_ES_HELPER w32_hresult w32_es_item2_store(void* self, w32_u32 flags,
     return w32_es_store_out(w32_es_store_new(1, item->winpath, (void*)0),
                             iid, out);
 }
-W32_ES_HELPER w32_hresult w32_es_item2_update(void* self, void* bind_ctx) {
+W32_ES_API w32_hresult w32_es_item2_update(void* self, void* bind_ctx) {
     (void)bind_ctx;
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
     int is_dir = 0;
@@ -1951,21 +1958,21 @@ W32_ES_HELPER w32_hresult w32_es_item2_update(void* self, void* bind_ctx) {
                ? W32_S_OK
                : W32_ES_HR_WIN32(2);
 }
-W32_ES_HELPER w32_hresult w32_es_item2_property(
+W32_ES_API w32_hresult w32_es_item2_property(
     void* self, const struct W32EsPropertyKey* key,
     struct W32EsPropVariant* out) {
     struct W32EsShellItem* item = (struct W32EsShellItem*)self;
     if (!key || !out) return W32_E_POINTER;
     return w32_es_file_property(item->winpath, key, out);
 }
-W32_ES_HELPER w32_hresult w32_es_item2_filetime(
+W32_ES_API w32_hresult w32_es_item2_filetime(
     void* self, const struct W32EsPropertyKey* key, w32_u64* out) {
     (void)self;
     (void)key;
     if (out) *out = 0;
     return W32_E_NOTIMPL; // no timestamps in the VFS model
 }
-W32_ES_HELPER w32_hresult w32_es_item2_name(
+W32_ES_API w32_hresult w32_es_item2_name(
     void* self, const struct W32EsPropertyKey* key,
     unsigned short** out) {
     struct W32EsPropVariant value;
@@ -1978,7 +1985,7 @@ W32_ES_HELPER w32_hresult w32_es_item2_name(
     w32_es_propvariant_release(&value);
     return hr;
 }
-W32_ES_HELPER w32_hresult w32_es_item2_uint64(
+W32_ES_API w32_hresult w32_es_item2_uint64(
     void* self, const struct W32EsPropertyKey* key, w32_u64* out) {
     struct W32EsPropVariant value;
     w32_hresult hr = w32_es_item2_property(self, key, &value);
@@ -2989,7 +2996,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_flush(
     sagami_close(fd);
     return done == stream->size ? W32_S_OK : W32_E_FAIL;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_query(void* self,
+W32_ES_API w32_hresult w32_es_stream_query(void* self,
                                               const W32Guid* iid,
                                               void** out) {
     if (!out) return W32_E_POINTER;
@@ -3004,13 +3011,13 @@ W32_ES_HELPER w32_hresult w32_es_stream_query(void* self,
     }
     return W32_E_NOINTERFACE;
 }
-W32_ES_HELPER w32_u32 w32_es_stream_release(void* self) {
+W32_ES_API w32_u32 w32_es_stream_release(void* self) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
     int refs = --stream->refs;
     if (refs <= 0) w32_es_stream_flush(stream);
     return refs > 0 ? (w32_u32)refs : 0;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_read(void* self, void* buffer,
+W32_ES_API w32_hresult w32_es_stream_read(void* self, void* buffer,
                                              w32_u32 count,
                                              w32_u32* read_out) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
@@ -3024,7 +3031,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_read(void* self, void* buffer,
     if (read_out) *read_out = got;
     return got == count ? W32_S_OK : W32_S_FALSE;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_write(void* self,
+W32_ES_API w32_hresult w32_es_stream_write(void* self,
                                               const void* buffer,
                                               w32_u32 count,
                                               w32_u32* written_out) {
@@ -3045,7 +3052,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_write(void* self,
     if (written_out) *written_out = count;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_seek(void* self, w32_i64 move,
+W32_ES_API w32_hresult w32_es_stream_seek(void* self, w32_i64 move,
                                              w32_u32 origin,
                                              w32_u64* new_pos) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
@@ -3060,7 +3067,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_seek(void* self, w32_i64 move,
     if (new_pos) *new_pos = (w32_u64)at;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_set_size(void* self,
+W32_ES_API w32_hresult w32_es_stream_set_size(void* self,
                                                  w32_u64 size) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
     if (size > 0x1000000u) return W32_E_OUTOFMEMORY;
@@ -3072,7 +3079,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_set_size(void* self,
     stream->size = (w32_u32)size;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_copy_to(void* self, void* dest,
+W32_ES_API w32_hresult w32_es_stream_copy_to(void* self, void* dest,
                                                 w32_u64 count,
                                                 w32_u64* read_out,
                                                 w32_u64* written_out) {
@@ -3098,11 +3105,11 @@ W32_ES_HELPER w32_hresult w32_es_stream_copy_to(void* self, void* dest,
     if (written_out) *written_out = total;
     return W32_S_OK;
 }
-W32_ES_HELPER w32_hresult w32_es_stream_commit(void* self, w32_u32 flags) {
+W32_ES_API w32_hresult w32_es_stream_commit(void* self, w32_u32 flags) {
     (void)flags;
     return w32_es_stream_flush((struct W32EsStream*)self);
 }
-W32_ES_HELPER w32_hresult w32_es_stream_stat(void* self, void* stat,
+W32_ES_API w32_hresult w32_es_stream_stat(void* self, void* stat,
                                              w32_u32 flags) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
     if (!stat) return W32_E_POINTER;
@@ -3123,7 +3130,7 @@ W32_ES_HELPER w32_hresult w32_es_stream_stat(void* self, void* stat,
 }
 static struct W32EsStream* w32_es_stream_new(const unsigned char* init,
                                              w32_u32 size);
-W32_ES_HELPER w32_hresult w32_es_stream_clone(void* self, void** out) {
+W32_ES_API w32_hresult w32_es_stream_clone(void* self, void** out) {
     struct W32EsStream* stream = (struct W32EsStream*)self;
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
@@ -3442,7 +3449,7 @@ struct W32EsThreadRef {
 };
 static void* w32_es_threadref_vtbl[3] __attribute__((used));
 static void* w32_es_thread_ref __attribute__((used));
-W32_ES_HELPER w32_hresult w32_es_threadref_query(void* self,
+W32_ES_API w32_hresult w32_es_threadref_query(void* self,
                                                  const W32Guid* iid,
                                                  void** out) {
     if (!out) return W32_E_POINTER;
