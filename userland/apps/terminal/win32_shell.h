@@ -77,6 +77,12 @@ static const W32Guid w32_iid_shell_folder __attribute__((used)) = {
     0x000214E6u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const W32Guid w32_iid_enum_id_list __attribute__((used)) = {
     0x000214F2u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_ole_window __attribute__((used)) = {
+    0x00000114u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_shell_browser __attribute__((used)) = {
+    0x000214E2u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_shell_view __attribute__((used)) = {
+    0x000214E3u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
 // ---- small string helpers (no CRT in this runtime) -----------------
 W32_SHELL_HELPER void w32_shell_zero(void* ptr, int size) {
@@ -843,11 +849,16 @@ static W32_API __attribute__((used)) w32_hresult w32_folder_bind_storage(
     if (out) *out = (void*)0;
     return W32_E_NOTIMPL;
 }
+static w32_hresult w32_shell_view_create(const char* winpath,
+                                         void* owner,
+                                         const W32Guid* iid, void** out);
 static W32_API __attribute__((used)) w32_hresult w32_folder_create_view(
     void* self, void* hwnd, const W32Guid* iid, void** out) {
-    (void)self; (void)hwnd; (void)iid;
-    if (out) *out = (void*)0;
-    return W32_E_NOTIMPL; // no IShellView yet
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    return w32_shell_view_create(folder->winpath, hwnd, iid, out);
 }
 static W32_API __attribute__((used)) w32_hresult w32_folder_get_ui_object(
     void* self, void* hwnd, w32_u32 count, const void** pidls,
@@ -941,12 +952,46 @@ static W32_API __attribute__((used)) w32_hresult w32_folder_display_name(
     if (!name->value.wide) return W32_E_OUTOFMEMORY;
     return W32_S_OK;
 }
+// IShellFolder::SetNameOf(hwnd, pidl, pszName, uFlags, ppidlOut):
+// renames the item in the VFS. pszName is the new leaf name (a path
+// separator in it is invalid, as on Windows); ppidlOut receives the
+// new relative PIDL when requested.
 static W32_API __attribute__((used)) w32_hresult w32_folder_set_name(
     void* self, void* hwnd, const void* pidl,
     const unsigned short* name, w32_u32 flags, void** pidl_out) {
-    (void)self; (void)hwnd; (void)pidl; (void)name; (void)flags;
+    (void)hwnd; (void)flags;
+    struct W32ShellFolder* folder = (struct W32ShellFolder*)self;
     if (pidl_out) *pidl_out = (void*)0;
-    return W32_E_NOTIMPL; // rename through the folder is not wired yet
+    if (!name || !name[0]) return W32_E_INVALIDARG;
+    char leaf[260];
+    w32_copy_wstr(leaf, sizeof(leaf), name);
+    for (int i = 0; leaf[i]; ++i)
+        if (leaf[i] == '\\' || leaf[i] == '/') return W32_E_INVALIDARG;
+    char child[260], full[260], target[260];
+    if (!w32_pidl_to_winpath(pidl, child, sizeof(child)))
+        return W32_E_INVALIDARG;
+    if (w32_pidl_is_absolute(pidl)) {
+        w32_copy_str(full, sizeof(full), child);
+    } else {
+        w32_shell_join(full, sizeof(full), folder->winpath, child);
+    }
+    int is_dir = 0;
+    if (!w32_shell_stat_winpath(full, &is_dir))
+        return W32_HRESULT_FROM_WIN32(2); // ERROR_FILE_NOT_FOUND
+    w32_shell_join(target, sizeof(target), folder->winpath, leaf);
+    int exists = 0;
+    if (w32_shell_stat_winpath(target, &exists))
+        return W32_HRESULT_FROM_WIN32(183); // ERROR_ALREADY_EXISTS
+    char mapped_from[256], mapped_to[256];
+    w32_map_path(full, mapped_from, sizeof(mapped_from));
+    w32_map_path(target, mapped_to, sizeof(mapped_to));
+    if (sagami_rename(mapped_from, mapped_to) != 0)
+        return W32_HRESULT_FROM_WIN32(5); // ERROR_ACCESS_DENIED
+    if (pidl_out) {
+        *pidl_out = w32_pidl_relative(leaf, is_dir);
+        if (!*pidl_out) return W32_E_OUTOFMEMORY;
+    }
+    return W32_S_OK;
 }
 
 // IEnumIDList: Next / Skip / Reset / Clone after IUnknown.
@@ -1052,6 +1097,307 @@ static void w32_shell_init_vtbls(void) {
     w32_enum_id_list_vtbl[4] = (void*)w32_enum_skip;
     w32_enum_id_list_vtbl[5] = (void*)w32_enum_reset;
     w32_enum_id_list_vtbl[6] = (void*)w32_enum_clone;
+}
+
+// ---- IShellView --------------------------------------------------------
+// A folder view backed by a real SysListView32 child window populated
+// from the VFS directory the folder represents. IShellBrowser is the
+// caller's object: CreateViewWindow asks it for its window through
+// IOleWindow::GetWindow (vtable slot 3), exactly as Windows does.
+// Limits, stated plainly: at most 24 items are shown (the list-view
+// control's own cap), icons are the control's category rendering (no
+// system image list yet), and GetItemObject / AddPropertySheetPages
+// return E_NOTIMPL instead of inventing objects.
+struct W32FolderSettings {
+    w32_u32 view_mode; // FVM_*
+    w32_u32 flags;     // FWF_*
+};
+struct W32ShellView {
+    void** vtbl;
+    int ref_count;
+    char winpath[260];
+    void* owner;   // hwnd passed to CreateViewObject
+    void* browser; // IShellBrowser*, not owned
+    void* list;    // SysListView32 hwnd once created
+    struct W32FolderSettings settings;
+    int item_count;
+    char item_names[24][128];
+    int item_is_dir[24];
+};
+static void* w32_shell_view_vtbl[17] __attribute__((used));
+
+W32_SHELL_HELPER void w32_shell_view_populate(struct W32ShellView* view) {
+    if (!view->list) return;
+    // LVM_DELETEALLITEMS, then re-add from the directory.
+    w32_SendMessageA(view->list, 0x1009, 0, 0);
+    view->item_count = 0;
+    char mapped[256];
+    w32_map_path(view->winpath, mapped, sizeof(mapped));
+    for (int index = 0; view->item_count < 24; ++index) {
+        struct sagami_dir_entry entry;
+        if (sagami_readdir(mapped, index, &entry) < 0) break;
+        int i = view->item_count;
+        w32_copy_str(view->item_names[i], 128, entry.name);
+        view->item_is_dir[i] = entry.type == 2;
+        // LVITEMA prefix: mask, iItem, iSubItem, state, stateMask,
+        // pszText, cchTextMax, iImage, lParam (x64 layout).
+        struct {
+            w32_u32 mask; int i_item; int i_sub_item; w32_u32 state;
+            w32_u32 state_mask; const char* text; int cch_text_max;
+            int i_image; w32_i64 lparam;
+        } item;
+        w32_shell_zero(&item, (int)sizeof(item));
+        item.mask = 0x0001; // LVIF_TEXT
+        item.i_item = i;
+        item.text = view->item_names[i];
+        item.lparam = i;
+        if (w32_SendMessageA(view->list, 0x1007, 0,
+                             (w32_i64)(unsigned long)&item) < 0)
+            break;
+        // Type subitem: Folder / File (no association table yet).
+        item.i_sub_item = 1;
+        item.text = view->item_is_dir[i] ? "Folder" : "File";
+        w32_SendMessageA(view->list, 0x1006, 0,
+                         (w32_i64)(unsigned long)&item); // LVM_SETITEMA
+        ++view->item_count;
+    }
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_view_query_interface(void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_ole_window) ||
+        w32_guid_equal(iid, &w32_iid_shell_view)) {
+        struct W32ShellView* view = (struct W32ShellView*)self;
+        ++view->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_view_add_ref(void* self) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    return (w32_u32)++view->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_view_release(void* self) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    int refs = --view->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0; // bump heap, reclaimed at exit
+}
+// IOleWindow::GetWindow(phwnd)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_get_window(void* self, void** hwnd_out) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (!hwnd_out) return W32_E_POINTER;
+    *hwnd_out = view->list;
+    return view->list ? W32_S_OK : W32_E_FAIL;
+}
+// IOleWindow::ContextSensitiveHelp(fEnterMode)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_context_help(void* self, int enter_mode) {
+    (void)self; (void)enter_mode;
+    return W32_E_NOTIMPL; // no help mode in this runtime
+}
+// IShellView::TranslateAccelerator(pmsg): S_FALSE = not handled.
+static W32_API __attribute__((used)) w32_hresult
+w32_view_translate_accelerator(void* self, void* msg) {
+    (void)self; (void)msg;
+    return W32_S_FALSE;
+}
+// IShellView::EnableModeless(fEnable)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_enable_modeless(void* self, int enable) {
+    (void)self; (void)enable;
+    return W32_S_OK; // no modeless dialogs of our own to disable
+}
+// IShellView::UIActivate(uState): SVUIA_ACTIVATE_FOCUS focuses the list.
+static W32_API __attribute__((used)) w32_hresult
+w32_view_ui_activate(void* self, w32_u32 state) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (state == 2 && view->list) w32_SetFocus(view->list);
+    return W32_S_OK;
+}
+// IShellView::Refresh()
+static W32_API __attribute__((used)) w32_hresult
+w32_view_refresh(void* self) {
+    w32_shell_view_populate((struct W32ShellView*)self);
+    return W32_S_OK;
+}
+// IShellView::CreateViewWindow(psvPrevious, pfs, psb, prcView, phWnd)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_create_window(void* self, void* previous,
+                       const struct W32FolderSettings* settings,
+                       void* browser, const void* rect,
+                       void** hwnd_out) {
+    (void)previous;
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (!hwnd_out) return W32_E_POINTER;
+    *hwnd_out = (void*)0;
+    if (settings) view->settings = *settings;
+    view->browser = browser;
+    void* parent = view->owner;
+    if (browser) {
+        // IOleWindow::GetWindow is vtable slot 3 on IShellBrowser.
+        void** vtbl = *(void***)browser;
+        typedef w32_hresult (*GetWindowFn)(void*, void**);
+        void* browser_hwnd = (void*)0;
+        if (((GetWindowFn)vtbl[3])(browser, &browser_hwnd) == W32_S_OK &&
+            browser_hwnd)
+            parent = browser_hwnd;
+    }
+    int x = 0, y = 0, w = 640, h = 400;
+    if (rect) {
+        const int* r = (const int*)rect; // RECT: left, top, right, bottom
+        x = r[0]; y = r[1]; w = r[2] - r[0]; h = r[3] - r[1];
+        if (w <= 0) w = 640;
+        if (h <= 0) h = 400;
+    }
+    // WS_CHILD|WS_VISIBLE|WS_BORDER|LVS_REPORT|LVS_SHOWSELALWAYS
+    view->list = w32_CreateWindowExA(
+        0, "SysListView32", "", 0x40000000u | 0x10000000u | 0x00800000u |
+                                    0x0001u | 0x0008u,
+        x, y, w, h, parent, (void*)0, (void*)0, (void*)0);
+    if (!view->list) return W32_E_FAIL;
+    // Columns: Name / Type (LVCOLUMNA, LVM_INSERTCOLUMNA 0x101B).
+    struct {
+        w32_u32 mask; int fmt; int cx; const char* text;
+        int cch_text_max; int i_sub_item; int i_image; int i_order;
+    } column;
+    w32_shell_zero(&column, (int)sizeof(column));
+    column.mask = 0x0004 | 0x0002; // LVCF_TEXT|LVCF_WIDTH
+    column.cx = w > 240 ? w - 140 : 240;
+    column.text = "Name";
+    w32_SendMessageA(view->list, 0x101B, 0,
+                     (w32_i64)(unsigned long)&column);
+    column.cx = 120;
+    column.text = "Type";
+    w32_SendMessageA(view->list, 0x101B, 1,
+                     (w32_i64)(unsigned long)&column);
+    w32_shell_view_populate(view);
+    *hwnd_out = view->list;
+    return W32_S_OK;
+}
+// IShellView::DestroyViewWindow()
+static W32_API __attribute__((used)) w32_hresult
+w32_view_destroy_window(void* self) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (view->list) {
+        w32_DestroyWindow(view->list);
+        view->list = (void*)0;
+    }
+    view->browser = (void*)0;
+    return W32_S_OK;
+}
+// IShellView::GetCurrentInfo(pfs)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_get_current_info(void* self, struct W32FolderSettings* settings) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (!settings) return W32_E_POINTER;
+    *settings = view->settings;
+    return W32_S_OK;
+}
+// IShellView::AddPropertySheetPages(dwReserved, pfn, lparam)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_add_pages(void* self, w32_u32 reserved, void* callback,
+                   w32_i64 lparam) {
+    (void)self; (void)reserved; (void)callback; (void)lparam;
+    return W32_E_NOTIMPL; // no view property pages yet
+}
+// IShellView::SaveViewState()
+static W32_API __attribute__((used)) w32_hresult
+w32_view_save_state(void* self) {
+    (void)self;
+    return W32_S_OK; // view state is per-run, like the registry
+}
+// IShellView::SelectItem(pidlItem, uFlags): SVSI_SELECT 0x1,
+// SVSI_DESELECTOTHERS 0x4, SVSI_ENSUREVISIBLE 0x8, SVSI_FOCUSED 0x10.
+static W32_API __attribute__((used)) w32_hresult
+w32_view_select_item(void* self, const void* pidl, w32_u32 flags) {
+    struct W32ShellView* view = (struct W32ShellView*)self;
+    if (!view->list) return W32_E_FAIL;
+    char child[260];
+    if (!w32_pidl_to_winpath(pidl, child, sizeof(child)))
+        return W32_E_INVALIDARG;
+    const char* leaf = w32_shell_basename(child);
+    int found = -1;
+    for (int i = 0; i < view->item_count; ++i)
+        if (w32_shell_streq(view->item_names[i], leaf)) found = i;
+    if (found < 0) return W32_HRESULT_FROM_WIN32(2);
+    struct {
+        w32_u32 mask; int i_item; int i_sub_item; w32_u32 state;
+        w32_u32 state_mask; const char* text; int cch_text_max;
+        int i_image; w32_i64 lparam;
+    } item;
+    w32_shell_zero(&item, (int)sizeof(item));
+    if (flags & 0x4u) { // deselect all first
+        item.state = 0;
+        item.state_mask = 0x0002; // LVIS_SELECTED
+        w32_SendMessageA(view->list, 0x102B, (w32_u64)-1,
+                         (w32_i64)(unsigned long)&item);
+    }
+    item.state = (flags & 0x1u) ? 0x0002u : 0u;
+    if (flags & 0x10u) item.state |= 0x0001u; // LVIS_FOCUSED
+    item.state_mask = 0x0003u;
+    w32_SendMessageA(view->list, 0x102B, (w32_u64)found,
+                     (w32_i64)(unsigned long)&item); // LVM_SETITEMSTATE
+    if (flags & 0x8u)
+        w32_SendMessageA(view->list, 0x1013, (w32_u64)found,
+                         0); // LVM_ENSUREVISIBLE
+    return W32_S_OK;
+}
+// IShellView::GetItemObject(uItem, riid, ppv)
+static W32_API __attribute__((used)) w32_hresult
+w32_view_get_item_object(void* self, w32_u32 item, const W32Guid* iid,
+                         void** out) {
+    (void)self; (void)item; (void)iid;
+    if (out) *out = (void*)0;
+    return W32_E_NOTIMPL; // no IDataObject/IContextMenu from the view yet
+}
+W32_SHELL_HELPER void w32_shell_view_init_vtbl(void) {
+    if (w32_shell_view_vtbl[0]) return;
+    // IShellView slot order (shobjidl): IUnknown x3, IOleWindow x2,
+    // then TranslateAccelerator, EnableModeless, UIActivate, Refresh,
+    // CreateViewWindow, DestroyViewWindow, GetCurrentInfo,
+    // AddPropertySheetPages, SaveViewState, SelectItem, GetItemObject.
+    w32_shell_view_vtbl[0] = (void*)w32_view_query_interface;
+    w32_shell_view_vtbl[1] = (void*)w32_view_add_ref;
+    w32_shell_view_vtbl[2] = (void*)w32_view_release;
+    w32_shell_view_vtbl[3] = (void*)w32_view_get_window;
+    w32_shell_view_vtbl[4] = (void*)w32_view_context_help;
+    w32_shell_view_vtbl[5] = (void*)w32_view_translate_accelerator;
+    w32_shell_view_vtbl[6] = (void*)w32_view_enable_modeless;
+    w32_shell_view_vtbl[7] = (void*)w32_view_ui_activate;
+    w32_shell_view_vtbl[8] = (void*)w32_view_refresh;
+    w32_shell_view_vtbl[9] = (void*)w32_view_create_window;
+    w32_shell_view_vtbl[10] = (void*)w32_view_destroy_window;
+    w32_shell_view_vtbl[11] = (void*)w32_view_get_current_info;
+    w32_shell_view_vtbl[12] = (void*)w32_view_add_pages;
+    w32_shell_view_vtbl[13] = (void*)w32_view_save_state;
+    w32_shell_view_vtbl[14] = (void*)w32_view_select_item;
+    w32_shell_view_vtbl[15] = (void*)w32_view_get_item_object;
+    w32_shell_view_vtbl[16] = (void*)0;
+}
+W32_SHELL_HELPER w32_hresult w32_shell_view_create(
+    const char* winpath, void* owner, const W32Guid* iid, void** out) {
+    if (!w32_guid_equal(iid, &w32_iid_shell_view) &&
+        !w32_guid_equal(iid, &w32_iid_ole_window) &&
+        !w32_guid_equal(iid, &w32_iid_unknown))
+        return W32_E_NOINTERFACE;
+    w32_shell_view_init_vtbl();
+    struct W32ShellView* view =
+        (struct W32ShellView*)w32_alloc((int)sizeof(*view), 1);
+    if (!view) return W32_E_OUTOFMEMORY;
+    view->vtbl = w32_shell_view_vtbl;
+    view->ref_count = 1;
+    view->owner = owner;
+    view->settings.view_mode = 1; // FVM_DETAILS
+    w32_copy_str(view->winpath, sizeof(view->winpath), winpath);
+    *out = view;
+    return W32_S_OK;
 }
 
 // ---- class factories and CoCreateInstance -----------------------------
@@ -3457,6 +3803,28 @@ W32_SHELL_API int w32_PathMatchSpecW(const unsigned short* file,
     return 0;
 }
 
+
+// Ordinal-only SHELL32 exports Explorer calls during startup,
+// identified from published ordinal tables (not guessed):
+//   #899 SetExplorerServerMode(BOOL) -- marks this process as the
+//        shell server; the flag is kept so later shell code can
+//        honour it. Returns the previous state.
+//   #188 ShellDDEInit(BOOL) -- DDE shell initialisation. There is
+//        no DDE server in this runtime, so enabling records the
+//        request and reports success only for the state change
+//        itself; DDE conversations remain unimplemented.
+static int w32_explorer_server_mode __attribute__((used));
+static int w32_shell_dde_initialised __attribute__((used));
+W32_SHELL_API int w32_SetExplorerServerMode(int enable) {
+    int previous = w32_explorer_server_mode;
+    w32_explorer_server_mode = enable != 0;
+    return previous;
+}
+W32_SHELL_API int w32_ShellDDEInit(int enable) {
+    w32_shell_dde_initialised = enable != 0;
+    return 1;
+}
+
 // ---- common controls / shell window ---------------------------------
 // SysListView32, SysTreeView32, SysTabControl32, SysHeader32,
 // msctls_progress32, msctls_trackbar32, ToolbarWindow32 and
@@ -3527,6 +3895,8 @@ static __attribute__((used)) void w32_shell_reset(void) {
     for (int i = 0; i < W32_SYNC_MAX; ++i) w32_sync_objects[i].used = 0;
     w32_reg_seeded = 0;
     w32_reg_seed();
+    w32_explorer_server_mode = 0;
+    w32_shell_dde_initialised = 0;
 }
 
 // ---- connection points (for the parent agent) --------------------------
