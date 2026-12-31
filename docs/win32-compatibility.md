@@ -79,8 +79,15 @@ gap is visible instead of hidden.
 
 - **64-bit only.** 32-bit PE programs and .NET assemblies are
   rejected with a clear message.
-- **No SEH.** `.pdata` is ignored; a program that faults or relies
-  on structured exception handling will fault.
+- **SEH.** Table-driven x64 structured exception handling is
+  implemented (`win32_seh.h`): .pdata walk, RaiseException,
+  C++ throw/catch through __CxxFrameHandler3 and the compressed
+  FuncInfo4 __CxxFrameHandler4, __try/__except/__finally
+  through __C_specific_handler, RtlLookupFunctionEntry /
+  RtlVirtualUnwind / RtlUnwindEx / RtlCaptureContext. Limits:
+  only the loaded image has unwind tables (handlers below
+  runtime frames are not found), hardware faults are not
+  delivered as exceptions, and vectored handlers do not run.
 - **CRT startup.** Programs linked `/nodefaultlib`, or whose entry
   point is `WinMain` itself, run. Programs that need deep CRT
   runtime state before `WinMain` (`__getmainargs`, `_set_app_type`,

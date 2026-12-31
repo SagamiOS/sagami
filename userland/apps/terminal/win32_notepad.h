@@ -958,38 +958,8 @@ static W32_API void w32_InitializeSListHead(void* head) {
     unsigned char* at = (unsigned char*)head;
     for (int i = 0; i < 16; ++i) at[i] = 0;
 }
-static W32_API void* w32_RtlLookupFunctionEntry(w32_u64 pc, w32_u64* base,
-                                                void* history) {
-    (void)pc;
-    (void)history;
-    if (base) *base = (w32_u64)(unsigned long)w32_image_base;
-    return (void*)0; // no unwind table is consulted
-}
-static W32_API void w32_RtlCaptureContext(void* context) {
-    if (!context) return;
-    unsigned char* at = (unsigned char*)context;
-    for (int i = 0; i < 1232; ++i) at[i] = 0;
-}
-static W32_API void* w32_RtlVirtualUnwind(w32_u32 type, w32_u64 base,
-                                          w32_u64 pc, void* function,
-                                          void* context, void** handler,
-                                          w32_u64* establisher,
-                                          void* pointers) {
-    (void)type;
-    (void)base;
-    (void)pc;
-    (void)function;
-    (void)context;
-    (void)pointers;
-    if (handler) *handler = (void*)0;
-    if (establisher) *establisher = 0;
-    return (void*)0;
-}
-static W32_API long w32_UnhandledExceptionFilter(void* pointers) {
-    (void)pointers;
-    print("win32: unhandled exception filter reached\n");
-    return 0; // EXCEPTION_CONTINUE_SEARCH
-}
+// RtlLookupFunctionEntry / RtlCaptureContext / RtlVirtualUnwind /
+// UnhandledExceptionFilter live in win32_seh.h.
 
 // ------------------------------------------------------------------
 // user32: DPI, activation, dialog helpers, accelerators, window

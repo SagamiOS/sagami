@@ -1017,18 +1017,6 @@ static W32_API void w32_ExitThread(w32_u32 code) {
     // when the last thread of a process exits.
     w32_ExitProcess(code);
 }
-static W32_API void w32_RaiseException(w32_u32 code, w32_u32 flags,
-                                       w32_u32 arg_count,
-                                       const unsigned long* args) {
-    (void)flags;
-    (void)arg_count;
-    (void)args;
-    // No SEH in this runtime: an unhandled exception terminates
-    // the process, which is also the Windows outcome when no
-    // handler catches it. The code is preserved as exit code.
-    print("win32: unhandled exception raised, terminating\n");
-    w32_ExitProcess(code);
-}
 static W32_API void w32_DebugBreak(void) {
     print("win32: DebugBreak (no debugger attached, continuing)\n");
 }

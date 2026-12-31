@@ -123,6 +123,14 @@ SetUnhandledExceptionFilter
 UnhandledExceptionFilter
 RaiseException
 RtlUnwind
+RtlUnwindEx
+RtlLookupFunctionEntry
+RtlVirtualUnwind
+RtlCaptureContext
+_CxxThrowException
+__CxxFrameHandler3
+__CxxFrameHandler4
+__C_specific_handler
 IsProcessorFeaturePresent
 GetNativeSystemInfo
 GetSystemInfo

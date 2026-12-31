@@ -11,11 +11,8 @@
 // actually run, an errno cell, wide argv/environment setup, and
 // the string/memory functions Notepad-class programs import.
 //
-// Honest limits: no SEH unwinding (__CxxFrameHandler3 and
-// __C_specific_handler are present so the image links, but a C++
-// exception or __try fault cannot be caught; _CxxThrowException
-// terminates the program with a printed message instead of
-// pretending to unwind). Locale is the "C" locale with UTF-8/ASCII
+// SEH unwinding lives in win32_seh.h. Locale is the "C" locale
+// with UTF-8/ASCII
 // semantics, matching the rest of the runtime.
 
 static int w32_crt_errno_cell;
@@ -240,34 +237,7 @@ static W32_API int w32_crt__register_thread_local_exe_atexit_callback(
     (void)fn;
     return 0;
 }
-// Exception machinery: present for linking, honest about not
-// unwinding. A throw ends the program with a printed message.
-static W32_API void w32_crt__CxxThrowException(void* object,
-                                               void* info) {
-    (void)object;
-    (void)info;
-    print("win32: C++ exception thrown; SEH unwinding is not "
-          "implemented, ending the program\n");
-    w32_ExitProcess(3);
-}
-static W32_API int w32_crt__CxxFrameHandler3(void* record, void* frame,
-                                             void* context,
-                                             void* dispatcher) {
-    (void)record;
-    (void)frame;
-    (void)context;
-    (void)dispatcher;
-    return 1; // ExceptionContinueSearch: nothing is caught here
-}
-static W32_API int w32_crt__C_specific_handler(void* record, void* frame,
-                                               void* context,
-                                               void* dispatcher) {
-    (void)record;
-    (void)frame;
-    (void)context;
-    (void)dispatcher;
-    return 1;
-}
+// Exception machinery lives in win32_seh.h.
 static W32_API void w32_crt___std_exception_copy(void* dst,
                                                  const void* src) {
     if (dst && src) {

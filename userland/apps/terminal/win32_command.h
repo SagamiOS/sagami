@@ -10,6 +10,7 @@
 #include "win32_gdi.h"
 #include "win32_api.h"
 #include "win32_kernel.h"
+#include "win32_seh.h"
 #include "win32_shell.h"
 #include "win32_explorer_kernel.h"
 #include "win32_explorer_user.h"

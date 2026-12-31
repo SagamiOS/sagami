@@ -104,6 +104,7 @@ PLANS = {
     "shell_view_test": [("wait", 2.0)],
     "explorer_stop_test": [("wait", 2.0)],
     "coop_thread_test": [("wait", 2.0)],
+    "seh_test": [("wait", 2.0)],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],

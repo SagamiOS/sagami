@@ -83,6 +83,50 @@ static const W32Guid w32_iid_shell_browser __attribute__((used)) = {
     0x000214E2u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const W32Guid w32_iid_shell_view __attribute__((used)) = {
     0x000214E3u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+// CLSID_TaskbandPin / IPinnedList3: the taskbar pinned-items
+// list Explorer activates during shell startup. The class is
+// an in-process shell32 class on Windows; here the pinned list
+// is real state (below), initially empty.
+static const W32Guid w32_clsid_taskband_pin __attribute__((used)) = {
+    0x90AA3A4Eu, 0x1CBA, 0x4233,
+    {0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49}};
+static const W32Guid w32_iid_pinned_list3 __attribute__((used)) = {
+    0x0DD79AE2u, 0xD156, 0x45D4,
+    {0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40}};
+
+// Print a GUID in canonical {XXXXXXXX-XXXX-XXXX-XXXX-...} form
+// so traces can be looked up directly.
+W32_SHELL_HELPER void w32_print_guid(const W32Guid* guid) {
+    if (!guid) {
+        print("(null)");
+        return;
+    }
+    const char* d = "0123456789ABCDEF";
+    char out[40];
+    int pos = 0;
+    out[pos++] = '{';
+    for (int i = 7; i >= 0; --i)
+        out[pos++] = d[(guid->data1 >> (i * 4)) & 15];
+    out[pos++] = '-';
+    for (int i = 3; i >= 0; --i)
+        out[pos++] = d[(guid->data2 >> (i * 4)) & 15];
+    out[pos++] = '-';
+    for (int i = 3; i >= 0; --i)
+        out[pos++] = d[(guid->data3 >> (i * 4)) & 15];
+    out[pos++] = '-';
+    for (int i = 0; i < 2; ++i) {
+        out[pos++] = d[guid->data4[i] >> 4];
+        out[pos++] = d[guid->data4[i] & 15];
+    }
+    out[pos++] = '-';
+    for (int i = 2; i < 8; ++i) {
+        out[pos++] = d[guid->data4[i] >> 4];
+        out[pos++] = d[guid->data4[i] & 15];
+    }
+    out[pos++] = '}';
+    out[pos] = '\0';
+    print(out);
+}
 
 // ---- small string helpers (no CRT in this runtime) -----------------
 W32_SHELL_HELPER void w32_shell_zero(void* ptr, int size) {
@@ -1399,8 +1443,340 @@ W32_SHELL_HELPER w32_hresult w32_shell_view_create(
     return W32_S_OK;
 }
 
+
+// ---- CLSID_TaskbandPin: IPinnedList3 over real pinned state --------
+// The pinned list starts empty and Modify/LegacyModify really
+// add and remove PIDL copies, so IsPinned, GetChangeCount and
+// EnumObjects observe the same state a caller changed. PIDLs
+// are this runtime's opaque form, copied by their cb chain.
+#define W32_MAX_PINNED 32
+static void* w32_pinned_pidls[W32_MAX_PINNED] __attribute__((used));
+static int w32_pinned_count __attribute__((used));
+static w32_u32 w32_pinned_change_count __attribute__((used));
+
+W32_SHELL_HELPER void* w32_pidl_clone(const void* pidl) {
+    int size = w32_pidl_size(pidl);
+    if (!size) return (void*)0;
+    unsigned char* copy = (unsigned char*)w32_alloc(size, 0);
+    if (!copy) return (void*)0;
+    const unsigned char* src = (const unsigned char*)pidl;
+    for (int i = 0; i < size; ++i) copy[i] = src[i];
+    return copy;
+}
+W32_SHELL_HELPER int w32_pidl_equal(const void* a, const void* b) {
+    int size_a = w32_pidl_size(a);
+    int size_b = w32_pidl_size(b);
+    if (!size_a || size_a != size_b) return 0;
+    const unsigned char* pa = (const unsigned char*)a;
+    const unsigned char* pb = (const unsigned char*)b;
+    for (int i = 0; i < size_a; ++i)
+        if (pa[i] != pb[i]) return 0;
+    return 1;
+}
+W32_SHELL_HELPER int w32_pinned_find(const void* pidl) {
+    for (int i = 0; i < w32_pinned_count; ++i)
+        if (w32_pidl_equal(w32_pinned_pidls[i], pidl)) return i;
+    return -1;
+}
+
+struct W32PinnedEnum {
+    void** vtbl;
+    int ref_count;
+    int index;
+};
+static void* w32_pinned_enum_vtbl[7] __attribute__((used));
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_enum_qi(void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_enum_id_list)) {
+        ++((struct W32PinnedEnum*)self)->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_pinned_enum_add_ref(void* self) {
+    return (w32_u32)++((struct W32PinnedEnum*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_pinned_enum_release(void* self) {
+    int refs = --((struct W32PinnedEnum*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_enum_next(
+    void* self, w32_u32 count, void** items, w32_u32* fetched) {
+    struct W32PinnedEnum* e = (struct W32PinnedEnum*)self;
+    w32_u32 got = 0;
+    while (got < count && e->index < w32_pinned_count) {
+        if (items)
+            items[got] = w32_pidl_clone(w32_pinned_pidls[e->index]);
+        ++e->index;
+        ++got;
+    }
+    if (fetched) *fetched = got;
+    return got == count ? W32_S_OK : W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_enum_skip(
+    void* self, w32_u32 count) {
+    struct W32PinnedEnum* e = (struct W32PinnedEnum*)self;
+    e->index += (int)count;
+    return e->index <= w32_pinned_count ? W32_S_OK : W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_enum_reset(void* self) {
+    ((struct W32PinnedEnum*)self)->index = 0;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_enum_clone(
+    void* self, void** out) {
+    if (!out) return W32_E_POINTER;
+    struct W32PinnedEnum* copy =
+        (struct W32PinnedEnum*)w32_alloc((int)sizeof(*copy), 1);
+    if (!copy) return W32_E_OUTOFMEMORY;
+    copy->vtbl = w32_pinned_enum_vtbl;
+    copy->ref_count = 1;
+    copy->index = ((struct W32PinnedEnum*)self)->index;
+    *out = copy;
+    return W32_S_OK;
+}
+
+struct W32PinnedList {
+    void** vtbl;
+    int ref_count;
+};
+static void* w32_pinned_list_vtbl[17] __attribute__((used));
+static W32_API __attribute__((used)) w32_hresult w32_pinned_qi(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_pinned_list3)) {
+        ++((struct W32PinnedList*)self)->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    print("win32 trace: IPinnedList3 QueryInterface iid=");
+    w32_print_guid(iid);
+    print("\n");
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32 w32_pinned_add_ref(
+    void* self) {
+    return (w32_u32)++((struct W32PinnedList*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32 w32_pinned_release(
+    void* self) {
+    int refs = --((struct W32PinnedList*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_enum_objects(void* self, void** out) {
+    (void)self;
+    print("win32 trace: IPinnedList3::EnumObjects\n");
+    if (!out) return W32_E_POINTER;
+    if (!w32_pinned_enum_vtbl[0]) {
+        w32_pinned_enum_vtbl[0] = (void*)w32_pinned_enum_qi;
+        w32_pinned_enum_vtbl[1] = (void*)w32_pinned_enum_add_ref;
+        w32_pinned_enum_vtbl[2] = (void*)w32_pinned_enum_release;
+        w32_pinned_enum_vtbl[3] = (void*)w32_pinned_enum_next;
+        w32_pinned_enum_vtbl[4] = (void*)w32_pinned_enum_skip;
+        w32_pinned_enum_vtbl[5] = (void*)w32_pinned_enum_reset;
+        w32_pinned_enum_vtbl[6] = (void*)w32_pinned_enum_clone;
+    }
+    struct W32PinnedEnum* e =
+        (struct W32PinnedEnum*)w32_alloc((int)sizeof(*e), 1);
+    if (!e) return W32_E_OUTOFMEMORY;
+    e->vtbl = w32_pinned_enum_vtbl;
+    e->ref_count = 1;
+    *out = e;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_get_pinnable_info(void* self, void* pidl, void* info) {
+    (void)self; (void)pidl; (void)info;
+    print("win32 trace: IPinnedList3::GetPinnableInfo\n");
+    return W32_E_NOTIMPL; // pinnable-info layout not modelled yet
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_is_pinnable(
+    void* self, void* pidl, w32_u32 flags) {
+    (void)self; (void)flags;
+    print("win32 trace: IPinnedList3::IsPinnable\n");
+    // A well-formed PIDL for an item can be pinned; anything
+    // else cannot. S_OK / S_FALSE per the interface contract.
+    return w32_pidl_size(pidl) ? W32_S_OK : W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_resolve(
+    void* self, void* hwnd, w32_u32 flags, void* pidl, void** out) {
+    (void)self; (void)hwnd; (void)flags;
+    print("win32 trace: IPinnedList3::Resolve\n");
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    int index = w32_pinned_find(pidl);
+    if (index < 0) return W32_S_FALSE;
+    *out = w32_pidl_clone(w32_pinned_pidls[index]);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_SHELL_HELPER w32_hresult w32_pinned_modify_impl(void* unpin,
+                                                    void* pin) {
+    if (unpin) {
+        int index = w32_pinned_find(unpin);
+        if (index >= 0) {
+            for (int i = index; i + 1 < w32_pinned_count; ++i)
+                w32_pinned_pidls[i] = w32_pinned_pidls[i + 1];
+            --w32_pinned_count;
+            ++w32_pinned_change_count;
+        }
+    }
+    if (pin && w32_pinned_find(pin) < 0) {
+        if (w32_pinned_count >= W32_MAX_PINNED)
+            return W32_E_OUTOFMEMORY;
+        void* copy = w32_pidl_clone(pin);
+        if (!copy) return W32_E_OUTOFMEMORY;
+        w32_pinned_pidls[w32_pinned_count++] = copy;
+        ++w32_pinned_change_count;
+    }
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_legacy_modify(void* self, void* unpin, void* pin) {
+    (void)self;
+    print("win32 trace: IPinnedList3::LegacyModify\n");
+    return w32_pinned_modify_impl(unpin, pin);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_get_change_count(void* self, w32_u32* count) {
+    (void)self;
+    print("win32 trace: IPinnedList3::GetChangeCount\n");
+    if (!count) return W32_E_POINTER;
+    *count = w32_pinned_change_count;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_is_pinned(
+    void* self, void* pidl) {
+    (void)self;
+    print("win32 trace: IPinnedList3::IsPinned\n");
+    return w32_pinned_find(pidl) >= 0 ? W32_S_OK : W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_get_pinned_item(void* self, void* pidl, void** out) {
+    (void)self;
+    print("win32 trace: IPinnedList3::GetPinnedItem\n");
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    int index = w32_pinned_find(pidl);
+    if (index < 0) return W32_S_FALSE;
+    *out = w32_pidl_clone(w32_pinned_pidls[index]);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_get_app_id(void* self, void* pidl, void** out) {
+    (void)self; (void)pidl;
+    print("win32 trace: IPinnedList3::GetAppIDForPinnedItem\n");
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    return W32_S_FALSE; // no AppID recorded for pinned items yet
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_get_item_for_app_id(void* self, void* app_id, void** out) {
+    (void)self; (void)app_id;
+    print("win32 trace: IPinnedList3::GetPinnedItemForAppID\n");
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    return W32_S_FALSE;
+}
+static W32_API __attribute__((used)) w32_hresult w32_pinned_modify(
+    void* self, void* unpin, void* pin, int caller) {
+    (void)self; (void)caller;
+    print("win32 trace: IPinnedList3::Modify\n");
+    return w32_pinned_modify_impl(unpin, pin);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_item_change_notify(void* self, void* old_item,
+                              void* new_item) {
+    (void)self;
+    print("win32 trace: IPinnedList3::ItemChangeNotify\n");
+    // Keep the pinned state consistent with the rename/move.
+    if (old_item && w32_pinned_find(old_item) >= 0)
+        return w32_pinned_modify_impl(old_item, new_item);
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_update_removed(void* self) {
+    (void)self;
+    print("win32 trace: IPinnedList3::"
+          "UpdateForRemovedItemsAsNecessary\n");
+    return W32_S_OK; // nothing recorded can have been removed
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_pinned_pin_shell_link(void* self, void* app_id, void* link) {
+    (void)self; (void)app_id; (void)link;
+    print("win32 trace: IPinnedList3::PinShellLink\n");
+    return W32_E_NOTIMPL; // IShellLinkW pinning not modelled yet
+}
+W32_SHELL_HELPER w32_hresult w32_taskband_pin_create(const W32Guid* iid,
+                                                     void** out) {
+    if (!w32_guid_equal(iid, &w32_iid_pinned_list3) &&
+        !w32_guid_equal(iid, &w32_iid_unknown))
+        return W32_E_NOINTERFACE;
+    if (!w32_pinned_list_vtbl[0]) {
+        // IPinnedList3 slot order: IUnknown, EnumObjects,
+        // GetPinnableInfo, IsPinnable, Resolve, LegacyModify,
+        // GetChangeCount, IsPinned, GetPinnedItem,
+        // GetAppIDForPinnedItem, ItemChangeNotify,
+        // UpdateForRemovedItemsAsNecessary, PinShellLink,
+        // GetPinnedItemForAppID, Modify (slot 16).
+        w32_pinned_list_vtbl[0] = (void*)w32_pinned_qi;
+        w32_pinned_list_vtbl[1] = (void*)w32_pinned_add_ref;
+        w32_pinned_list_vtbl[2] = (void*)w32_pinned_release;
+        w32_pinned_list_vtbl[3] = (void*)w32_pinned_enum_objects;
+        w32_pinned_list_vtbl[4] =
+            (void*)w32_pinned_get_pinnable_info;
+        w32_pinned_list_vtbl[5] = (void*)w32_pinned_is_pinnable;
+        w32_pinned_list_vtbl[6] = (void*)w32_pinned_resolve;
+        w32_pinned_list_vtbl[7] = (void*)w32_pinned_legacy_modify;
+        w32_pinned_list_vtbl[8] =
+            (void*)w32_pinned_get_change_count;
+        w32_pinned_list_vtbl[9] = (void*)w32_pinned_is_pinned;
+        w32_pinned_list_vtbl[10] =
+            (void*)w32_pinned_get_pinned_item;
+        w32_pinned_list_vtbl[11] = (void*)w32_pinned_get_app_id;
+        w32_pinned_list_vtbl[12] =
+            (void*)w32_pinned_item_change_notify;
+        w32_pinned_list_vtbl[13] =
+            (void*)w32_pinned_update_removed;
+        w32_pinned_list_vtbl[14] =
+            (void*)w32_pinned_pin_shell_link;
+        w32_pinned_list_vtbl[15] =
+            (void*)w32_pinned_get_item_for_app_id;
+        w32_pinned_list_vtbl[16] = (void*)w32_pinned_modify;
+    }
+    struct W32PinnedList* list =
+        (struct W32PinnedList*)w32_alloc((int)sizeof(*list), 1);
+    if (!list) return W32_E_OUTOFMEMORY;
+    list->vtbl = w32_pinned_list_vtbl;
+    list->ref_count = 1;
+    *out = list;
+    return W32_S_OK;
+}
+
+// SHRestricted (shell32 ordinal 100): reports shell policy
+// restrictions. This system has no group-policy restrictions
+// configured, so every restriction query answers 0 (allowed),
+// which is the same answer an unrestricted Windows profile
+// gives.
+static W32_API __attribute__((used)) w32_u32 w32_SHRestricted(
+    w32_u32 restriction) {
+    (void)restriction;
+    return 0;
+}
+
 // ---- class factories and CoCreateInstance -----------------------------
-// Built-in registered classes: CLSID_ShellDesktop only, for now.
+// Built-in registered classes: CLSID_ShellDesktop and
+// CLSID_TaskbandPin.
 // Anything else is REGDB_E_CLASSNOTREG, exactly like a Windows
 // machine where the class is not registered -- in particular
 // CLSID_ShellLink and Shell.Application are NOT faked; they arrive
@@ -1442,6 +1818,9 @@ W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
         W32ComCreateInstanceFn create =
             (W32ComCreateInstanceFn)vtbl[3]; // IClassFactory::CreateInstance
         return create(factory, outer, iid, out);
+    }
+    if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) {
+        return w32_taskband_pin_create(iid, out);
     }
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) {
         if (!w32_guid_equal(iid, &w32_iid_shell_folder) &&
@@ -1501,6 +1880,7 @@ static void w32_class_factory_init_vtbl(void) {
 }
 W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) return 1;
     for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
         if (w32_external_classes[i].used &&
             w32_guid_equal(clsid, &w32_external_classes[i].clsid))
@@ -1546,14 +1926,11 @@ W32_SHELL_API w32_hresult w32_CoCreateInstance(const W32Guid* clsid,
                                                const W32Guid* iid,
                                                void** out) {
     print("win32 trace: CoCreateInstance clsid=");
-    if (clsid) {
-        const unsigned char* g = (const unsigned char*)clsid;
-        for (int i = 0; i < 16; ++i) {
-            char hex[3]; const char* d = "0123456789abcdef";
-            hex[0] = d[g[i] >> 4]; hex[1] = d[g[i] & 15]; hex[2] = 0;
-            print(hex);
-        }
-    }
+    w32_print_guid(clsid);
+    print(" iid=");
+    w32_print_guid(iid);
+    print(" context=");
+    print_uint(context);
     print("\n");
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
@@ -4250,6 +4627,8 @@ static __attribute__((used)) void w32_shell_reset(void) {
     w32_com_ref_count = 0;
     w32_com_mode = 0;
     w32_com_lock_count = 0;
+    w32_pinned_count = 0;
+    w32_pinned_change_count = 0;
     for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
         w32_external_classes[i].used = 0;
     for (int i = 0; i < W32_SYNC_MAX; ++i) w32_sync_objects[i].used = 0;

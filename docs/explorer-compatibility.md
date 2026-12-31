@@ -32,7 +32,7 @@ foundation added for it, and the phase plan.
   resolution, TLS callbacks, entry called as
   `WinMain(hInstance, NULL, cmdline, SW_SHOW)`. Section
   permissions go through the `mprotect` syscall (W^X). Limits:
-  8 MiB program file, 32 MiB image, no SEH (`.pdata` ignored), no
+  8 MiB program file, 32 MiB image, no
   deep CRT startup (`__getmainargs`, `_set_app_type`, MinGW CRT),
   ordinal imports stubbed, `.rsrc` not parsed (so `LoadMenu`,
   `LoadBitmap`, resource dialogs fail cleanly), .NET rejected.
@@ -853,3 +853,97 @@ Next step: identify {90AA3A4E-...} (and the AppResolver
 interface Explorer asks for) and implement those COM classes
 with real behavior, or implement enough SEH unwinding for
 WIL throws to be caught by Explorer's own handlers.
+
+### Phase 6: SEH / COM / application compatibility
+
+The unidentified class was CLSID_TaskbandPin
+{90AA3A4E-1CBA-4233-B8BB-535773D48449} (the earlier B2BB in
+this file was a transcription error; the trace bytes read
+B8BB). Its activation failure raised a WIL-style C++ exception
+that nothing could catch. Phase 6 therefore implemented real
+table-driven x64 SEH (`win32_seh.h`):
+
+- The PE loader registers the exception directory (.pdata).
+  RaiseException / _CxxThrowException capture the caller's
+  context, walk frames with RUNTIME_FUNCTION / UNWIND_INFO
+  (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx,
+  RtlCaptureContext), and call each language handler with a
+  DISPATCHER_CONTEXT, the Windows contract.
+- __CxxFrameHandler3 interprets FuncInfo (unwind / try-block /
+  handler / IP-to-state maps), runs destructor funclets,
+  copies the exception object into the catch slot, calls the
+  catch funclet and resumes at its continuation.
+- __CxxFrameHandler4 interprets the compressed FuncInfo4
+  format (flag byte, compressed unsigned integers, unwind /
+  try-block / handler maps with continuations, separated-code
+  IP-to-state segments). Explorer's .pdata is mostly FH4
+  (1,389 frames) plus in-image GS wrappers that delegate to
+  it; those wrappers now work because the FH4 they call into
+  is real.
+- __C_specific_handler interprets __try/__except/__finally
+  scope tables (filter funclets, EXCEPTION_EXECUTE_HANDLER,
+  finally funclets).
+- Limits: only the loaded PE image has unwind tables, so a
+  handler below runtime frames (for example under a
+  cooperative-thread callback) is not found; hardware faults
+  are not delivered as exceptions; vectored handlers are not
+  run, only the unhandled-exception filter.
+
+Verified by the new seh_test PE (C++ throw caught by type,
+destructor runs, catch (...), RaiseException caught by
+__try/__except, RtlLookupFunctionEntry) in QEMU: PASS.
+
+COM: CoCreateInstance tracing now prints canonical CLSID/IID
+and context. CLSID_TaskbandPin is implemented as IPinnedList3
+over real pinned state (initially empty; Modify/LegacyModify
+add and remove PIDL copies, IsPinned / GetChangeCount /
+EnumObjects observe the same state; slot order EnumObjects,
+GetPinnableInfo, IsPinnable, Resolve, LegacyModify,
+GetChangeCount, IsPinned, GetPinnedItem,
+GetAppIDForPinnedItem, ItemChangeNotify,
+UpdateForRemovedItemsAsNecessary, PinShellLink,
+GetPinnedItemForAppID, Modify). GetPinnableInfo and
+PinShellLink return E_NOTIMPL honestly. Explorer asks for
+IPinnedList3 {0DD79AE2-D156-45D4-9EEB-3B549769E940} and also
+{60274FA2-611F-4B8A-A293-F27BF103D148} (an earlier pinned-list
+interface), whose failure is now caught by Explorer's own FH4
+handlers instead of ending the program. AppResolver
+{660B90C8-73A9-4B58-8CAE-355B7F55341B} is asked for
+{BA5A92AE-BFD7-4916-854F-6B3A402B84A8} and
+{DE25675A-72DE-44B4-9373-05170450C140}; it is still
+REGDB_E_CLASSNOTREG and Explorer tolerates that so far.
+
+WinSqm is telemetry (Software Quality Metrics), not a
+functional dependency: WinSqmIsOptedIn now returns FALSE and
+WinSqmAddToStream / AddToStreamEx / SetDWORD /
+IncrementDWORD discard records, the behaviour of a machine
+with SQM disabled. WinSqmAddToStream also resolves through
+GetProcAddress now. SHRestricted (shell32 ordinal 100)
+answers 0 (no policy restrictions), EnumDisplaySettingsW
+reports the real framebuffer mode, and GetDCEx returns the
+window/screen DC (clip region not applied yet).
+
+Result: the real Windows 10 Explorer now passes the SEH
+throws, activates TaskbandPin, calls IPinnedList3
+(GetPinnedItemForAppID, Modify, EnumObjects), registers
+Shell_TrayWnd, creates the Shell_TrayWnd window with
+CreateWindowEx, registers Worker Window, and waits in
+GetMessage. The taskbar window is created but is not yet
+visibly rendered on screen, and no folder window exists yet:
+window display is PARTIAL (created, not shown), folder list /
+navigation / file operations remain FAIL (not reached).
+Imports measure 1,107 of 1,292 implemented (185 missing);
+Notepad stays 301/301 and its QEMU regression PASSes, as do
+seh_test, coop_thread_test and shell_view_test. Remaining
+unresolved: TestCreate via GetProcAddress, ordinals
+NInput.dll #2506, USER32.dll #2611 and SHCORE.dll #121 (names
+not guessed), and the AppResolver / tray-notify
+{DD313E04-FEFF-11D1-8ECD-0000F87A470C} classes.
+
+Next step: make Shell_TrayWnd actually show and paint (style,
+position, ShowWindow path, WM_PAINT / tray contents), then
+the folder-window path. SagamiCode still cannot start: no
+Windows PE is available locally to measure its imports, and
+the GPUI rendering stack (D3D11 / DXGI / DirectComposition /
+DirectWrite) does not exist in this runtime yet; SEH and the
+COM work above are the parts of Phase 6 that also serve it.

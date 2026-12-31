@@ -827,7 +827,3 @@ static W32_API void* w32_GetProcAddress(void* module, const char* name) {
     }
     return address;
 }
-static W32_API void* w32_SetUnhandledExceptionFilter(void* filter) {
-    (void)filter;
-    return (void*)0; // SEH is not implemented (documented)
-}

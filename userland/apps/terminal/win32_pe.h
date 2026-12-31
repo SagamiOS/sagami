@@ -6,7 +6,8 @@
 //
 // Honest limits (also in docs/win32-compatibility.md):
 //  - 64-bit PE only; 32-bit and .NET images are rejected clearly.
-//  - No SEH (.pdata is ignored); a faulting program faults.
+//  - SEH is table-driven from .pdata (win32_seh.h); software
+//    exceptions dispatch, hardware faults still fault.
 //  - A TEB/PEB pair is installed through the user GS base while
 //    the program runs (gs:0x30 TEB self, gs:0x60 PEB), because
 //    real CRT startup reads them before anything else. The CRT
@@ -209,6 +210,7 @@ struct W32PeInfo {
     w32_u32 reloc_rva, reloc_size;
     w32_u32 tls_rva, tls_size;
     w32_u32 resource_rva, resource_size;
+    w32_u32 exception_rva, exception_size;
     int section_count;
     const unsigned char* sections; // 40 bytes each
 };
@@ -252,9 +254,14 @@ static int w32_pe_parse(const unsigned char* file, int file_size,
     info->reloc_rva = info->reloc_size = 0;
     info->tls_rva = info->tls_size = 0;
     info->resource_rva = info->resource_size = 0;
+    info->exception_rva = info->exception_size = 0;
     if (dir_count > 2) {
         info->resource_rva = w32_pe_u32(dirs + 2 * 8);
         info->resource_size = w32_pe_u32(dirs + 2 * 8 + 4);
+    }
+    if (dir_count > 3) {
+        info->exception_rva = w32_pe_u32(dirs + 3 * 8);
+        info->exception_size = w32_pe_u32(dirs + 3 * 8 + 4);
     }
     if (dir_count > 14) {
         // COM descriptor (.NET) is directory 14.
@@ -462,6 +469,7 @@ static void w32_reset_runtime(void) {
     w32_explorer_misc2_reset();
     w32_explorer_dyn_reset();
     w32_winui_reset();
+    w32_seh_reset();
     w32_menu_owner = -1;
     w32_menu_track = 0;
     w32_menu_loop_active = 0;
@@ -535,6 +543,8 @@ static int w32_run_pe(const unsigned char* file, int file_size,
 
     w32_reset_runtime();
     w32_image_base = image;
+    w32_seh_register_image(image, info.size_of_image,
+                           info.exception_rva, info.exception_size);
     w32_copy_str(w32_exe_path, sizeof(w32_exe_path), display_path);
     // Command line: "path" arguments
     {

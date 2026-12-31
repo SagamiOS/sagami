@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the thirty-seven Win32 test programs in this directory as real
+# Build the thirty-eight Win32 test programs in this directory as real
 # PE32+ .exe files, the same way ../build-sample.sh builds the
 # sample: clang + lld-link, no Windows SDK, import libraries
 # generated from the .def files one directory up.
@@ -25,12 +25,19 @@ menu_basic menu_nested menu_checked menu_disabled menu_keyboard
 menu_context menu_dynamic menu_icon menu_radio menu_unicode
 menu2_message menu2_trackpopup menu2_focus menu2_ownerdraw
 menu2_dynamic menu2_unicode menu2_radio menu2_bitmap
-menu2_accelerator menu2_resource shell_test explorer_api_test gui_gdi_com_test notepad_api_test explorer_cc_test winui_activation_test shell_view_test explorer_stop_test coop_thread_test"
+menu2_accelerator menu2_resource shell_test explorer_api_test gui_gdi_com_test notepad_api_test explorer_cc_test winui_activation_test shell_view_test explorer_stop_test coop_thread_test seh_test"
 for name in $tests; do
     # -fno-builtin: no CRT is linked, so clang must not turn the
     # hand-written copy loops into memcpy/memset calls.
+    src="$name.c"
+    extra=""
+    if [ -f "$name.cpp" ]; then
+        # C++ tests need real exception tables (.pdata / FuncInfo).
+        src="$name.cpp"
+        extra="-fexceptions -fcxx-exceptions -Wno-missing-field-initializers"
+    fi
     clang --target=x86_64-windows-msvc -O2 -fno-stack-protector -fno-builtin \
-        -Wall -Wextra -Werror -c "$name.c" -o "$work/$name.obj"
+        -Wall -Wextra -Werror $extra -c "$src" -o "$work/$name.obj"
     "$lld" /subsystem:windows /entry:WinMain /nodefaultlib \
         /dynamicbase /nxcompat \
         "$work/$name.obj" "$work/user32.lib" "$work/gdi32.lib" \

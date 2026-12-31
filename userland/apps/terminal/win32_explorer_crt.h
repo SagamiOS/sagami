@@ -307,15 +307,7 @@ static W32_API void w32_crt_std_terminate(void) {
     print("win32: std::terminate called; ending the program\n");
     w32_ExitProcess(3);
 }
-static W32_API int w32_crt_CxxFrameHandler4(void* record, void* frame,
-                                            void* context,
-                                            void* dispatcher) {
-    (void)record;
-    (void)frame;
-    (void)context;
-    (void)dispatcher;
-    return 1; // ExceptionContinueSearch: nothing is caught here
-}
+// __CxxFrameHandler4 lives in win32_seh.h.
 static W32_API unsigned short* w32_crt_wcsstr(
     const unsigned short* haystack, const unsigned short* needle) {
     if (!haystack || !needle) return (unsigned short*)0;
@@ -2718,6 +2710,36 @@ static W32_API int w32_RtlUnsubscribeWnfNotificationWaitForCompletion(
     return W32_STATUS_NOT_SUPPORTED;
 }
 
+// WinSqm is Windows Software Quality Metrics telemetry. This
+// system has no telemetry opt-in and no collection endpoint, so
+// the truthful behaviour is: not opted in, and every record
+// handed to the stream is discarded. That is also what Windows
+// does on a machine where SQM is disabled; it is not a success
+// fake, because nothing is recorded anywhere.
+static W32_API __attribute__((used)) int w32_WinSqmIsOptedIn(void) {
+    return 0; // FALSE: no telemetry opt-in on this system
+}
+static W32_API __attribute__((used)) int w32_WinSqmAddToStream(
+    void* stream, void* size, void* data, void* extra) {
+    (void)stream; (void)size; (void)data; (void)extra;
+    return 0; // discarded: telemetry is off
+}
+static W32_API __attribute__((used)) int w32_WinSqmAddToStreamEx(
+    void* handle, void* stream, void* size, void* data) {
+    (void)handle; (void)stream; (void)size; (void)data;
+    return 0;
+}
+static W32_API __attribute__((used)) int w32_WinSqmSetDWORD(
+    void* handle, void* id, void* value, void* extra) {
+    (void)handle; (void)id; (void)value; (void)extra;
+    return 0;
+}
+static W32_API __attribute__((used)) int w32_WinSqmIncrementDWORD(
+    void* handle, void* id, void* value, void* extra) {
+    (void)handle; (void)id; (void)value; (void)extra;
+    return 0;
+}
+
 // NT system services without a backing implementation fail honestly
 // with STATUS_NOT_SUPPORTED instead of falling through to the logging
 // stub, whose zero return would look like STATUS_SUCCESS.
@@ -2753,7 +2775,4 @@ W32_NT_UNSUPPORTED(NtQueryInformationProcess)
 W32_NT_UNSUPPORTED(NtSetThreadExecutionState)
 W32_NT_UNSUPPORTED(NtQueryWnfStateData)
 W32_NT_UNSUPPORTED(LdrResSearchResource)
-W32_NT_UNSUPPORTED(WinSqmSetDWORD)
-W32_NT_UNSUPPORTED(WinSqmIsOptedIn)
-W32_NT_UNSUPPORTED(WinSqmAddToStreamEx)
 #undef W32_NT_UNSUPPORTED

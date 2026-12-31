@@ -1508,6 +1508,34 @@ static W32_API w32_i64 w32_GetWindowLongPtrA(void* hwnd, int index) {
     default: return 0;
     }
 }
+
+// EnumDisplaySettings: one display mode, the current framebuffer.
+// DEVMODEW is 220 bytes; only the fields callers read for mode
+// enumeration are filled, with the real screen size.
+static W32_API int w32_EnumDisplaySettingsW(const unsigned short* device,
+                                            w32_u32 mode,
+                                            unsigned char* devmode) {
+    (void)device;
+    if (!devmode) return 0;
+    if (mode != 0 && mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu)
+        return 0; // no further modes
+    w32_probe_screen();
+    for (int i = 0; i < 220; ++i) devmode[i] = 0;
+    devmode[68] = 220; // dmSize
+    devmode[69] = 0;
+    w32_u32 fields = 0x00080000u | 0x00100000u | 0x00400000u;
+    for (int i = 0; i < 4; ++i)
+        devmode[72 + i] = (unsigned char)(fields >> (i * 8));
+    devmode[168] = 32; // dmBitsPerPel
+    w32_u32 width = (w32_u32)w32_screen_w;
+    w32_u32 height = (w32_u32)w32_screen_h;
+    for (int i = 0; i < 4; ++i) {
+        devmode[172 + i] = (unsigned char)(width >> (i * 8));
+        devmode[176 + i] = (unsigned char)(height >> (i * 8));
+        devmode[184 + i] = (unsigned char)(60u >> (i * 8));
+    }
+    return 1;
+}
 static W32_API w32_i64 w32_SetWindowLongPtrA(void* hwnd, int index,
                                              w32_i64 value) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
@@ -1659,6 +1687,8 @@ static W32_API int w32_EndPaint(void* hwnd,
         sagami_window_present(&w32_frame);
     return 1;
 }
+static W32_API void* w32_GetDCEx(void* hwnd, void* clip,
+                                 w32_u32 flags);
 static W32_API void* w32_GetDC(void* hwnd) {
     int index = w32_index_of(hwnd);
     if (index < 0) index = w32_top_index;
@@ -1667,6 +1697,16 @@ static W32_API void* w32_GetDC(void* hwnd) {
     w32_dc_swap_top(dc, index);
     w32_window_client_origin(index, &dc->origin_x, &dc->origin_y);
     return w32_dc_handle(dc);
+}
+static W32_API void* w32_GetDCEx(void* hwnd, void* clip,
+                                 w32_u32 flags) {
+    // DCX flags (clip region, parent clip, cache) do not change
+    // which surface is returned in this runtime: the window's
+    // own DC, or the screen DC for NULL. The clip region is not
+    // applied yet (documented limit).
+    (void)clip;
+    (void)flags;
+    return w32_GetDC(hwnd);
 }
 static W32_API int w32_ReleaseDC(void* hwnd, void* hdc) {
     (void)hwnd;
