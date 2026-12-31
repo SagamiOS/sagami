@@ -2421,6 +2421,11 @@ static W32_API void* w32_BeginBufferedPaint(
         // painting composes over what is already there.
         w32_BitBlt(bp->mem_dc, 0, 0, w, h, target_dc, rect->left,
                    rect->top, 0x00CC0020);
+        // The memory DC uses the target's coordinate space: a
+        // caller painting at rect.left/top must land at bitmap
+        // (0,0), so shift the viewport origin by -rect origin.
+        w32_SetViewportOrgEx(bp->mem_dc, -rect->left, -rect->top,
+                             (void*)0);
         *mem_dc_out = bp->mem_dc;
         return (void*)(unsigned long)(0x38001 + i);
     }
@@ -2433,9 +2438,13 @@ static W32_API w32_hresult w32_EndBufferedPaint(void* handle,
     if (!bp) return W32_E_INVALIDARG;
     int w = bp->rect.right - bp->rect.left;
     int h = bp->rect.bottom - bp->rect.top;
-    if (update_target)
+    if (update_target) {
+        // Undo the target-space viewport shift before blitting
+        // the bitmap back, or the source would be offset.
+        w32_SetViewportOrgEx(bp->mem_dc, 0, 0, (void*)0);
         w32_BitBlt(bp->target_dc, bp->rect.left, bp->rect.top, w, h,
                    bp->mem_dc, 0, 0, 0x00CC0020);
+    }
     w32_DeleteDC(bp->mem_dc);
     w32_DeleteObject(bp->bitmap);
     bp->used = 0;

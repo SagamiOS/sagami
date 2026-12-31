@@ -380,7 +380,6 @@ static W32_API w32_u32 w32_MsgWaitForMultipleObjects(
         print("win32 trace: MsgWait count=");
         print_uint(count); print(" ms=");
         print_uint(timeout); print("\n"); } }
-    (void)wake_mask;
     long deadline = timeout == 0xFFFFFFFFu
                         ? -1
                         : w32_now_ms() + (long)timeout;
@@ -389,6 +388,23 @@ static W32_API w32_u32 w32_MsgWaitForMultipleObjects(
         w32_poll_input();
         if (w32_queue_head != w32_queue_tail)
             return count; // WAIT_OBJECT_0 + count: input available
+        // QS_PAINT (0x0020) / QS_ALLINPUT wake on a pending paint
+        // region. WM_PAINT is synthesised by the composite here,
+        // so run it and report input available; without this a
+        // shell whose main loop waits in MsgWait never receives
+        // its first WM_PAINT after ShowWindow.
+        if (wake_mask & 0x0020u) {
+            int needs_paint = 0;
+            for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+                struct W32Window* win = w32_win(i);
+                if (w32_window_shown(win) && win->needs_paint)
+                    needs_paint = 1;
+            }
+            if (needs_paint && w32_frame_open && !w32_compositing) {
+                w32_composite(1);
+                return count;
+            }
+        }
         int signalled = 0;
         int first = -1;
         for (w32_u32 i = 0; i < count; ++i) {
@@ -561,8 +577,18 @@ static W32_API int w32_RedrawWindow(void* hwnd, const struct W32Rect* rect,
     if (flags & 0x0001) { // RDW_INVALIDATE
         if (hwnd) w32_invalidate(index);
         else w32_invalidate_all_tops();
+        if (hwnd && (flags & 0x0080)) { // RDW_ALLCHILDREN
+            for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+                struct W32Window* win = w32_win(i);
+                if (win && w32_top_ancestor(i) ==
+                               w32_top_ancestor(index))
+                    win->needs_paint = 1;
+            }
+        }
     }
-    if (flags & 0x0100) w32_present_full(); // RDW_UPDATENOW
+    // RDW_UPDATENOW must deliver WM_PAINT now, including a
+    // window's first paint; composite(0) would skip that.
+    if (flags & 0x0100) w32_composite(1);
     return 1;
 }
 static W32_API int w32_ScrollWindowEx(void* hwnd, int dx, int dy,

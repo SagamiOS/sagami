@@ -181,7 +181,14 @@ static W32_API int w32_ReleaseDC(void* hwnd, void* hdc);
 static int w32_menu_is_active(void);
 static void w32_invalidate(int index) {
     struct W32Window* win = w32_win(index);
-    if (win) win->needs_paint = 1;
+    if (!win) return;
+    win->needs_paint = 1;
+    // The pump only synthesises WM_PAINT for shown top-levels, so
+    // a child invalidation must also mark its top ancestor or it
+    // would never be repainted (RedrawWindow on a child, layered
+    // updates, scrolls all funnel through here).
+    int top = w32_top_ancestor(index);
+    if (top >= 0) w32_windows[top].needs_paint = 1;
 }
 static void w32_invalidate_all_tops(void) {
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
@@ -436,6 +443,11 @@ static void w32_paint_children(int parent) {
         struct W32Window* win = w32_win(children[i]);
         if (!win || !win->visible) continue;
         if (win->wndproc || win->subclass_count > 0) {
+            { static int n; if (n++ < 60) {
+                print("win32 trace: child WM_PAINT class=");
+                print(win->class_name);
+                w32_trace_rect(win->x, win->y, win->w, win->h);
+                print("\n"); } }
             win->needs_paint = 0;
             win->has_painted = 1;
             w32_send(children[i], WM_PAINT, 0, 0);
@@ -480,6 +492,18 @@ static void w32_composite(int paint_all) {
             if (w32_window_shown(w32_win(tops[i])))
                 w32_render_controls_for(tops[i]);
         }
+        { static int n; if (n < 12) {
+            ++n;
+            int opaque = 0, lit = 0;
+            for (int i = 0; i < c.width * c.height; ++i) {
+                w32_u32 px = c.pixels[i];
+                if (px >> 24) ++opaque;
+                if (px & 0x00F8F8F8u) ++lit;
+            }
+            print("win32 trace: composite pixels opaque=");
+            w32_trace_int(opaque); print(" lit=");
+            w32_trace_int(lit); print("\n");
+        } }
         if (w32_dx_composite_hook) w32_dx_composite_hook();
         w32_draw_taskbar();
         w32_draw_menu_popups();
