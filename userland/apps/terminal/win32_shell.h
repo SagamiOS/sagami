@@ -1154,11 +1154,8 @@ W32_SHELL_HELPER void w32_shell_view_populate(struct W32ShellView* view) {
         if (w32_SendMessageA(view->list, 0x1007, 0,
                              (w32_i64)(unsigned long)&item) < 0)
             break;
-        // Type subitem: Folder / File (no association table yet).
-        item.i_sub_item = 1;
-        item.text = view->item_is_dir[i] ? "Folder" : "File";
-        w32_SendMessageA(view->list, 0x1006, 0,
-                         (w32_i64)(unsigned long)&item); // LVM_SETITEMA
+        // The list-view control stores one text per item, so the
+        // Type column stays empty rather than overwriting the name.
         ++view->item_count;
     }
 }
@@ -1243,7 +1240,7 @@ w32_view_create_window(void* self, void* previous,
     if (browser) {
         // IOleWindow::GetWindow is vtable slot 3 on IShellBrowser.
         void** vtbl = *(void***)browser;
-        typedef w32_hresult (*GetWindowFn)(void*, void**);
+        typedef w32_hresult (*GetWindowFn)(void*, void**) __attribute__((ms_abi));
         void* browser_hwnd = (void*)0;
         if (((GetWindowFn)vtbl[3])(browser, &browser_hwnd) == W32_S_OK &&
             browser_hwnd)

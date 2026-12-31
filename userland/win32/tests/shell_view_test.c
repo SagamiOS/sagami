@@ -86,6 +86,7 @@ struct IShellView { IShellViewVtbl* lpVtbl; };
 // Minimal IShellBrowser: only IOleWindow::GetWindow (slot 3) is
 // exercised by the view; the rest are placeholders.
 typedef struct {
+    void** lpVtbl;
     void* vtbl[20];
     HWND hwnd;
 } FakeBrowser;
@@ -156,6 +157,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         browser.vtbl[1] = (void*)browser_addref;
         browser.vtbl[2] = (void*)browser_release;
         browser.vtbl[3] = (void*)browser_get_window;
+        browser.lpVtbl = browser.vtbl;
         browser.hwnd = hwnd;
         FOLDERSETTINGS settings = {1, 0}; // FVM_DETAILS
         RECT_ rect = {8, 8, 632, 360};

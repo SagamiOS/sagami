@@ -1372,7 +1372,7 @@ static W32_API int w32_EnumThreadWindows(w32_u32 thread_id, void* proc,
         w32_last_error = 87;
         return 0;
     }
-    typedef int (*EnumProc)(void*, w32_i64);
+    typedef int (*EnumProc)(void*, w32_i64) __attribute__((ms_abi));
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (!w32_windows[i].used || w32_windows[i].parent >= 0)
             continue;
@@ -1405,7 +1405,8 @@ static W32_API int w32_SendMessageCallbackW(void* hwnd, w32_u32 message,
     w32_i64 value = w32_SendMessageA(hwnd, message, wparam, lparam);
     if (callback) {
         typedef void (*SendAsyncProc)(void*, w32_u32, w32_u64,
-                                      w32_i64);
+                                      w32_i64)
+            __attribute__((ms_abi));
         ((SendAsyncProc)callback)(hwnd, message, data, value);
     }
     return 1;
