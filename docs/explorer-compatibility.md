@@ -729,3 +729,75 @@ visible XAML remains NOT TESTED (not implemented).
   remain unidentified ordinal-only exports; they are not guessed.
 - NOT TESTED: visible XAML, DispatcherQueue, Explorer folder
   navigation and file operations (not reached).
+
+### Phase 4: stopping causes, one by one
+
+The priority for this phase was not the import count but removing
+each concrete stopping cause of the genuine Windows 10 Explorer.exe
+(FileVersion 10.0.19041.6456, used for local testing only, never
+bundled or redistributed) in the order it hit them:
+
+1. SHCORE #162 identified from published ordinal tables as
+   `SHQueueUserWorkItem` and implemented (callback runs, TRUE;
+   NULL callback fails with ERROR_INVALID_PARAMETER). The
+   page fault at cr2=0x19 after this call is gone.
+2. SHCORE #123 identified as `SHRegGetBoolValueFromHKCUHKLM` and
+   implemented against the registry (HKCU then HKLM, default
+   honoured).
+3. `RtlQueryWnfStateData` had a wrong 6-argument signature and
+   wrote through a non-existent argument (write fault at
+   cr2=0x4503C7A4). Corrected to the real 5-argument callback
+   form; WNF itself remains unimplemented and returns
+   STATUS_NOT_SUPPORTED with the stamp zeroed, not fake success.
+   `NtUpdateWnfStateData` resolves to the same honest path.
+4. `EnsureLanguageProfileExists`, `GdiAlphaBlend`/`AlphaBlend`
+   (constant alpha + per-pixel alpha, nearest scaling),
+   `GdiGradientFill`/`GradientFill` (rect + triangle),
+   `NtQuerySystemInformation` (basic / time-of-day / process
+   classes, STATUS_INFO_LENGTH_MISMATCH, otherwise
+   STATUS_NOT_SUPPORTED),
+   `GetUserPreferredUILanguages` and friends (ja-JP),
+   `LCIDToLocaleName` / `LocaleNameToLCID`, and LoadLibrary
+   recognition for kernel32/user32/gdi32/shcore/winlangdb/
+   msimg32/combase/kernelbase were implemented.
+5. `w32_copy_wstr` no longer dereferences atom-sized pointers
+   (< 0x10000), which had been read as wide strings.
+
+Result so far: Explorer no longer faults. It runs its startup
+path without exceptions and then waits without creating any
+window (CreateWindowEx diagnostic logging shows no Explorer
+window; the last unresolved names are `TestCreate` via
+GetProcAddress and the unidentified ordinal NInput.dll #2506,
+which is still not guessed). Window / folder list / navigation /
+file operations remain FAIL (not reached). Imports measure
+1,102 of 1,292 implemented (190 missing); Notepad stays 301/301.
+
+New test `explorer_stop_test` (36 tests total) covers the entry
+points above: work-item callback execution, registry default,
+WNF honest failure, preferred languages, LCID conversion,
+NtQuerySystemInformation, and AlphaBlend/GradientFill pixels.
+
+### Window manager / compositor
+
+- Policy split out of the kernel desktop into
+  `kernel/include/sagami/kernel/WindowManager.hpp` +
+  `kernel/src/WindowManager.cpp` (raise band, modal blocker,
+  work-area clamp, frame pacing, shadow layers). The desktop
+  still owns rendering and input; this is a policy separation,
+  not a separate WM process.
+- Focus/modal/topmost: normal windows raise only to the top of
+  the normal band (below topmost windows); a visible modal
+  window blocks activation of others and takes focus instead.
+  WindowModel gained topmost/modal/opacity.
+- Dirty regions coalesce overlapping or touching rectangles.
+- Frame pacing: scene presents at most every 2 ticks (60 Hz at
+  the 120 Hz timer). GOP exposes no VSync signal, so this is
+  pacing, not true VSync. Drag and cursor paths stay unpaced.
+- Shadow/opacity: layered translucent shadow (deeper when
+  focused) approximating blur; window opacity feeds chrome and
+  shadow alpha. True backdrop blur is NOT implemented.
+- Resolution change: frames are clamped back into the work
+  area. Multi-monitor is NOT implemented (single GOP
+  framebuffer); per-window offscreen buffers are NOT
+  implemented for native windows (full-screen back buffer +
+  drag buffer, and the Win32 client frame, are what exist).
