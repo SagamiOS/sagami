@@ -538,6 +538,7 @@ static void w32_composite(int paint_all) {
 }
 static void w32_present_full(void) { w32_composite(0); }
 
+static void w32_rebar_layout(int index);
 // Notify a top-level that its rect changed (WM_MOVE then WM_SIZE,
 // with SIZE_MINIMIZED / SIZE_MAXIMIZED / SIZE_RESTORED).
 static void w32_notify_rect_changed(int index, int old_x, int old_y,
@@ -569,8 +570,42 @@ static void w32_notify_rect_changed(int index, int old_x, int old_y,
                                         : 0;
         w32_send(index, WM_SIZE, kind,
                  (w32_i64)(((ch & 0xFFFF) << 16) | (cw & 0xFFFF)));
+        if (win->control_kind == W32_CTRL_REBAR)
+            w32_rebar_layout(index);
     }
     win->needs_paint = 1;
+}
+
+// Lay a rebar's band children out left to right at the rebar's
+// height; the last band stretches to the right edge. Runs on
+// RB_INSERTBAND/SETBANDINFO, on BandSite AddBand hosting, and
+// whenever the rebar itself is resized (WM_SIZE), which is how
+// a real rebar keeps band windows sized.
+static void w32_rebar_layout(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win || win->control_kind != W32_CTRL_REBAR) return;
+    int x = 0;
+    for (int b = 0; b < win->list_count && b < 24; ++b) {
+        int ci = w32_rebar_child[index][b];
+        struct W32Window* cw = w32_win(ci);
+        int bw = w32_rebar_cx[index][b];
+        if (bw <= 0) bw = win->w - x;
+        if (b + 1 == win->list_count && win->w - x > bw)
+            bw = win->w - x;
+        if (cw && bw > 0 && win->h > 0) {
+            int ox = cw->x, oy = cw->y, ow = cw->w, oh = cw->h;
+            cw->parent = index;
+            cw->x = x;
+            cw->y = 0;
+            cw->w = bw;
+            cw->h = win->h;
+            cw->visible = 1;
+            if (ox != cw->x || oy != cw->y || ow != cw->w ||
+                oh != cw->h)
+                w32_notify_rect_changed(ci, ox, oy, ow, oh);
+        }
+        x += bw > 0 ? bw : 0;
+    }
 }
 
 static void w32_bring_to_front(int index) {
@@ -2674,17 +2709,58 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
         }
         if (win->control_kind == W32_CTRL_REBAR) {
             if (message == 0x40C) return win->list_count; // GETBANDCOUNT
-            if ((message == 0x401 || message == 0x40A) && item) {
-                // INSERTBAND: REBARBANDINFO lpText at +32 (x64).
-                if (win->list_count >= 24) return 0;
-                int at = win->list_count++;
-                void* text = *(void* const*)(item + 32);
-                if (message == 0x40A)
-                    w32_copy_wstr(win->list_items[at], 64,
-                                  (const unsigned short*)text);
-                else
-                    w32_copy_str(win->list_items[at], 64,
-                                 (const char*)text);
+            if ((message == 0x401 || message == 0x40A ||
+                 message == 0x406 || message == 0x40B) && item) {
+                // INSERTBAND / SETBANDINFO: REBARBANDINFO (x64)
+                // fMask +4, lpText +24, hwndChild +40, cxMinChild
+                // +48, cyMinChild +52, cx +56, cyChild +76,
+                // cxIdeal +88. The rebar sizes and positions the
+                // band child; a band child left at 0x0 (the task
+                // list in Explorer's tray) never paints.
+                int insert = message == 0x401 || message == 0x40A;
+                int at = insert ? win->list_count : (int)wparam;
+                if (at < 0 || at >= 24) return 0;
+                if (insert) {
+                    if (win->list_count >= 24) return 0;
+                    ++win->list_count;
+                    w32_rebar_child[index][at] = -1;
+                    w32_rebar_cx[index][at] = 0;
+                }
+                w32_u32 mask = *(const w32_u32*)(item + 4);
+                if (mask & 0x0004) { // RBBIM_TEXT
+                    void* text = *(void* const*)(item + 24);
+                    if (message == 0x40A || message == 0x40B)
+                        w32_copy_wstr(win->list_items[at], 64,
+                                      (const unsigned short*)text);
+                    else
+                        w32_copy_str(win->list_items[at], 64,
+                                     (const char*)text);
+                }
+                if (mask & 0x0010) { // RBBIM_CHILD
+                    void* child = *(void* const*)(item + 40);
+                    w32_rebar_child[index][at] =
+                        child ? w32_index_of(child) : -1;
+                }
+                int cx = *(const int*)(item + 56);
+                int cx_ideal = *(const int*)(item + 88);
+                int cx_min = *(const int*)(item + 48);
+                if (mask & 0x0040) // RBBIM_SIZE
+                    w32_rebar_cx[index][at] = cx;
+                if (w32_rebar_cx[index][at] <= 0 && cx_ideal > 0)
+                    w32_rebar_cx[index][at] = cx_ideal;
+                if (w32_rebar_cx[index][at] < cx_min)
+                    w32_rebar_cx[index][at] = cx_min;
+                { static int n; if (n++ < 20) {
+                    int ci = w32_rebar_child[index][at];
+                    struct W32Window* cw = w32_win(ci);
+                    print("win32 trace: ReBar band at=");
+                    w32_trace_int(at); print(" child=");
+                    print(cw ? cw->class_name : "(none)");
+                    print(" cx="); w32_trace_int(cx);
+                    print(" ideal="); w32_trace_int(cx_ideal);
+                    print(" mask="); w32_trace_hex32(mask);
+                    print("\n"); } }
+                w32_rebar_layout(index);
                 w32_invalidate_all_tops(); return 1;
             }
             if (message == 0x402) { // DELETEBAND

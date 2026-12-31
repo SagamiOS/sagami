@@ -193,6 +193,9 @@ static char w32_cc_columns[W32_MAX_WINDOWS][8][32];
 static int w32_cc_col_count[W32_MAX_WINDOWS];
 static int w32_cc_level[W32_MAX_WINDOWS][24];
 static int w32_cc_state[W32_MAX_WINDOWS][24];
+// ReBar bands: child window index and band width per band slot.
+static int w32_rebar_child[W32_MAX_WINDOWS][24];
+static int w32_rebar_cx[W32_MAX_WINDOWS][24];
 static struct W32Class w32_classes[W32_MAX_CLASSES];
 
 // Menus. HMENU values are 0x6000 + index + 1. Items keep a

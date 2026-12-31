@@ -2646,6 +2646,44 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
             if (band_win && rebar_index >= 0) {
                 band_win->parent = rebar_index;
                 band_win->visible = 1;
+                // Register the band with the rebar control and
+                // lay it out: the band window starts at 0x0 and
+                // only the host sizing it (ideal/min width from
+                // GetBandInfo, rebar height, stretch to fill)
+                // makes it paint. Resizing the rebar later
+                // re-runs the same layout.
+                struct W32Window* rebar_win = w32_win(rebar_index);
+                if (rebar_win &&
+                    rebar_win->control_kind == W32_CTRL_REBAR) {
+                    int slot = -1;
+                    for (int b = 0; b < rebar_win->list_count &&
+                                    b < 24; ++b)
+                        if (w32_rebar_child[rebar_index][b] ==
+                            band_index)
+                            slot = b;
+                    if (slot < 0 && rebar_win->list_count < 24) {
+                        slot = rebar_win->list_count++;
+                        w32_rebar_child[rebar_index][slot] =
+                            band_index;
+                        int ideal =
+                            site->bands[site->band_count - 1]
+                                .ideal_w;
+                        int min_w =
+                            site->bands[site->band_count - 1]
+                                .min_w;
+                        w32_rebar_cx[rebar_index][slot] =
+                            ideal > 0 ? ideal : min_w;
+                    }
+                    print("win32 trace: BandSite band layout slot=");
+                    w32_trace_int(slot); print(" ideal=");
+                    w32_trace_int(
+                        site->bands[site->band_count - 1].ideal_w);
+                    print(" min=");
+                    w32_trace_int(
+                        site->bands[site->band_count - 1].min_w);
+                    print("\n");
+                    w32_rebar_layout(rebar_index);
+                }
                 w32_invalidate_all_tops();
             }
         }
