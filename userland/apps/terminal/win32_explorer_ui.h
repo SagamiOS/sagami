@@ -3021,7 +3021,18 @@ static W32_API int w32_DPA_DestroyCallback(
 // ROLE_SYSTEM_* values; returns characters copied excluding the
 // terminator, or the required length when buffer is NULL.
 static const char* w32_role_name(w32_u32 role) {
+    // oleacc resolves the text as string id 1100 + (int)role in
+    // oleaccrc, so a negative role reaches the strings below the
+    // role block. Shell code relies on that: role -829 is id 271,
+    // "Start", the Start button's accessible name.
+    if ((int)role < 0) {
+        switch (1100 + (int)role) {
+        case 271: return "Start";
+        default: return (const char*)0;
+        }
+    }
     switch (role) {
+    case 0x00: return "unknown object";
     case 0x01: return "title bar";
     case 0x02: return "menu bar";
     case 0x03: return "scroll bar";
@@ -3032,7 +3043,7 @@ static const char* w32_role_name(w32_u32 role) {
     case 0x08: return "alert";
     case 0x09: return "window";
     case 0x0A: return "client";
-    case 0x0B: return "menu popup";
+    case 0x0B: return "popup menu";
     case 0x0C: return "menu item";
     case 0x0D: return "tooltip";
     case 0x0E: return "application";
@@ -3062,13 +3073,13 @@ static const char* w32_role_name(w32_u32 role) {
     case 0x26: return "property page";
     case 0x27: return "indicator";
     case 0x28: return "graphic";
-    case 0x29: return "static text";
-    case 0x2A: return "text";
+    case 0x29: return "text";
+    case 0x2A: return "editable text";
     case 0x2B: return "push button";
-    case 0x2C: return "check button";
+    case 0x2C: return "check box";
     case 0x2D: return "radio button";
     case 0x2E: return "combo box";
-    case 0x2F: return "drop list";
+    case 0x2F: return "drop down";
     case 0x30: return "progress bar";
     case 0x31: return "dial";
     case 0x32: return "hotkey field";
@@ -3077,10 +3088,10 @@ static const char* w32_role_name(w32_u32 role) {
     case 0x35: return "diagram";
     case 0x36: return "animation";
     case 0x37: return "equation";
-    case 0x38: return "button drop down";
-    case 0x39: return "button menu";
-    case 0x3A: return "button drop down grid";
-    case 0x3B: return "whitespace";
+    case 0x38: return "drop down button";
+    case 0x39: return "menu button";
+    case 0x3A: return "grid drop down button";
+    case 0x3B: return "white space";
     case 0x3C: return "page tab list";
     case 0x3D: return "clock";
     case 0x3E: return "split button";
@@ -3093,12 +3104,16 @@ static W32_API w32_u32 w32_GetRoleTextW(w32_u32 role,
                                         unsigned short* buffer,
                                         w32_u32 capacity) {
     const char* name = w32_role_name(role);
+    print("win32 trace: GetRoleTextW role=");
+    w32_trace_int((int)role);
+    print(" name="); print(name ? name : "(unknown)"); print("\n");
     if (!name) {
+        if (buffer && capacity) buffer[0] = 0;
         w32_last_error = 87;
         return 0;
     }
     w32_u32 length = (w32_u32)w32_strlen(name);
-    if (!buffer) return length + 1;
+    if (!buffer) return length;
     if (capacity == 0) return 0;
     w32_u32 copy = length < capacity - 1 ? length : capacity - 1;
     for (w32_u32 i = 0; i < copy; ++i) buffer[i] = (unsigned char)name[i];
@@ -3108,12 +3123,16 @@ static W32_API w32_u32 w32_GetRoleTextW(w32_u32 role,
 static W32_API w32_u32 w32_GetRoleTextA(w32_u32 role, char* buffer,
                                         w32_u32 capacity) {
     const char* name = w32_role_name(role);
+    print("win32 trace: GetRoleTextA role=");
+    w32_trace_int((int)role);
+    print(" name="); print(name ? name : "(unknown)"); print("\n");
     if (!name) {
+        if (buffer && capacity) buffer[0] = '\0';
         w32_last_error = 87;
         return 0;
     }
     w32_u32 length = (w32_u32)w32_strlen(name);
-    if (!buffer) return length + 1;
+    if (!buffer) return length;
     if (capacity == 0) return 0;
     w32_u32 copy = length < capacity - 1 ? length : capacity - 1;
     for (w32_u32 i = 0; i < copy; ++i) buffer[i] = name[i];

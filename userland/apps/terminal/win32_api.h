@@ -217,11 +217,29 @@ static int w32_control_kind_of(const char* class_name) {
     return W32_CTRL_NONE;
 }
 static struct W32Class* w32_find_class(const char* name) {
+    if (!name) return (struct W32Class*)0;
     for (int i = 0; i < W32_MAX_CLASSES; ++i) {
         if (w32_classes[i].used && w32_streq_ci(w32_classes[i].name, name))
             return &w32_classes[i];
     }
     return (struct W32Class*)0;
+}
+// RegisterClass returns a class atom; CreateWindowEx and friends
+// accept that atom in place of the name (MAKEINTATOM). Resolve it
+// back to the registered name instead of treating it as a string.
+static const char* w32_class_name_of_atom(unsigned long atom) {
+    if (atom >= 0xC000 && atom < 0xC000 + W32_MAX_CLASSES &&
+        w32_classes[atom - 0xC000].used)
+        return w32_classes[atom - 0xC000].name;
+    if (atom == 32770) return "#32770"; // dialog class
+    return (const char*)0;
+}
+static unsigned short w32_atom_of_class(const char* name) {
+    for (int i = 0; i < W32_MAX_CLASSES; ++i) {
+        if (w32_classes[i].used && w32_streq_ci(w32_classes[i].name, name))
+            return (unsigned short)(0xC000 + i);
+    }
+    return 0;
 }
 
 // ---- frame, compositing, activation, window state ------------------
@@ -748,6 +766,8 @@ static W32_API unsigned short w32_RegisterClassExW(const void* wc) {
 }
 static W32_API int w32_UnregisterClassA(const char* name, void* instance) {
     (void)instance;
+    if ((unsigned long)name < 0x10000)
+        name = w32_class_name_of_atom((unsigned long)name);
     struct W32Class* cls = w32_find_class(name);
     if (!cls) return 0;
     cls->used = 0;
@@ -815,6 +835,7 @@ static int w32_create_window_wide(w32_u32 ex_style,
     for (unsigned int i = 0; i < sizeof(*win); ++i)
         ((unsigned char*)win)[i] = 0;
     win->used = 1;
+    win->subclass_level = -1;
     // WS_CHILD with a parent makes a child; a parent without
     // WS_CHILD is an owner, and the window stays top-level.
     int is_child = parent_index >= 0 && (style & WS_CHILD) != 0;
@@ -1021,6 +1042,8 @@ static W32_API void* w32_CreateWindowExA(w32_u32 ex_style,
                                          int x, int y, int w, int h,
                                          void* parent, void* menu,
                                          void* instance, void* param) {
+    if ((unsigned long)class_name < 0x10000)
+        class_name = w32_class_name_of_atom((unsigned long)class_name);
     return w32_create_window_api(ex_style, class_name, title, style, x, y,
                                  w, h, parent, menu, instance, param, 0);
 }
@@ -1033,7 +1056,9 @@ static W32_API void* w32_CreateWindowExW(w32_u32 ex_style,
     char cls[64], ttl[128];
     // Class atoms arrive as small integers in the pointer.
     if ((unsigned long)class_name < 0x10000) {
-        w32_copy_str(cls, sizeof(cls), "Window");
+        const char* resolved =
+            w32_class_name_of_atom((unsigned long)class_name);
+        w32_copy_str(cls, sizeof(cls), resolved ? resolved : "");
     } else {
         w32_copy_wstr(cls, sizeof(cls), class_name);
     }
@@ -1665,6 +1690,8 @@ static W32_API int w32_GetClassNameA(void* hwnd, char* buffer, int cap) {
 }
 static W32_API void* w32_FindWindowA(const char* class_name,
                                      const char* title) {
+    if (class_name && (unsigned long)class_name < 0x10000)
+        class_name = w32_class_name_of_atom((unsigned long)class_name);
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (!w32_windows[i].used) continue;
         if (class_name &&
@@ -3104,6 +3131,33 @@ static W32_API w32_i64 w32_DefWindowProcW(void* hwnd, w32_u32 message,
     return w32_DefWindowProcA(hwnd, message, wparam, lparam);
 }
 
+typedef w32_i64 (*W32SubclassProc)(void*, w32_u32, w32_u64, w32_i64,
+                                   unsigned long, unsigned long)
+    __attribute__((ms_abi));
+static w32_i64 w32_dispatch_subclass(int index, int level,
+                                     w32_u32 message, w32_u64 wparam,
+                                     w32_i64 lparam) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    if (level < 0 || level >= win->subclass_count) {
+        if (win->wndproc) {
+            W32WndProc proc = (W32WndProc)win->wndproc;
+            return proc(w32_hwnd_of(index), message, wparam, lparam);
+        }
+        return w32_DefWindowProcA(w32_hwnd_of(index), message, wparam,
+                                  lparam);
+    }
+    int saved = win->subclass_level;
+    win->subclass_level = level;
+    W32SubclassProc proc =
+        (W32SubclassProc)win->subclass[level].proc;
+    w32_i64 result = proc(w32_hwnd_of(index), message, wparam, lparam,
+                          win->subclass[level].id,
+                          win->subclass[level].ref);
+    win = w32_win(index);
+    if (win) win->subclass_level = saved;
+    return result;
+}
 static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
                         w32_i64 lparam) {
     struct W32Window* win = w32_win(index);
@@ -3130,6 +3184,9 @@ static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
             print("\n");
         }
     }
+    if (win->subclass_count > 0)
+        return w32_dispatch_subclass(index, win->subclass_count - 1,
+                                     message, wparam, lparam);
     if (win->wndproc) {
         W32WndProc proc = (W32WndProc)win->wndproc;
         return proc(w32_hwnd_of(index), message, wparam, lparam);

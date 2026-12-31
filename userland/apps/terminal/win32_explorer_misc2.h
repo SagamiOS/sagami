@@ -470,9 +470,10 @@ W32_M2_API w32_u32 w32_GetClassLongW(void* hwnd, int index) {
     return (w32_u32)w32_GetClassLongPtrA(hwnd, index);
 }
 W32_M2_API unsigned short w32_GetClassWord(void* hwnd, int index) {
-    if (index == -32) { // GCW_ATOM: atoms are not modelled
-        w32_last_error = 87;
-        return 0;
+    if (index == -32) { // GCW_ATOM
+        struct W32Window* win = w32_win(w32_index_of(hwnd));
+        if (!win) { w32_last_error = 1400; return 0; }
+        return w32_atom_of_class(win->class_name);
     }
     return (unsigned short)w32_GetClassLongW(hwnd, index);
 }

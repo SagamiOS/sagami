@@ -1001,6 +1001,13 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("comctl32", "SetWindowSubclass", w32_SetWindowSubclass),
     W32_SYM("comctl32", "RemoveWindowSubclass",
             w32_RemoveWindowSubclass),
+    W32_SYM("comctl32", "GetWindowSubclass", w32_GetWindowSubclass),
+    // The subclass functions are also exported by ordinal only in
+    // older comctl32; shell code resolves them that way.
+    W32_SYM("comctl32", "#410", w32_SetWindowSubclass),
+    W32_SYM("comctl32", "#411", w32_GetWindowSubclass),
+    W32_SYM("comctl32", "#412", w32_RemoveWindowSubclass),
+    W32_SYM("comctl32", "#413", w32_DefSubclassProc),
     // comdlg32 (delay-loaded)
     W32_SYM("comdlg32", "CommDlgExtendedError",
             w32_CommDlgExtendedError),

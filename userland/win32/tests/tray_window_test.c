@@ -68,8 +68,15 @@ __declspec(dllimport) BOOL SetShellWindow(HWND);
 __declspec(dllimport) HWND GetShellWindow(void);
 __declspec(dllimport) LPARAM GetWindowLongPtrA(HWND, int);
 __declspec(dllimport) LPARAM SetWindowLongPtrA(HWND, int, LPARAM);
+__declspec(dllimport) HWND CreateWindowExW(DWORD, const unsigned short*,
+                                           const unsigned short*, DWORD,
+                                           int, int, int, int, HWND, HMENU,
+                                           HINSTANCE, void*);
+__declspec(dllimport) HWND FindWindowA(const char*, const char*);
+__declspec(dllimport) unsigned short GetClassWord(HWND, int);
 
 static int failures;
+static HWND main_hwnd;
 static char report[2048];
 static int report_len;
 static void check(int ok, const char* name) {
@@ -139,7 +146,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp,
         if (tray) tray->paint_seen = 1;
         return 0;
     }
-    if (msg == WM_DESTROY) {
+    if (msg == WM_DESTROY && hwnd == main_hwnd) {
         PostQuitMessage(failures ? 2 : 0);
         return 0;
     }
@@ -161,14 +168,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
     wc.hInstance = hInstance;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.lpszClassName = "SagamiTrayTestWnd";
-    check(RegisterClassA(&wc) != 0, "RegisterClass tray class");
+    unsigned short tray_atom = RegisterClassA(&wc);
+    check(tray_atom != 0, "RegisterClass tray class");
 
     static struct Tray tray;
     HWND hwnd = CreateWindowExA(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST, "SagamiTrayTestWnd", "",
         WS_POPUP | WS_CLIPSIBLINGS, 0, screen_h - 40, screen_w, 40,
         NULL, NULL, hInstance, &tray);
+    main_hwnd = hwnd;
     check(hwnd != NULL, "CreateWindowEx popup strip");
+    check(GetClassWord(hwnd, -32) == tray_atom,
+          "GCW_ATOM returns the registered class atom");
+    check(FindWindowA((const char*)(void*)(unsigned long long)tray_atom, NULL) == hwnd,
+          "FindWindowA accepts a class atom");
+    static struct Tray atom_tray;
+    HWND atom_child = CreateWindowExW(
+        0, (const unsigned short*)(void*)(unsigned long long)tray_atom, L"",
+        WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, hwnd, (HMENU)3, hInstance,
+        &atom_tray);
+    check(atom_child != NULL, "CreateWindowExW accepts a class atom");
+    if (atom_child) DestroyWindow(atom_child);
     if (!hwnd) return 1;
     check(tray.nccreate_seen && tray.order_ok,
           "WM_NCCREATE before WM_CREATE, cbWndExtra object attached");

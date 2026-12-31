@@ -71,6 +71,7 @@ GetWindowLongA
 SetWindowLongPtrA
 SetWindowLongA
 GetClassNameA
+GetClassWord
 FindWindowA
 FindWindowExA
 GetParent

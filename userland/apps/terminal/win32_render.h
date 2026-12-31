@@ -125,6 +125,13 @@ struct W32Window {
     int visible;
     int enabled;
     void* wndproc;
+    // comctl32 subclass chain (SetWindowSubclass): most recent
+    // entry runs first, DefSubclassProc walks to the next entry
+    // and finally to wndproc / the predefined control procedure.
+    struct { void* proc; unsigned long id; unsigned long ref; }
+        subclass[4];
+    int subclass_count;
+    int subclass_level; // dispatch depth, -1 outside dispatch
     w32_i64 user_data;
     w32_i64 id;
     void* menu;

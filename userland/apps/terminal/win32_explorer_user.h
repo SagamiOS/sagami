@@ -8,12 +8,29 @@
 // resource fails with ERROR_RESOURCE_* instead of inventing data.
 static int w32_load_string_w(w32_u32 id, unsigned short* buffer,
                              int capacity);
+// Class arguments may be atoms (MAKEINTATOM) instead of names.
+static const char* w32_class_arg_a(const char* name, char* buf, int cap) {
+    if ((unsigned long)name >= 0x10000) return name;
+    const char* resolved = w32_class_name_of_atom((unsigned long)name);
+    w32_copy_str(buf, cap, resolved ? resolved : "");
+    return buf;
+}
+static const char* w32_class_arg_w(const unsigned short* name, char* buf,
+                                   int cap) {
+    if ((unsigned long)name < 0x10000) {
+        const char* resolved = w32_class_name_of_atom((unsigned long)name);
+        w32_copy_str(buf, cap, resolved ? resolved : "");
+    } else {
+        w32_explorer_narrow(buf, cap, name);
+    }
+    return buf;
+}
 
 // ---- window lookup / enumeration ------------------------------------
 static W32_API void* w32_FindWindowW(const unsigned short* class_name,
                                      const unsigned short* title) {
     char narrow_class[64], narrow_title[128];
-    w32_explorer_narrow(narrow_class, sizeof(narrow_class), class_name);
+    w32_class_arg_w(class_name, narrow_class, sizeof(narrow_class));
     w32_explorer_narrow(narrow_title, sizeof(narrow_title), title);
     return w32_FindWindowA(class_name ? narrow_class : (const char*)0,
                            title ? narrow_title : (const char*)0);
@@ -21,6 +38,9 @@ static W32_API void* w32_FindWindowW(const unsigned short* class_name,
 static W32_API void* w32_FindWindowExA(void* parent, void* child_after,
                                        const char* class_name,
                                        const char* title) {
+    char class_buf[64];
+    if (class_name) class_name = w32_class_arg_a(class_name, class_buf,
+                                                 sizeof(class_buf));
     int parent_index = parent ? w32_index_of(parent) : -1;
     if (parent && parent_index < 0) return (void*)0;
     int after = child_after ? w32_index_of(child_after) : -1;
@@ -46,7 +66,7 @@ static W32_API void* w32_FindWindowExW(void* parent, void* child_after,
                                        const unsigned short* class_name,
                                        const unsigned short* title) {
     char narrow_class[64], narrow_title[128];
-    w32_explorer_narrow(narrow_class, sizeof(narrow_class), class_name);
+    w32_class_arg_w(class_name, narrow_class, sizeof(narrow_class));
     w32_explorer_narrow(narrow_title, sizeof(narrow_title), title);
     return w32_FindWindowExA(parent, child_after,
                              class_name ? narrow_class : (const char*)0,
@@ -146,12 +166,14 @@ static W32_API void* w32_SetParent(void* child, void* new_parent) {
 static W32_API int w32_UnregisterClassW(const unsigned short* name,
                                         void* instance) {
     char narrow[64];
-    w32_explorer_narrow(narrow, sizeof(narrow), name);
-    return w32_UnregisterClassA(narrow, instance);
+    return w32_UnregisterClassA(
+        w32_class_arg_w(name, narrow, sizeof(narrow)), instance);
 }
 static W32_API int w32_GetClassInfoExA(void* instance, const char* name,
                                        struct W32WndClassExA* info) {
     (void)instance;
+    char name_buf[64];
+    if (name) name = w32_class_arg_a(name, name_buf, sizeof(name_buf));
     struct W32Class* cls = name ? w32_find_class(name) : (struct W32Class*)0;
     if (!cls || !info) {
         w32_last_error = 1411; // ERROR_CLASS_DOES_NOT_EXIST
@@ -173,7 +195,7 @@ static W32_API int w32_GetClassInfoExW(void* instance,
                                        const unsigned short* name,
                                        void* info) {
     char narrow[64];
-    w32_explorer_narrow(narrow, sizeof(narrow), name);
+    w32_class_arg_w(name, narrow, sizeof(narrow));
     // WNDCLASSEXW layout matches the A form except the strings;
     // class_name is replaced with a wide copy the caller can read
     // until the next call (documented runtime limit).

@@ -2006,23 +2006,58 @@ static W32_API long w32_TaskDialogIndirect(const void* config,
 static W32_API long w32_DefSubclassProc(void* hwnd, w32_u32 message,
                                         unsigned long wparam,
                                         long lparam) {
-    return w32_DefWindowProcW(hwnd, message, wparam, lparam);
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    // Continue the chain below the subclass currently dispatching;
+    // outside a dispatch this is the base window procedure.
+    return (long)w32_dispatch_subclass(index, win->subclass_level - 1,
+                                       message, wparam, lparam);
 }
 static W32_API int w32_SetWindowSubclass(void* hwnd, void* proc,
-                                         unsigned long id, unsigned long ref) {
-    (void)id;
-    (void)ref;
+                                         unsigned long id,
+                                         unsigned long ref) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
     if (!win || !proc) return 0;
-    win->wndproc = proc;
+    for (int i = 0; i < win->subclass_count; ++i) {
+        if (win->subclass[i].proc == proc && win->subclass[i].id == id) {
+            win->subclass[i].ref = ref;
+            return 1;
+        }
+    }
+    if (win->subclass_count >= 4) return 0;
+    win->subclass[win->subclass_count].proc = proc;
+    win->subclass[win->subclass_count].id = id;
+    win->subclass[win->subclass_count].ref = ref;
+    ++win->subclass_count;
     return 1;
+}
+static W32_API int w32_GetWindowSubclass(void* hwnd, void* proc,
+                                         unsigned long id,
+                                         unsigned long* ref) {
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win || !proc) return 0;
+    for (int i = 0; i < win->subclass_count; ++i) {
+        if (win->subclass[i].proc == proc && win->subclass[i].id == id) {
+            if (ref) *ref = win->subclass[i].ref;
+            return 1;
+        }
+    }
+    return 0;
 }
 static W32_API int w32_RemoveWindowSubclass(void* hwnd, void* proc,
                                             unsigned long id) {
-    (void)hwnd;
-    (void)proc;
-    (void)id;
-    return 1;
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win || !proc) return 0;
+    for (int i = 0; i < win->subclass_count; ++i) {
+        if (win->subclass[i].proc == proc && win->subclass[i].id == id) {
+            for (int j = i + 1; j < win->subclass_count; ++j)
+                win->subclass[j - 1] = win->subclass[j];
+            --win->subclass_count;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // ------------------------------------------------------------------
