@@ -2909,6 +2909,9 @@ static W32_API long w32_CoWaitForMultipleHandles(w32_u32 flags,
                                                  w32_u32 count,
                                                  void** handles,
                                                  w32_u32* index) {
+    print("win32 trace: CoWait count=");
+    print_uint(count); print(" ms=");
+    print_uint(timeout_ms); print("\n");
     (void)flags;
     if (!handles || count == 0) return -2147024809;
     long deadline = w32_now_ms() + (long)timeout_ms;

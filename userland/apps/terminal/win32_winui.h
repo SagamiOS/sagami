@@ -562,6 +562,8 @@ W32_WINUI_HELPER int w32_winui_class_is(void* class_id,
 
 // RO_INIT_TYPE: 0 = single-threaded (STA), 1 = multi-threaded.
 W32_WINUI_API w32_hresult w32_winui_RoInitialize(int init_type) {
+    print("win32 trace: RoInitialize type=");
+    print_uint((unsigned int)init_type); print("\n");
     if (init_type != 0 && init_type != 1) return W32_E_INVALIDARG;
     return w32_CoInitializeEx((void*)0, init_type == 0 ? 0x2u : 0u);
 }

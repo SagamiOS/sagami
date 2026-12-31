@@ -525,6 +525,8 @@ static int w32_com_lock_count __attribute__((used));
 
 W32_SHELL_API w32_hresult w32_CoInitializeEx(void* reserved,
                                              w32_u32 coinit) {
+    print("win32 trace: CoInitializeEx coinit=");
+    print_uint(coinit); print("\n");
     (void)reserved;
     if (coinit & ~0xEu) return W32_E_INVALIDARG; // unknown COINIT bits
     w32_u32 mode = coinit & 0x2u;                // apartment bit
@@ -1543,6 +1545,16 @@ W32_SHELL_API w32_hresult w32_CoCreateInstance(const W32Guid* clsid,
                                                w32_u32 context,
                                                const W32Guid* iid,
                                                void** out) {
+    print("win32 trace: CoCreateInstance clsid=");
+    if (clsid) {
+        const unsigned char* g = (const unsigned char*)clsid;
+        for (int i = 0; i < 16; ++i) {
+            char hex[3]; const char* d = "0123456789abcdef";
+            hex[0] = d[g[i] >> 4]; hex[1] = d[g[i] & 15]; hex[2] = 0;
+            print(hex);
+        }
+    }
+    print("\n");
     if (!out) return W32_E_POINTER;
     *out = (void*)0;
     if (!clsid || !iid) return W32_E_POINTER;
@@ -3103,6 +3115,7 @@ W32_SHELL_API int w32_GetTokenInformation(void* token, int info_class,
 #define W32_SYNC_EVENT 1
 #define W32_SYNC_MUTEX 2
 #define W32_SYNC_SEMAPHORE 3
+#define W32_SYNC_THREAD 4
 struct W32SyncObject {
     int used;
     int kind;
@@ -3111,6 +3124,10 @@ struct W32SyncObject {
     int count;       // semaphore count / mutex recursion
     int max_count;
     w32_u32 owner;   // mutex owner thread id
+    void* thread_proc;  // pending cooperative thread (suspended)
+    void* thread_param;
+    w32_u32 exit_code;  // cooperative thread exit code
+    int thread_done;
     char name[64];
 };
 static struct W32SyncObject w32_sync_objects[W32_SYNC_MAX]
@@ -3149,6 +3166,18 @@ W32_SHELL_HELPER void* w32_sync_new(int kind, const char* name,
     w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
     return (void*)0;
 }
+W32_SHELL_HELPER void* w32_thread_handle_new(void* proc, void* param,
+                                             int done,
+                                             w32_u32 exit_code) {
+    void* handle = w32_sync_new(W32_SYNC_THREAD, "", (int*)0);
+    if (!handle) return (void*)0;
+    struct W32SyncObject* object = w32_sync_of(handle);
+    object->thread_proc = proc;
+    object->thread_param = param;
+    object->thread_done = done;
+    object->exit_code = exit_code;
+    return handle;
+}
 W32_SHELL_API void* w32_shell_CreateEventW(void* security, int manual_reset,
                                            int initial_state,
                                            const unsigned short* name) {
@@ -3156,6 +3185,8 @@ W32_SHELL_API void* w32_shell_CreateEventW(void* security, int manual_reset,
     char narrow[64];
     narrow[0] = '\0';
     if (name) w32_copy_wstr(narrow, sizeof(narrow), name);
+    print("win32 trace: CreateEventW ");
+    print(narrow[0] ? narrow : "(unnamed)"); print("\n");
     int exists = 0;
     void* handle = w32_sync_new(W32_SYNC_EVENT, narrow, &exists);
     if (handle && !exists) {
@@ -3198,6 +3229,8 @@ W32_SHELL_API void* w32_shell_CreateMutexW(void* security, int initial_owner,
     char narrow[64];
     narrow[0] = '\0';
     if (name) w32_copy_wstr(narrow, sizeof(narrow), name);
+    print("win32 trace: CreateMutexW ");
+    print(narrow[0] ? narrow : "(unnamed)"); print("\n");
     int exists = 0;
     void* handle = w32_sync_new(W32_SYNC_MUTEX, narrow, &exists);
     if (handle && !exists && initial_owner) {
@@ -3234,6 +3267,7 @@ W32_SHELL_HELPER int w32_sync_is_signaled(struct W32SyncObject* object) {
     if (object->kind == W32_SYNC_MUTEX)
         return object->owner == 0 ||
                object->owner == w32_GetCurrentProcessId();
+    if (object->kind == W32_SYNC_THREAD) return object->thread_done;
     return 0;
 }
 W32_SHELL_HELPER void w32_sync_consume(struct W32SyncObject* object) {
@@ -3249,6 +3283,9 @@ W32_SHELL_HELPER void w32_sync_consume(struct W32SyncObject* object) {
 // WAIT_OBJECT_0 0, WAIT_TIMEOUT 258, WAIT_FAILED 0xFFFFFFFF.
 W32_SHELL_API w32_u32 w32_shell_WaitForSingleObject(void* handle,
                                                     w32_u32 milliseconds) {
+    { static int n; if (n++ < 40) {
+        print("win32 trace: WaitForSingleObject ms=");
+        print_uint(milliseconds); print("\n"); } }
     struct W32SyncObject* object = w32_sync_of(handle);
     if (!object) {
         w32_last_error = 6; // ERROR_INVALID_HANDLE
@@ -3283,6 +3320,10 @@ W32_SHELL_API w32_u32 w32_WaitForMultipleObjects(w32_u32 count,
                                                  void** handles,
                                                  int wait_all,
                                                  w32_u32 milliseconds) {
+    { static int n; if (n++ < 40) {
+        print("win32 trace: WaitForMultipleObjects count=");
+        print_uint(count); print(" ms=");
+        print_uint(milliseconds); print("\n"); } }
     if (!handles || count == 0 || count > 64) {
         w32_last_error = 87;
         return 0xFFFFFFFFu;

@@ -3403,14 +3403,38 @@ W32_ES_API int w32_SHQueueUserWorkItem(W32WorkItemFn callback,
 }
 
 // ---- shlwapi/shcore: thread reference ---------------------------------
-// SHCreateThread cannot start a thread in this runtime (the same
-// honest failure as CreateThread); the thread-reference object
-// itself is real reference counting.
-W32_ES_API void* w32_SHCreateThread(void* start, void* data,
-                                    w32_u32 flags, void* callback) {
-    (void)start; (void)data; (void)flags; (void)callback;
-    w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY, like CreateThread
-    return (void*)0;
+// SHCreateThread runs the thread procedure cooperatively on the
+// caller's stack (see w32_coop_run): callback first, COM
+// initialised per CTF_COINIT_STA/CTF_COINIT_MTA/CTF_OLEINITIALIZE,
+// then the procedure itself. Returns BOOL like the real API.
+// Explorer's shell thread spends its life in a message loop, so
+// running it inline is where the window comes from; returning
+// FALSE (the old behaviour) left Explorer in its Worker Window
+// message loop with no shell thread and no window.
+W32_ES_API int w32_SHCreateThread(void* start, void* data,
+                                  w32_u32 flags, void* callback) {
+    print("win32 trace: SHCreateThread flags=");
+    print_uint(flags); print("\n");
+    if (!start) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    int com = 0;
+    if (flags & 0x1000u) { // CTF_COINIT_MTA
+        com = w32_CoInitializeEx((void*)0, 0u) >= 0;
+    } else if (flags & 0x808u) { // CTF_COINIT_STA | CTF_OLEINITIALIZE
+        com = w32_CoInitializeEx((void*)0, 0x2u) >= 0;
+    }
+    w32_u32 ignored = 0;
+    if (callback) w32_coop_run(callback, data, &ignored);
+    w32_u32 exit_code = 0;
+    int ran = w32_coop_run(start, data, &exit_code);
+    if (com) w32_CoUninitialize();
+    if (!ran) {
+        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY (depth cap)
+        return 0;
+    }
+    return 1; // TRUE
 }
 struct W32EsThreadRef {
     void** vtbl;
@@ -6714,3 +6738,27 @@ static __attribute__((used)) void w32_explorer_shell_reset(void) {
 //     api-ms-win-shcore-thread-l1-1-0 (SHCreateThread* set).
 //     No api-ms-win-shcore-taskpool entry points are provided:
 //     their signatures were not certain enough to implement.
+
+// Local console session: not remoteable. Signature per ReactOS
+// winsta: BOOL (HANDLE server, ULONG session, PBOOL remoteable).
+static W32_API int w32_WinStationIsSessionRemoteable(void* server,
+                                                     w32_u32 session,
+                                                     int* remoteable) {
+    (void)server; (void)session;
+    if (!remoteable) return 0;
+    *remoteable = 0;
+    return 1;
+}
+static W32_API int w32_WinStationDisconnect(void* server,
+                                            w32_u32 session, int wait) {
+    (void)server; (void)session; (void)wait;
+    return 0; // no remote session to disconnect
+}
+// shcore ordinal 190: name not in public export lists. Call sites in
+// the shell pass a GUID pointer and test the BOOL result, consistent
+// with a feature-enabled query; reporting disabled is the honest
+// state for features this runtime does not stage.
+static W32_API int w32_shcore_ordinal_190(const void* feature_id) {
+    (void)feature_id;
+    return 0;
+}

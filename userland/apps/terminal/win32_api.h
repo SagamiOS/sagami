@@ -601,6 +601,8 @@ static unsigned short w32_register_class(const char* name, void* proc,
                                          w32_u32 style, w32_u64 bg_brush,
                                          void* icon, void* cursor,
                                          unsigned long menu_name) {
+    print("win32 trace: RegisterClass ");
+    print(name ? name : "(null)"); print("\n");
     if (!name || !name[0]) {
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return 0;
@@ -916,6 +918,8 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
     return 1;
 }
 static W32_API int w32_ShowWindow(void* hwnd, int cmd) {
+    print("win32 trace: ShowWindow cmd=");
+    print_uint((unsigned int)cmd); print("\n");
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
@@ -4708,6 +4712,7 @@ static int w32_pump_once(struct W32MsgOut* out) {
 
 static W32_API int w32_GetMessageA(struct W32MsgOut* msg, void* hwnd,
                                    w32_u32 min_filter, w32_u32 max_filter) {
+    { static int n; if (n++ < 5) print("win32 trace: GetMessage\n"); }
     (void)hwnd; (void)min_filter; (void)max_filter;
     if (!msg) return -1;
     while (1) {
@@ -4725,6 +4730,7 @@ static W32_API int w32_GetMessageW(struct W32MsgOut* msg, void* hwnd,
 static W32_API int w32_PeekMessageA(struct W32MsgOut* msg, void* hwnd,
                                     w32_u32 min_filter, w32_u32 max_filter,
                                     w32_u32 remove) {
+    { static int n; if (n++ < 5) print("win32 trace: PeekMessage\n"); }
     (void)hwnd; (void)min_filter; (void)max_filter;
     if (!msg) return 0;
     struct W32MsgOut tmp;
@@ -4764,6 +4770,7 @@ static W32_API w32_i64 w32_DispatchMessageW(const struct W32MsgOut* msg) {
     return w32_DispatchMessageA(msg);
 }
 static W32_API int w32_WaitMessage(void) {
+    { static int n; if (n++ < 5) print("win32 trace: WaitMessage\n"); }
     struct W32MsgOut msg;
     while (!w32_pump_once(&msg)) {
         sagami_sleep(5);

@@ -21,6 +21,9 @@ w32_WakeAllConditionVariable(void* variable) {
 }
 static W32_API __attribute__((used)) int w32_SleepConditionVariableCS(
     void* variable, void* critical_section, w32_u32 milliseconds) {
+    { static int n; if (n++ < 20) {
+        print("win32 trace: SleepConditionVariableCS ms=");
+        print_uint(milliseconds); print("\n"); } }
     (void)variable;
     (void)critical_section;
     (void)milliseconds;
@@ -28,6 +31,9 @@ static W32_API __attribute__((used)) int w32_SleepConditionVariableCS(
 }
 static W32_API __attribute__((used)) int w32_SleepConditionVariableSRW(
     void* variable, void* lock, w32_u32 milliseconds, w32_u32 flags) {
+    { static int n; if (n++ < 20) {
+        print("win32 trace: SleepConditionVariableSRW ms=");
+        print_uint(milliseconds); print("\n"); } }
     (void)variable;
     (void)lock;
     (void)milliseconds;

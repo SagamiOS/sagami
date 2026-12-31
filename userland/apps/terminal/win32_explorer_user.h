@@ -316,6 +316,10 @@ static W32_API int w32_SendNotifyMessageW(void* hwnd, w32_u32 message,
 static W32_API w32_u32 w32_MsgWaitForMultipleObjects(
     w32_u32 count, void** handles, int wait_all, w32_u32 timeout,
     w32_u32 wake_mask) {
+    { static int n; if (n++ < 40) {
+        print("win32 trace: MsgWait count=");
+        print_uint(count); print(" ms=");
+        print_uint(timeout); print("\n"); } }
     (void)wake_mask;
     long deadline = timeout == 0xFFFFFFFFu
                         ? -1

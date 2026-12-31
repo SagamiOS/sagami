@@ -36,12 +36,39 @@ __asm__(
     "mov 40(%rdi), %r13\n"
     "mov 48(%rdi), %r14\n"
     "mov 56(%rdi), %r15\n"
+    "mov 16(%rdi), %r10\n"
+    "add $8, %rsp\n" // pop the saved return address, like ret
     "mov %esi, %eax\n"
-    "jmp *16(%rdi)\n");
+    "jmp *%r10\n");
 extern int w32_setjmp(struct W32JmpBuf* buf);
 extern void w32_longjmp(struct W32JmpBuf* buf, int value)
     __attribute__((noreturn));
 
+// Cooperative threads: this runtime has one OS thread, so a
+// created thread's procedure runs synchronously on the caller's
+// stack (the same model SHQueueUserWorkItem and the threadpool
+// already use). Effects are real; parallelism is not. A thread
+// procedure that enters a message loop therefore keeps the
+// program in that loop, exactly where a real shell thread would
+// spend its life. ExitThread unwinds only the cooperative frame.
+#define W32_COOP_THREAD_MAX 8
+static struct W32JmpBuf w32_coop_jmp[W32_COOP_THREAD_MAX];
+static w32_u32 w32_coop_exit[W32_COOP_THREAD_MAX];
+static int w32_coop_depth;
+static void* w32_thread_handle_new(void* proc, void* param, int done,
+                                   w32_u32 exit_code);
+typedef w32_u32 (*W32ThreadFn)(void*) __attribute__((ms_abi));
+static int w32_coop_run(void* proc, void* param, w32_u32* exit_code) {
+    if (!proc || w32_coop_depth >= W32_COOP_THREAD_MAX) return 0;
+    int slot = w32_coop_depth++;
+    w32_coop_exit[slot] = 0;
+    if (w32_setjmp(&w32_coop_jmp[slot]) == 0) {
+        w32_coop_exit[slot] = ((W32ThreadFn)proc)(param);
+    }
+    --w32_coop_depth;
+    if (exit_code) *exit_code = w32_coop_exit[slot];
+    return 1;
+}
 static W32_API void w32_ExitProcess(w32_u32 code) {
     w32_exit_code = (int)code;
     w32_exited = 1;
@@ -82,6 +109,9 @@ static W32_API w32_u64 w32_GetTickCount64(void) {
 }
 static void w32_tp_timers_pump(void); // win32_notepad.h
 static W32_API void w32_Sleep(w32_u32 ms) {
+    { static int n; if (n++ < 20) {
+        print("win32 trace: Sleep ms=");
+        print_uint(ms); print("\n"); } }
     long end = w32_now_ms() + (long)ms;
     while (w32_now_ms() < end) {
         w32_poll_input();
@@ -683,12 +713,24 @@ static W32_API void w32_GetStartupInfoA(void* info) {
 static W32_API void* w32_CreateThread(void* security, unsigned long stack,
                                       void* start, void* param,
                                       w32_u32 flags, w32_u32* thread_id) {
-    (void)security; (void)stack; (void)start; (void)param; (void)flags;
-    // Single-threaded runtime: threads are not started. Returning a
-    // handle would pretend otherwise, so fail honestly.
-    w32_last_error = 8;
-    if (thread_id) *thread_id = 0;
-    return (void*)0;
+    print("win32 trace: CreateThread flags=");
+    print_uint(flags); print("\n");
+    (void)security; (void)stack;
+    if (!start) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return (void*)0;
+    }
+    static w32_u32 next_tid = 100;
+    if (thread_id) *thread_id = next_tid++;
+    if (flags & 4u) { // CREATE_SUSPENDED: runs on ResumeThread
+        return w32_thread_handle_new(start, param, 0, 259);
+    }
+    w32_u32 exit_code = 0;
+    if (!w32_coop_run(start, param, &exit_code)) {
+        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY (depth cap)
+        return (void*)0;
+    }
+    return w32_thread_handle_new((void*)0, (void*)0, 1, exit_code);
 }
 // Event/mutex/wait objects live in win32_shell.h (real state).
 static W32_API void w32_InitializeCriticalSection(void* section) {
@@ -728,6 +770,8 @@ static W32_API int w32_TlsSetValue(w32_u32 index, void* value) {
 
 static void* w32_lookup_symbol(const char* dll, const char* name);
 static W32_API void* w32_LoadLibraryA(const char* name) {
+    print("win32 trace: LoadLibrary ");
+    print(name ? name : "(null)"); print("\n");
     if (!name) return (void*)0;
     void* handle = w32_GetModuleHandleA(name);
     if (handle) return handle;

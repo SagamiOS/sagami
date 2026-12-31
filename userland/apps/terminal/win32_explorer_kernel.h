@@ -980,20 +980,41 @@ static W32_API w32_u32 w32_SuspendThread(void* thread) {
     return (w32_u32)w32_thread_suspend_count++;
 }
 static W32_API w32_u32 w32_ResumeThread(void* thread) {
-    (void)thread;
+    struct W32SyncObject* object = w32_sync_of(thread);
+    if (object && object->kind == W32_SYNC_THREAD &&
+        !object->thread_done && object->thread_proc) {
+        void* proc = object->thread_proc;
+        void* param = object->thread_param;
+        object->thread_proc = (void*)0;
+        w32_u32 exit_code = 0;
+        if (w32_coop_run(proc, param, &exit_code)) {
+            object->exit_code = exit_code;
+            object->thread_done = 1;
+        }
+        return 1; // previous suspend count
+    }
     w32_u32 previous = (w32_u32)w32_thread_suspend_count;
     if (w32_thread_suspend_count > 0) --w32_thread_suspend_count;
     return previous;
 }
 static W32_API int w32_GetExitCodeThread(void* thread, w32_u32* code) {
-    (void)thread;
     if (!code) return 0;
-    *code = 259; // STILL_ACTIVE: the only thread is running
+    struct W32SyncObject* object = w32_sync_of(thread);
+    if (object && object->kind == W32_SYNC_THREAD) {
+        *code = object->thread_done ? object->exit_code : 259;
+        return 1;
+    }
+    *code = 259; // STILL_ACTIVE: the main thread is running
     return 1;
 }
 static W32_API void w32_ExitThread(w32_u32 code) {
-    // One thread: exiting it exits the program, like Windows when
-    // the last thread of a process exits.
+    if (w32_coop_depth > 0) {
+        // End only the cooperative thread frame.
+        w32_coop_exit[w32_coop_depth - 1] = code;
+        w32_longjmp(&w32_coop_jmp[w32_coop_depth - 1], 1);
+    }
+    // Main thread: exiting it exits the program, like Windows
+    // when the last thread of a process exits.
     w32_ExitProcess(code);
 }
 static W32_API void w32_RaiseException(w32_u32 code, w32_u32 flags,
