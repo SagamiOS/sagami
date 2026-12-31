@@ -93,6 +93,15 @@ static const W32Guid w32_clsid_taskband_pin __attribute__((used)) = {
 static const W32Guid w32_iid_pinned_list3 __attribute__((used)) = {
     0x0DD79AE2u, 0xD156, 0x45D4,
     {0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40}};
+// CLSID_CAccPropServices / IAccPropServices (oleacc dynamic
+// annotation): shell code annotates HWNDs with MSAA property
+// values (name/role/...) through this in-process class.
+static const W32Guid w32_clsid_acc_prop_services __attribute__((used)) = {
+    0xB5F8350Bu, 0x0548, 0x48B1,
+    {0xA6, 0xEE, 0x88, 0xBD, 0x00, 0xB4, 0xA5, 0xE7}};
+static const W32Guid w32_iid_acc_prop_services __attribute__((used)) = {
+    0x6E26E776u, 0x04F0, 0x495D,
+    {0x80, 0xE4, 0x33, 0x30, 0x35, 0x2E, 0x31, 0x69}};
 
 // Print a GUID in canonical {XXXXXXXX-XXXX-XXXX-XXXX-...} form
 // so traces can be looked up directly.
@@ -1763,6 +1772,437 @@ W32_SHELL_HELPER w32_hresult w32_taskband_pin_create(const W32Guid* iid,
     return W32_S_OK;
 }
 
+
+// ---- CLSID_CAccPropServices: IAccPropServices ---------------------
+// Dynamic annotation store: identity string + MSAAPROPID -> VARIANT
+// (24 bytes on x64), or an IAccPropServer callback. Identity
+// strings are opaque to callers; ours encode the HWND/HMENU and
+// child id in text so Decompose* can recover them exactly.
+#define W32_MAX_ACC_PROPS 128
+struct W32AccProp {
+    int used;
+    unsigned char identity[64];
+    w32_u32 identity_len;
+    W32Guid prop;
+    unsigned char variant[24];
+    void* server; // IAccPropServer*, or NULL for a value entry
+    int anno_scope;
+};
+static struct W32AccProp w32_acc_props[W32_MAX_ACC_PROPS]
+    __attribute__((used));
+
+W32_SHELL_HELPER int w32_acc_identity_equal(const unsigned char* a,
+                                            w32_u32 a_len,
+                                            const unsigned char* b,
+                                            w32_u32 b_len) {
+    if (a_len != b_len) return 0;
+    for (w32_u32 i = 0; i < a_len; ++i)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+W32_SHELL_HELPER struct W32AccProp* w32_acc_prop_find(
+    const unsigned char* identity, w32_u32 identity_len,
+    const W32Guid* prop, int create) {
+    struct W32AccProp* free_slot = (struct W32AccProp*)0;
+    for (int i = 0; i < W32_MAX_ACC_PROPS; ++i) {
+        if (!w32_acc_props[i].used) {
+            if (!free_slot) free_slot = &w32_acc_props[i];
+            continue;
+        }
+        if (w32_guid_equal(&w32_acc_props[i].prop, prop) &&
+            w32_acc_identity_equal(w32_acc_props[i].identity,
+                                   w32_acc_props[i].identity_len,
+                                   identity, identity_len))
+            return &w32_acc_props[i];
+    }
+    if (!create || !free_slot || identity_len > 64)
+        return (struct W32AccProp*)0;
+    free_slot->used = 1;
+    free_slot->identity_len = identity_len;
+    for (w32_u32 i = 0; i < identity_len; ++i)
+        free_slot->identity[i] = identity[i];
+    free_slot->prop = *prop;
+    free_slot->server = (void*)0;
+    return free_slot;
+}
+struct W32AccPropServices {
+    void** vtbl;
+    int ref_count;
+};
+static void* w32_acc_prop_vtbl[18] __attribute__((used));
+static W32_API __attribute__((used)) w32_hresult w32_acc_qi(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_acc_prop_services)) {
+        ++((struct W32AccPropServices*)self)->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    print("win32 trace: IAccPropServices QueryInterface iid=");
+    w32_print_guid(iid);
+    print("\n");
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32 w32_acc_add_ref(void* self) {
+    return (w32_u32)++((struct W32AccPropServices*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32 w32_acc_release(void* self) {
+    int refs = --((struct W32AccPropServices*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult w32_acc_set_prop_value(
+    void* self, const unsigned char* identity, w32_u32 identity_len,
+    const W32Guid* prop, const unsigned char* variant) {
+    (void)self;
+    print("win32 trace: IAccPropServices::SetPropValue\n");
+    if (!identity || !prop || !variant) return W32_E_POINTER;
+    struct W32AccProp* entry =
+        w32_acc_prop_find(identity, identity_len, prop, 1);
+    if (!entry) return W32_E_OUTOFMEMORY;
+    for (int i = 0; i < 24; ++i) entry->variant[i] = variant[i];
+    entry->server = (void*)0;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_acc_set_prop_server(
+    void* self, const unsigned char* identity, w32_u32 identity_len,
+    const W32Guid* props, int count, void* server, int anno_scope) {
+    (void)self;
+    print("win32 trace: IAccPropServices::SetPropServer\n");
+    if (!identity || !props || count <= 0) return W32_E_POINTER;
+    for (int i = 0; i < count; ++i) {
+        struct W32AccProp* entry =
+            w32_acc_prop_find(identity, identity_len, &props[i], 1);
+        if (!entry) return W32_E_OUTOFMEMORY;
+        entry->server = server;
+        entry->anno_scope = anno_scope;
+    }
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult w32_acc_clear_props(
+    void* self, const unsigned char* identity, w32_u32 identity_len,
+    const W32Guid* props, int count) {
+    (void)self;
+    print("win32 trace: IAccPropServices::ClearProps\n");
+    if (!identity) return W32_E_POINTER;
+    for (int i = 0; i < W32_MAX_ACC_PROPS; ++i) {
+        if (!w32_acc_props[i].used) continue;
+        if (!w32_acc_identity_equal(w32_acc_props[i].identity,
+                                    w32_acc_props[i].identity_len,
+                                    identity, identity_len))
+            continue;
+        if (props && count > 0) {
+            int listed = 0;
+            for (int j = 0; j < count; ++j)
+                if (w32_guid_equal(&w32_acc_props[i].prop, &props[j]))
+                    listed = 1;
+            if (!listed) continue;
+        }
+        w32_acc_props[i].used = 0;
+        w32_acc_props[i].server = (void*)0;
+    }
+    return W32_S_OK;
+}
+// Compose an identity string "H:<handle>:<idChild>" (H = HWND,
+// M = HMENU). The caller frees it with CoTaskMemFree, which is
+// w32_alloc-backed here.
+W32_SHELL_HELPER w32_hresult w32_acc_compose(char kind,
+                                             unsigned long handle,
+                                             int id_object,
+                                             w32_u32 id_child,
+                                             unsigned char** out,
+                                             w32_u32* out_len) {
+    if (!out || !out_len) return W32_E_POINTER;
+    char text[48];
+    int pos = 0;
+    text[pos++] = kind;
+    text[pos++] = ':';
+    char digits[24];
+    int nd = 0;
+    unsigned long v = handle;
+    if (!v) digits[nd++] = '0';
+    while (v) { digits[nd++] = (char)('0' + v % 10); v /= 10; }
+    while (nd) text[pos++] = digits[--nd];
+    text[pos++] = ':';
+    if (id_object < 0) {
+        text[pos++] = '-';
+        v = (unsigned long)(-(id_object + 1)) + 1;
+    } else {
+        v = (unsigned long)id_object;
+    }
+    nd = 0;
+    if (!v) digits[nd++] = '0';
+    while (v) { digits[nd++] = (char)('0' + v % 10); v /= 10; }
+    while (nd) text[pos++] = digits[--nd];
+    text[pos++] = ':';
+    nd = 0;
+    v = id_child;
+    if (!v) digits[nd++] = '0';
+    while (v) { digits[nd++] = (char)('0' + v % 10); v /= 10; }
+    while (nd) text[pos++] = digits[--nd];
+    unsigned char* copy =
+        (unsigned char*)w32_alloc(pos + 1, 0);
+    if (!copy) return W32_E_OUTOFMEMORY;
+    for (int i = 0; i < pos; ++i) copy[i] = (unsigned char)text[i];
+    copy[pos] = 0;
+    *out = copy;
+    *out_len = (w32_u32)pos;
+    return W32_S_OK;
+}
+W32_SHELL_HELPER w32_hresult w32_acc_decompose(
+    char kind, const unsigned char* identity, w32_u32 identity_len,
+    unsigned long* handle, int* id_object, w32_u32* id_child) {
+    if (!identity || !handle || !id_object || !id_child)
+        return W32_E_POINTER;
+    if (identity_len < 5 || identity[0] != (unsigned char)kind ||
+        identity[1] != ':')
+        return (w32_hresult)0x80070057; // E_INVALIDARG
+    unsigned long h = 0;
+    w32_u32 i = 2;
+    if (identity[i] < '0' || identity[i] > '9')
+        return (w32_hresult)0x80070057;
+    while (i < identity_len && identity[i] >= '0' &&
+           identity[i] <= '9') {
+        h = h * 10 + (unsigned long)(identity[i] - '0');
+        ++i;
+    }
+    if (i >= identity_len || identity[i] != ':')
+        return (w32_hresult)0x80070057;
+    ++i;
+    int object_sign = 1;
+    if (i < identity_len && identity[i] == '-') {
+        object_sign = -1;
+        ++i;
+    }
+    unsigned long object = 0;
+    if (i >= identity_len || identity[i] < '0' || identity[i] > '9')
+        return (w32_hresult)0x80070057;
+    while (i < identity_len && identity[i] >= '0' &&
+           identity[i] <= '9') {
+        object = object * 10 + (unsigned long)(identity[i] - '0');
+        ++i;
+    }
+    if (i >= identity_len || identity[i] != ':')
+        return (w32_hresult)0x80070057;
+    ++i;
+    unsigned long child = 0;
+    if (i >= identity_len || identity[i] < '0' || identity[i] > '9')
+        return (w32_hresult)0x80070057;
+    while (i < identity_len && identity[i] >= '0' &&
+           identity[i] <= '9') {
+        child = child * 10 + (unsigned long)(identity[i] - '0');
+        ++i;
+    }
+    if (i != identity_len) return (w32_hresult)0x80070057;
+    *handle = h;
+    *id_object = object_sign * (int)object;
+    *id_child = (w32_u32)child;
+    return W32_S_OK;
+}
+// HWND/HMENU convenience forms compose the identity string and
+// forward to the identity-string forms above.
+W32_SHELL_HELPER w32_hresult w32_acc_set_handle_prop(
+    void* self, char kind, void* handle, int id_object,
+    w32_u32 id_child, const W32Guid* prop,
+    const unsigned char* variant) {
+    unsigned char* identity = (unsigned char*)0;
+    w32_u32 len = 0;
+    w32_hresult hr = w32_acc_compose(kind, (unsigned long)handle,
+                                     id_object, id_child, &identity,
+                                     &len);
+    if (hr != W32_S_OK) return hr;
+    return w32_acc_set_prop_value(self, identity, len, prop, variant);
+}
+W32_SHELL_HELPER w32_hresult w32_acc_set_handle_prop_str(
+    void* self, char kind, void* handle, int id_object,
+    w32_u32 id_child, const W32Guid* prop,
+    const unsigned short* str) {
+    // VARIANT { VT_BSTR, ..., BSTR } built on the stack; the store
+    // copies the 24 bytes (the BSTR itself is caller-owned, as on
+    // Windows the annotation keeps its own copy -- see note in
+    // docs; string annotations are read back only through
+    // IAccPropServer in this runtime).
+    unsigned char variant[24];
+    for (int i = 0; i < 24; ++i) variant[i] = 0;
+    variant[0] = 8; // VT_BSTR
+    unsigned long ptr = (unsigned long)str;
+    for (int i = 0; i < 8; ++i)
+        variant[8 + i] = (unsigned char)(ptr >> (i * 8));
+    return w32_acc_set_handle_prop(self, kind, handle, id_object,
+                                   id_child, prop, variant);
+}
+W32_SHELL_HELPER w32_hresult w32_acc_set_handle_prop_server(
+    void* self, char kind, void* handle, int id_object,
+    w32_u32 id_child, const W32Guid* props, int count, void* server,
+    int anno_scope) {
+    unsigned char* identity = (unsigned char*)0;
+    w32_u32 len = 0;
+    w32_hresult hr = w32_acc_compose(kind, (unsigned long)handle,
+                                     id_object, id_child, &identity,
+                                     &len);
+    if (hr != W32_S_OK) return hr;
+    return w32_acc_set_prop_server(self, identity, len, props, count,
+                                   server, anno_scope);
+}
+W32_SHELL_HELPER w32_hresult w32_acc_clear_handle_props(
+    void* self, char kind, void* handle, int id_object,
+    w32_u32 id_child, const W32Guid* props, int count) {
+    unsigned char* identity = (unsigned char*)0;
+    w32_u32 len = 0;
+    w32_hresult hr = w32_acc_compose(kind, (unsigned long)handle,
+                                     id_object, id_child, &identity,
+                                     &len);
+    if (hr != W32_S_OK) return hr;
+    return w32_acc_clear_props(self, identity, len, props, count);
+}
+static W32_API __attribute__((used)) w32_hresult w32_acc_set_hwnd_prop(
+    void* self, void* hwnd, int id_object, w32_u32 id_child,
+    const W32Guid* prop, const unsigned char* variant) {
+    print("win32 trace: IAccPropServices::SetHwndProp\n");
+    return w32_acc_set_handle_prop(self, 'H', hwnd, id_object, id_child,
+                                   prop, variant);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_set_hwnd_prop_str(void* self, void* hwnd, int id_object,
+                          w32_u32 id_child, const W32Guid* prop,
+                          const unsigned short* str) {
+    print("win32 trace: IAccPropServices::SetHwndPropStr\n");
+    return w32_acc_set_handle_prop_str(self, 'H', hwnd, id_object,
+                                       id_child, prop, str);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_set_hwnd_prop_server(void* self, void* hwnd, int id_object,
+                             w32_u32 id_child, const W32Guid* props,
+                             int count, void* server, int anno_scope) {
+    return w32_acc_set_handle_prop_server(self, 'H', hwnd, id_object,
+                                          id_child, props, count,
+                                          server, anno_scope);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_clear_hwnd_props(void* self, void* hwnd, int id_object,
+                         w32_u32 id_child, const W32Guid* props,
+                         int count) {
+    return w32_acc_clear_handle_props(self, 'H', hwnd, id_object,
+                                      id_child, props, count);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_compose_hwnd(void* self, void* hwnd, int id_object,
+                     w32_u32 id_child, unsigned char** out,
+                     w32_u32* out_len) {
+    (void)self;
+    return w32_acc_compose('H', (unsigned long)hwnd, id_object,
+                           id_child, out, out_len);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_decompose_hwnd(void* self, const unsigned char* identity,
+                       w32_u32 identity_len, void** hwnd,
+                       int* id_object, w32_u32* id_child) {
+    (void)self;
+    unsigned long handle = 0;
+    int object = 0;
+    w32_u32 child = 0;
+    w32_hresult hr = w32_acc_decompose('H', identity, identity_len,
+                                       &handle, &object, &child);
+    if (hr == W32_S_OK) {
+        if (hwnd) *hwnd = (void*)handle;
+        if (id_object) *id_object = object;
+        if (id_child) *id_child = child;
+    }
+    return hr;
+}
+static W32_API __attribute__((used)) w32_hresult w32_acc_set_hmenu_prop(
+    void* self, void* hmenu, w32_u32 id_child, const W32Guid* prop,
+    const unsigned char* variant) {
+    return w32_acc_set_handle_prop(self, 'M', hmenu, 0, id_child, prop,
+                                   variant);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_set_hmenu_prop_str(void* self, void* hmenu, w32_u32 id_child,
+                           const W32Guid* prop,
+                           const unsigned short* str) {
+    return w32_acc_set_handle_prop_str(self, 'M', hmenu, 0, id_child,
+                                       prop, str);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_set_hmenu_prop_server(void* self, void* hmenu, w32_u32 id_child,
+                              const W32Guid* props, int count,
+                              void* server, int anno_scope) {
+    return w32_acc_set_handle_prop_server(self, 'M', hmenu, 0, id_child,
+                                          props, count, server,
+                                          anno_scope);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_clear_hmenu_props(void* self, void* hmenu, w32_u32 id_child,
+                          const W32Guid* props, int count) {
+    return w32_acc_clear_handle_props(self, 'M', hmenu, 0, id_child,
+                                      props, count);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_compose_hmenu(void* self, void* hmenu, w32_u32 id_child,
+                      unsigned char** out, w32_u32* out_len) {
+    (void)self;
+    return w32_acc_compose('M', (unsigned long)hmenu, 0, id_child, out,
+                           out_len);
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_acc_decompose_hmenu(void* self, const unsigned char* identity,
+                        w32_u32 identity_len, void** hmenu,
+                        w32_u32* id_child) {
+    (void)self;
+    unsigned long handle = 0;
+    int object = 0;
+    w32_u32 child = 0;
+    w32_hresult hr = w32_acc_decompose('M', identity, identity_len,
+                                       &handle, &object, &child);
+    if (hr == W32_S_OK) {
+        if (hmenu) *hmenu = (void*)handle;
+        if (id_child) *id_child = child;
+    }
+    return hr;
+}
+W32_SHELL_HELPER w32_hresult w32_acc_prop_services_create(
+    const W32Guid* iid, void** out) {
+    if (!w32_guid_equal(iid, &w32_iid_acc_prop_services) &&
+        !w32_guid_equal(iid, &w32_iid_unknown))
+        return W32_E_NOINTERFACE;
+    if (!w32_acc_prop_vtbl[0]) {
+        // IAccPropServices slot order (oleacc.idl): IUnknown x3,
+        // SetPropValue, SetPropServer, ClearProps, SetHwndProp,
+        // SetHwndPropStr, SetHwndPropServer, ClearHwndProps,
+        // ComposeHwndIdentityString, DecomposeHwndIdentityString,
+        // SetHmenuProp, SetHmenuPropStr, SetHmenuPropServer,
+        // ClearHmenuProps, ComposeHmenuIdentityString,
+        // DecomposeHmenuIdentityString.
+        w32_acc_prop_vtbl[0] = (void*)w32_acc_qi;
+        w32_acc_prop_vtbl[1] = (void*)w32_acc_add_ref;
+        w32_acc_prop_vtbl[2] = (void*)w32_acc_release;
+        w32_acc_prop_vtbl[3] = (void*)w32_acc_set_prop_value;
+        w32_acc_prop_vtbl[4] = (void*)w32_acc_set_prop_server;
+        w32_acc_prop_vtbl[5] = (void*)w32_acc_clear_props;
+        w32_acc_prop_vtbl[6] = (void*)w32_acc_set_hwnd_prop;
+        w32_acc_prop_vtbl[7] = (void*)w32_acc_set_hwnd_prop_str;
+        w32_acc_prop_vtbl[8] = (void*)w32_acc_set_hwnd_prop_server;
+        w32_acc_prop_vtbl[9] = (void*)w32_acc_clear_hwnd_props;
+        w32_acc_prop_vtbl[10] = (void*)w32_acc_compose_hwnd;
+        w32_acc_prop_vtbl[11] = (void*)w32_acc_decompose_hwnd;
+        w32_acc_prop_vtbl[12] = (void*)w32_acc_set_hmenu_prop;
+        w32_acc_prop_vtbl[13] = (void*)w32_acc_set_hmenu_prop_str;
+        w32_acc_prop_vtbl[14] = (void*)w32_acc_set_hmenu_prop_server;
+        w32_acc_prop_vtbl[15] = (void*)w32_acc_clear_hmenu_props;
+        w32_acc_prop_vtbl[16] = (void*)w32_acc_compose_hmenu;
+        w32_acc_prop_vtbl[17] = (void*)w32_acc_decompose_hmenu;
+    }
+    struct W32AccPropServices* svc =
+        (struct W32AccPropServices*)w32_alloc((int)sizeof(*svc), 1);
+    if (!svc) return W32_E_OUTOFMEMORY;
+    svc->vtbl = w32_acc_prop_vtbl;
+    svc->ref_count = 1;
+    *out = svc;
+    return W32_S_OK;
+}
+
 // SHRestricted (shell32 ordinal 100): reports shell policy
 // restrictions. This system has no group-policy restrictions
 // configured, so every restriction query answers 0 (allowed),
@@ -1821,6 +2261,9 @@ W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     }
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) {
         return w32_taskband_pin_create(iid, out);
+    }
+    if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) {
+        return w32_acc_prop_services_create(iid, out);
     }
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) {
         if (!w32_guid_equal(iid, &w32_iid_shell_folder) &&
@@ -1881,6 +2324,7 @@ static void w32_class_factory_init_vtbl(void) {
 W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) return 1;
     for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
         if (w32_external_classes[i].used &&
             w32_guid_equal(clsid, &w32_external_classes[i].clsid))

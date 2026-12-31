@@ -228,7 +228,29 @@ extern "C" uintptr_t interruptDispatch(InterruptFrame* frame) {
         }
         serialWrite(" rax=");
         serialWriteHex(frame->rax);
+        serialWrite(" rbx=");
+        serialWriteHex(frame->rbx);
+        serialWrite(" rcx=");
+        serialWriteHex(frame->rcx);
+        serialWrite(" rdx=");
+        serialWriteHex(frame->rdx);
+        serialWrite(" rsp=");
+        serialWriteHex(frame->rsp);
         serialWrite("\n");
+        if ((frame->cs & 3) == 3 && frame->rsp >= 0x10000 &&
+            frame->rsp < 0x800000000000ULL) {
+            // Return addresses on the user stack name the caller
+            // chain of a faulting program (diagnostics only).
+            const uint64_t* stack =
+                reinterpret_cast<const uint64_t*>(frame->rsp);
+            for (int i = 0; i < 24; ++i) {
+                serialWrite(" stack[");
+                serialWriteHex(static_cast<uint64_t>(i));
+                serialWrite("]=");
+                serialWriteHex(stack[i]);
+                serialWrite("\n");
+            }
+        }
         if ((frame->cs & 3) == 3) {
             // A faulting user process is terminated; the desktop and
             // other tasks keep running.
