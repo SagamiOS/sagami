@@ -1372,3 +1372,51 @@ Tests (QEMU): `band_site_test` (new), `tray_window_test` and
 `shell_test` PASS (exit code 0). All 41 Win32 test PEs build.
 Genuine Explorer: NO-EXIT (fault above). Notepad regression
 was not re-run in this pass.
+
+## BandSite aggregation / taskbar shown pass
+
+The +0x60 fault was COM aggregation: Explorer aggregates the
+Rebar BandSite into its wrapper object, but the inner site's
+AddRef/Release did not delegate to the outer unknown, so the
+wrapper was destroyed early and its tray member cleared. The
+BandSite now implements aggregation properly (non-delegating
+unknown for IID_IUnknown, inner interfaces delegate
+AddRef/Release to the outer, QueryInterface(IID_IUnknown)
+returns the outer identity, unknown IIDs forward to the outer
+with a recursion guard), plus `IServiceProvider` (forwarding
+to outer/desk-bar/site) and `IInputObjectSite`. `AddBand`
+gives the band the aggregated object as its site, reads
+`IDeskBand::GetBandInfo` (slot 8) into the band record, and
+the rebar window is parented into the desk bar (tray) window.
+
+Two further stopping points fell in the same pass. The
+task band's `SetSite` creates `MSTaskSwWClass`, whose
+WM_CREATE calls `IUnknown_SetSite` on its task-list object;
+that failed with E_NOINTERFACE because the misc layer's
+IID_IObjectWithSite had one wrong byte
+(`...00AA003C7352` instead of `...00AA003D7352`). With that
+fixed, SetSite/GetBandInfo/GetWindow/ShowDW all complete,
+`MSTaskListWClass` and its tooltip/thumbnail windows are
+created, and the tray is shown: `ShowWindow Shell_TrayWnd
+cmd=5 rect=0,700 1024x32`, followed by tray `WM_PAINT`.
+Explorer then runs to its message-loop wait with no
+exception. `CLSID_StartMenuCacheAndAppResolver`
+(`{660B90C8-...}`) is provided as an empty start-menu cache
+(query slots return E_NOTIMPL), `RegisterDragDrop` keeps the
+target per window, the BandSiteMenu host vtable covers the
+undocumented slot 7 the tray calls (E_NOTIMPL), and the
+DSA/DPA handle layout now matches comctl32 (cItem first),
+which Explorer reads directly during BandSite Save.
+
+Not yet reached: the tray paint does not produce visible
+taskbar pixels in the QEMU screenshot (the Win32 frame is
+present but black where the tray should draw; composition /
+GDI paint content is the next stopping point), and the
+desktop (Progman/WorkerW) and file-manager window remain
+unreached. Taskbar/desktop/file-manager visual rendering is
+therefore not claimed.
+
+Tests (QEMU): `band_site_test` (including new aggregation
+checks), `tray_window_test`, `shell_test` and genuine
+Notepad PASS (exit code 0). All 41 Win32 test PEs build.
+Genuine Explorer reaches the message-loop wait, no exception.

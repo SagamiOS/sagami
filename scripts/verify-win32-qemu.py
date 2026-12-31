@@ -108,6 +108,11 @@ PLANS = {
     "dxgi_d3d11_test": [("wait", 3.0)],
     "tray_window_test": [("wait", 2.0)],
     "band_site_test": [("wait", 2.0)],
+    # Real Explorer shell: give the tray time to show, then
+    # minimise the terminal so the Win32 frame (taskbar) is
+    # visible in the screenshot.
+    "explorer": [("wait", 6.0), ("click", 770, 65),
+                 ("wait", 1.0), ("shot", "taskbar")],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
