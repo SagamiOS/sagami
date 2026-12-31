@@ -3609,14 +3609,17 @@ W32_SHELL_API unsigned short** w32_CommandLineToArgvW(
 // set / query / enumerate / delete behave with Windows return
 // codes (ERROR_SUCCESS 0, ERROR_FILE_NOT_FOUND 2,
 // ERROR_INVALID_HANDLE 6, ERROR_MORE_DATA 234,
-// ERROR_NO_MORE_ITEMS 259). Limits: 48 keys, 6 values per key,
-// 48-char names, 192-byte values; exceeding them returns
+// ERROR_NO_MORE_ITEMS 259). Limits: 256 keys, 16 values per key,
+// 64-char names, 512-byte values; exceeding them returns
 // ERROR_INSUFFICIENT_BUFFER (122) / ERROR_OUTOFMEMORY-shaped codes
-// instead of truncating silently.
-#define W32_REG_MAX_KEYS 48
-#define W32_REG_MAX_VALUES 6
-#define W32_REG_NAME_CAP 48
-#define W32_REG_DATA_CAP 192
+// instead of truncating silently. The old 48-key table filled up
+// during real Explorer start-up (seeded shell folders plus the
+// keys Explorer itself creates), after which RegCreateKeyExW
+// failed and Explorer's wil::ThrowIfFailed terminated the process.
+#define W32_REG_MAX_KEYS 256
+#define W32_REG_MAX_VALUES 16
+#define W32_REG_NAME_CAP 64
+#define W32_REG_DATA_CAP 512
 struct W32RegValue {
     int used;
     char name[W32_REG_NAME_CAP];
@@ -3633,6 +3636,71 @@ struct W32RegKey {
 static struct W32RegKey w32_reg_keys[W32_REG_MAX_KEYS]
     __attribute__((used));
 static int w32_reg_seeded __attribute__((used));
+// RegNotifyChangeKeyValue watchers. Registration is one-shot,
+// exactly like Windows: a matching change signals the event (or
+// the synchronous waiter's flag) and removes the registration, so
+// the caller must register again to keep watching. The event is
+// signalled through w32_sync_signal_event, defined with the sync
+// objects below; threadpool waits on that event are dispatched
+// from there (win32_explorer_kernel2.h).
+#define W32_REG_MAX_WATCHERS 32
+struct W32RegWatcher {
+    int used;
+    int key;
+    int watch_subtree;
+    w32_u32 filter;
+    void* event;
+    int synchronous;
+    int signaled;
+};
+static struct W32RegWatcher w32_reg_watchers[W32_REG_MAX_WATCHERS]
+    __attribute__((used));
+static void w32_sync_signal_event(void* handle);
+W32_SHELL_HELPER int w32_reg_is_descendant(int key, int ancestor) {
+    for (int cur = key; cur >= 0; cur = w32_reg_keys[cur].parent) {
+        if (cur == ancestor) return 1;
+        if (w32_reg_keys[cur].parent == cur) break;
+    }
+    return 0;
+}
+W32_SHELL_HELPER void w32_reg_notify_change(int changed_key,
+                                            w32_u32 change_bit) {
+    if (changed_key < 0) return;
+    for (int i = 0; i < W32_REG_MAX_WATCHERS; ++i) {
+        struct W32RegWatcher* w = &w32_reg_watchers[i];
+        if (!w->used || !(w->filter & change_bit)) continue;
+        int match = w->watch_subtree
+                        ? w32_reg_is_descendant(changed_key, w->key)
+                        : changed_key == w->key;
+        if (!match) continue;
+        void* event = w->event;
+        if (w->synchronous) {
+            // The synchronous waiter owns the slot and clears it
+            // when it wakes; just record the change.
+            w->signaled = 1;
+            continue;
+        }
+        w->used = 0;
+        w->event = (void*)0;
+        if (event) w32_sync_signal_event(event);
+    }
+}
+W32_SHELL_HELPER int w32_reg_watch(int key, int watch_subtree,
+                                   w32_u32 filter, void* event,
+                                   int synchronous) {
+    for (int i = 0; i < W32_REG_MAX_WATCHERS; ++i) {
+        if (w32_reg_watchers[i].used) continue;
+        w32_reg_watchers[i].used = 1;
+        w32_reg_watchers[i].key = key;
+        w32_reg_watchers[i].watch_subtree = watch_subtree;
+        w32_reg_watchers[i].filter = filter;
+        w32_reg_watchers[i].event = event;
+        w32_reg_watchers[i].synchronous = synchronous;
+        w32_reg_watchers[i].signaled = 0;
+        return synchronous ? i : 0;
+    }
+    return synchronous ? -1 : 8; // ERROR_NOT_ENOUGH_MEMORY
+}
 // Predefined roots keep their Windows values (sign-extended LONG).
 #define W32_HKEY_CLASSES_ROOT ((void*)(unsigned long)0xFFFFFFFF80000000ull)
 #define W32_HKEY_CURRENT_USER ((void*)(unsigned long)0xFFFFFFFF80000001ull)
@@ -3647,6 +3715,7 @@ W32_SHELL_HELPER int w32_reg_new_key(int parent, const char* name) {
         w32_reg_keys[i].used = 1;
         w32_reg_keys[i].parent = parent;
         w32_copy_str(w32_reg_keys[i].name, W32_REG_NAME_CAP, name);
+        if (parent >= 0) w32_reg_notify_change(parent, 1u);
         return i;
     }
     return -1;
@@ -3681,6 +3750,7 @@ W32_SHELL_HELPER int w32_reg_set_value_raw(int key, const char* name,
     slot->size = size;
     const unsigned char* src = (const unsigned char*)data;
     for (w32_u32 i = 0; i < size; ++i) slot->data[i] = src ? src[i] : 0;
+    w32_reg_notify_change(key, 4u); // REG_NOTIFY_CHANGE_LAST_SET
     return 0;
 }
 W32_SHELL_HELPER void w32_reg_seed_sz(int key, const char* name,
@@ -4039,6 +4109,7 @@ W32_SHELL_API int w32_RegDeleteValueW(void* key,
     struct W32RegValue* value = w32_reg_find_value(index, name);
     if (!value) return 2;
     value->used = 0;
+    w32_reg_notify_change(index, 4u);
     return 0;
 }
 W32_SHELL_API int w32_RegDeleteValueA(void* key, const char* value_name) {
@@ -4048,6 +4119,7 @@ W32_SHELL_API int w32_RegDeleteValueA(void* key, const char* value_name) {
         w32_reg_find_value(index, value_name ? value_name : "");
     if (!value) return 2;
     value->used = 0;
+    w32_reg_notify_change(index, 4u);
     return 0;
 }
 W32_SHELL_HELPER void w32_reg_delete_tree(int index) {
@@ -4068,6 +4140,7 @@ W32_SHELL_API int w32_RegDeleteKeyW(void* key,
     int found = w32_reg_open_path(root, path, 0, (int*)0);
     if (found < 0) return 2;
     if (w32_reg_keys[found].parent < 0) return 5; // predefined root
+    w32_reg_notify_change(w32_reg_keys[found].parent, 1u);
     w32_reg_delete_tree(found);
     return 0;
 }
@@ -4078,6 +4151,7 @@ W32_SHELL_API int w32_RegDeleteKeyA(void* key, const char* sub_key) {
     int found = w32_reg_open_path(root, sub_key, 0, (int*)0);
     if (found < 0) return 2;
     if (w32_reg_keys[found].parent < 0) return 5;
+    w32_reg_notify_change(w32_reg_keys[found].parent, 1u);
     w32_reg_delete_tree(found);
     return 0;
 }
@@ -4222,7 +4296,7 @@ W32_SHELL_API int w32_GetTokenInformation(void* token, int info_class,
 // (and eventually the A ones) at them. Single thread: a wait on an
 // unsignalled object can only time out, which it does honestly
 // after sleeping, instead of reporting WAIT_OBJECT_0.
-#define W32_SYNC_MAX 32
+#define W32_SYNC_MAX 128
 #define W32_SYNC_EVENT 1
 #define W32_SYNC_MUTEX 2
 #define W32_SYNC_SEMAPHORE 3
@@ -4472,6 +4546,25 @@ W32_SHELL_API w32_u32 w32_WaitForMultipleObjects(w32_u32 count,
         milliseconds = 0; // one sleep, then re-check and time out
     }
 }
+static void w32_tp_dispatch_event(void* handle);
+static void w32_sync_signal_event(void* handle) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_EVENT) return;
+    object->signaled = 1;
+    w32_tp_dispatch_event(handle);
+}
+W32_SHELL_HELPER int w32_sync_close(void* handle) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object) return 0;
+    // Named objects are not reference counted yet: closing the
+    // handle frees the slot, so a later create of the same name
+    // makes a fresh object. That matches the common
+    // create/use/close pattern and stops the table filling up
+    // (CloseHandle previously leaked every sync object).
+    object->used = 0;
+    object->name[0] = '\0';
+    return 1;
+}
 W32_SHELL_API int w32_shell_SetEvent(void* handle) {
     struct W32SyncObject* object = w32_sync_of(handle);
     if (!object || object->kind != W32_SYNC_EVENT) {
@@ -4479,6 +4572,7 @@ W32_SHELL_API int w32_shell_SetEvent(void* handle) {
         return 0;
     }
     object->signaled = 1;
+    w32_tp_dispatch_event(handle);
     return 1;
 }
 W32_SHELL_API int w32_shell_ResetEvent(void* handle) {
@@ -5398,6 +5492,8 @@ static __attribute__((used)) void w32_shell_reset(void) {
     for (int i = 0; i < W32_MAX_EXTERNAL_CLASSES; ++i)
         w32_external_classes[i].used = 0;
     for (int i = 0; i < W32_SYNC_MAX; ++i) w32_sync_objects[i].used = 0;
+    for (int i = 0; i < W32_REG_MAX_WATCHERS; ++i)
+        w32_reg_watchers[i].used = 0;
     w32_reg_seeded = 0;
     w32_reg_seed();
     w32_explorer_server_mode = 0;

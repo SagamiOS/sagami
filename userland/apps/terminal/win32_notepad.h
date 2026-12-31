@@ -705,7 +705,9 @@ static W32_API void w32_CloseThreadpoolTimer(void* timer) {
     struct W32TpTimer* entry = (struct W32TpTimer*)timer;
     if (entry) entry->used = 0;
 }
+static void w32_tp_waits_pump(void); // win32_explorer_kernel2.h
 static void w32_tp_timers_pump(void) {
+    w32_tp_waits_pump();
     typedef void (*TpCallback)(void*, void*, void*)
         __attribute__((ms_abi));
     long now = w32_now_ms();

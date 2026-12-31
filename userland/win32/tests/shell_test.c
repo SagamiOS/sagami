@@ -171,6 +171,22 @@ __declspec(dllimport) long RegSetValueExW(void*, LPCWSTR, DWORD, DWORD,
 __declspec(dllimport) long RegDeleteValueW(void*, LPCWSTR);
 __declspec(dllimport) long RegDeleteKeyW(void*, LPCWSTR);
 __declspec(dllimport) long RegCloseKey(void*);
+__declspec(dllimport) long RegNotifyChangeKeyValue(void*, BOOL, DWORD,
+                                                    void*, BOOL);
+__declspec(dllimport) void* CreateEventW(void*, BOOL, BOOL, LPCWSTR);
+__declspec(dllimport) BOOL ResetEvent(void*);
+__declspec(dllimport) void* CreateThreadpoolWait(void*, void*, void*);
+__declspec(dllimport) void SetThreadpoolWait(void*, void*, void*);
+__declspec(dllimport) void CloseThreadpoolWait(void*);
+__declspec(dllimport) BOOL SetEvent(void*);
+static void* g_tp_done_event;
+static int g_tp_wait_calls;
+static void tp_wait_callback(void* instance, void* context, void* wait,
+                             DWORD result) {
+    (void)instance; (void)context; (void)wait;
+    if (result == 0) ++g_tp_wait_calls;
+    if (g_tp_done_event) SetEvent(g_tp_done_event);
+}
 __declspec(dllimport) BOOL PathFileExistsW(LPCWSTR);
 __declspec(dllimport) BOOL PathIsDirectoryW(LPCWSTR);
 __declspec(dllimport) LPWSTR PathCombineW(LPWSTR, LPCWSTR, LPCWSTR);
@@ -183,7 +199,7 @@ __declspec(dllimport) BOOL CloseHandle(void*);
 __declspec(dllimport) DWORD GetLogicalDrives(void);
 __declspec(dllimport) void* LocalFree(void*);
 
-#define MAX_LINES 30
+#define MAX_LINES 40
 static char g_lines[MAX_LINES][96];
 static int g_line_count;
 static int g_failures;
@@ -425,6 +441,40 @@ static void run_checks(void) {
                   type == REG_SZ &&
                   wide_equal_ci(text_back, (LPCWSTR)L"shell"),
               "RegQueryValueExW REG_SZ round-trip");
+        // RegNotifyChangeKeyValue (async, one-shot) + threadpool
+        // wait: the pattern Explorer uses for its Search key.
+        void* change_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        check(change_event != NULL, "CreateEventW");
+        check(RegNotifyChangeKeyValue(
+                  key, FALSE, 0x10000005 /* LAST_SET|THREAD_AGNOSTIC */,
+                  change_event, TRUE) == 0,
+              "RegNotifyChangeKeyValue registers");
+        DWORD changed = 43;
+        RegSetValueExW(key, (LPCWSTR)L"Number", 0, REG_DWORD,
+                       (const unsigned char*)&changed,
+                       sizeof(changed));
+        check(WaitForSingleObject(change_event, 2000) == 0,
+              "registry change signals the event");
+        ResetEvent(change_event);
+        RegSetValueExW(key, (LPCWSTR)L"Number", 0, REG_DWORD,
+                       (const unsigned char*)&number,
+                       sizeof(number));
+        check(WaitForSingleObject(change_event, 0) == 258,
+              "registry notification is one-shot");
+        g_tp_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        void* tp_wait =
+            CreateThreadpoolWait((void*)tp_wait_callback, NULL, NULL);
+        check(tp_wait != NULL, "CreateThreadpoolWait");
+        if (tp_wait) {
+            SetThreadpoolWait(tp_wait, change_event, NULL);
+            SetEvent(change_event);
+            check(WaitForSingleObject(g_tp_done_event, 2000) == 0 &&
+                      g_tp_wait_calls == 1,
+                  "threadpool wait callback runs");
+            CloseThreadpoolWait(tp_wait);
+        }
+        if (g_tp_done_event) CloseHandle(g_tp_done_event);
+        if (change_event) CloseHandle(change_event);
         RegDeleteValueW(key, (LPCWSTR)L"Number");
         RegDeleteValueW(key, (LPCWSTR)L"Text");
         RegCloseKey(key);

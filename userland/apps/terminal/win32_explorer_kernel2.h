@@ -462,32 +462,180 @@ static W32_API int w32_TrySubmitThreadpoolCallback(W32TpCallback callback,
     if (callback) callback((void*)0, context, (void*)0);
     return 1;
 }
+// Threadpool waits and RegisterWaitForSingleObject share one
+// table. The cooperative runtime has no second thread, so a
+// callback runs synchronously at the moment its object is
+// signalled (SetEvent / registry notification) or, for timeouts,
+// from the message pump. That is the same execution model as
+// SubmitThreadpoolWork above; the observable state (callback
+// runs once per SetThreadpoolWait, wait result, re-arming from
+// inside the callback) matches Windows.
+#define W32_TP_MAX_WAITS 32
+struct W32TpWait {
+    int used;
+    int register_wait; // 0: PTP_WAIT, 1: RegisterWaitForSingleObject
+    void* callback;
+    void* context;
+    void* handle;      // object currently waited on, or NULL
+    long deadline_ms;  // -1: no timeout
+    int only_once;     // WT_EXECUTEONLYONCE
+    int running;
+};
+static struct W32TpWait w32_tp_waits[W32_TP_MAX_WAITS]
+    __attribute__((used));
+typedef void (*W32TpWaitCallback)(void*, void*, void*, w32_u32)
+    __attribute__((ms_abi));
+typedef void (*W32WaitCallback)(void*, unsigned char)
+    __attribute__((ms_abi));
+static struct W32TpWait* w32_tp_wait_of(void* wait) {
+    struct W32TpWait* entry = (struct W32TpWait*)wait;
+    if (entry < &w32_tp_waits[0] ||
+        entry >= &w32_tp_waits[W32_TP_MAX_WAITS])
+        return (struct W32TpWait*)0;
+    return entry->used ? entry : (struct W32TpWait*)0;
+}
+static struct W32TpWait* w32_tp_wait_new(void* callback, void* context,
+                                         int register_wait) {
+    for (int i = 0; i < W32_TP_MAX_WAITS; ++i) {
+        if (w32_tp_waits[i].used) continue;
+        struct W32TpWait* entry = &w32_tp_waits[i];
+        entry->used = 1;
+        entry->register_wait = register_wait;
+        entry->callback = callback;
+        entry->context = context;
+        entry->handle = (void*)0;
+        entry->deadline_ms = -1;
+        entry->only_once = 0;
+        entry->running = 0;
+        return entry;
+    }
+    return (struct W32TpWait*)0;
+}
+static void w32_tp_wait_fire(struct W32TpWait* entry, int timed_out) {
+    void* callback = entry->callback;
+    void* context = entry->context;
+    int register_wait = entry->register_wait;
+    // One shot per SetThreadpoolWait: disarm before the callback
+    // so it can re-arm (the registry-watcher pattern) without
+    // being fired again for the same signal.
+    entry->handle = (void*)0;
+    entry->deadline_ms = -1;
+    if (register_wait && entry->only_once) entry->used = 0;
+    if (!callback) return;
+    entry->running = 1;
+    if (register_wait)
+        ((W32WaitCallback)callback)(context,
+                                    (unsigned char)timed_out);
+    else
+        ((W32TpWaitCallback)callback)((void*)0, context, entry,
+                                      timed_out ? 258u : 0u);
+    entry->running = 0;
+}
+static void w32_tp_dispatch_event(void* handle) {
+    for (int i = 0; i < W32_TP_MAX_WAITS; ++i) {
+        struct W32TpWait* entry = &w32_tp_waits[i];
+        if (!entry->used || entry->handle != handle) continue;
+        struct W32SyncObject* object = w32_sync_of(handle);
+        if (object) w32_sync_consume(object);
+        w32_tp_wait_fire(entry, 0);
+    }
+}
+static void w32_tp_waits_pump(void) {
+    long now = w32_now_ms();
+    for (int i = 0; i < W32_TP_MAX_WAITS; ++i) {
+        struct W32TpWait* entry = &w32_tp_waits[i];
+        if (!entry->used || !entry->handle) continue;
+        struct W32SyncObject* object = w32_sync_of(entry->handle);
+        if (object && w32_sync_is_signaled(object)) {
+            w32_sync_consume(object);
+            w32_tp_wait_fire(entry, 0);
+        } else if (entry->deadline_ms >= 0 &&
+                   now >= entry->deadline_ms) {
+            w32_tp_wait_fire(entry, 1);
+        }
+    }
+}
 static W32_API void* w32_CreateThreadpoolWait(void* callback, void* context,
                                               void* env) {
-    (void)callback; (void)context; (void)env;
-    return (void*)(unsigned long)0x7A17;
+    (void)env;
+    if (!callback) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    struct W32TpWait* entry = w32_tp_wait_new(callback, context, 0);
+    if (!entry) w32_last_error = 8;
+    return entry;
 }
 static W32_API void w32_SetThreadpoolWait(void* wait, void* handle,
                                           void* timeout) {
-    (void)wait; (void)handle; (void)timeout;
+    struct W32TpWait* entry = w32_tp_wait_of(wait);
+    if (!entry) return;
+    entry->handle = handle;
+    entry->deadline_ms = -1;
+    if (timeout) {
+        // FILETIME: negative is relative, in 100 ns units.
+        w32_i64 value = *(w32_i64*)timeout;
+        if (value < 0)
+            entry->deadline_ms = w32_now_ms() + (long)(-value / 10000);
+    }
+    if (!handle) return;
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (object && w32_sync_is_signaled(object)) {
+        w32_sync_consume(object);
+        w32_tp_wait_fire(entry, 0);
+    }
 }
-static W32_API void w32_CloseThreadpoolWait(void* wait) { (void)wait; }
+static W32_API void w32_CloseThreadpoolWait(void* wait) {
+    struct W32TpWait* entry = w32_tp_wait_of(wait);
+    if (entry) entry->used = 0;
+}
 static W32_API void w32_WaitForThreadpoolWaitCallbacks(void* wait,
                                                        int cancel) {
-    (void)wait; (void)cancel;
+    struct W32TpWait* entry = w32_tp_wait_of(wait);
+    if (!entry) return;
+    // Callbacks run synchronously here, so none can be pending;
+    // cancel disarms a wait that has not fired yet.
+    if (cancel) {
+        entry->handle = (void*)0;
+        entry->deadline_ms = -1;
+    }
 }
 static W32_API int w32_RegisterWaitForSingleObject(void** wait, void* handle,
                                                    void* callback,
                                                    void* context,
                                                    w32_u32 timeout,
                                                    w32_u32 flags) {
-    (void)handle; (void)callback; (void)context; (void)timeout;
-    (void)flags;
-    if (wait) *wait = (void*)(unsigned long)0x7A18;
-    return 1; // callback not queued: single thread, no async waits
+    if (!wait || !handle || !callback) {
+        w32_last_error = 87;
+        return 0;
+    }
+    *wait = (void*)0;
+    struct W32TpWait* entry = w32_tp_wait_new(callback, context, 1);
+    if (!entry) {
+        w32_last_error = 8;
+        return 0;
+    }
+    entry->handle = handle;
+    entry->only_once = (flags & 0x8u) != 0; // WT_EXECUTEONLYONCE
+    if (timeout != 0xFFFFFFFFu)
+        entry->deadline_ms = w32_now_ms() + (long)timeout;
+    *wait = entry;
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (object && w32_sync_is_signaled(object)) {
+        w32_sync_consume(object);
+        w32_tp_wait_fire(entry, 0);
+    }
+    return 1;
 }
 static W32_API int w32_UnregisterWaitEx(void* wait, void* event) {
-    (void)wait; (void)event;
+    struct W32TpWait* entry = w32_tp_wait_of(wait);
+    if (!entry) {
+        w32_last_error = 6;
+        return 0;
+    }
+    entry->used = 0;
+    if (event && event != (void*)(unsigned long)-1)
+        w32_sync_signal_event(event);
     return 1;
 }
 typedef void (*W32TimerCallback)(void*, unsigned char)

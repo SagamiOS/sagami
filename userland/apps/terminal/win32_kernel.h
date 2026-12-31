@@ -530,7 +530,9 @@ static W32_API int w32_WriteFile(void* handle, const void* buffer,
     if (written) *written = (w32_u32)total;
     return total == (int)length;
 }
+static int w32_sync_close(void* handle); // win32_shell.h
 static W32_API int w32_CloseHandle(void* handle) {
+    if (w32_sync_close(handle)) return 1;
     int fd = w32_fd_of(handle);
     if (fd >= 0) sagami_close(fd);
     return 1;

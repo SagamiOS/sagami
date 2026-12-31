@@ -705,13 +705,38 @@ W32_M2_API w32_hresult w32_IUnknown_GetWindow(void* unknown, void** hwnd) {
 W32_M2_API int w32_RegNotifyChangeKeyValue(void* key, int watch_subtree,
                                            w32_u32 filter, void* event,
                                            int async) {
-    (void)watch_subtree; (void)event;
-    if (w32_reg_index_of(key) < 0) return 6;
-    if (!filter || (filter & ~0xFu)) return 87;
-    if (async && !event) return 87;
-    // Registry writes in other headers cannot signal watchers, so
-    // registering one would silently never fire. Fail honestly.
-    return W32_M2_NOTIMPL_WIN32;
+    int index = w32_reg_index_of(key);
+    if (index < 0) return 6; // ERROR_INVALID_HANDLE
+    // REG_NOTIFY_CHANGE_NAME/ATTRIBUTES/LAST_SET/SECURITY (1/2/4/8)
+    // plus REG_NOTIFY_THREAD_AGNOSTIC (0x10000000), which Explorer
+    // passes for its Search key watcher. Attribute/security
+    // changes never occur in this registry (no ACL model), so a
+    // watcher for only those bits simply never fires, as on a
+    // Windows key nobody changes.
+    if (!filter || (filter & ~0x1000000Fu)) return 87;
+    if (async) {
+        if (!event) return 87; // ERROR_INVALID_PARAMETER
+        return w32_reg_watch(index, watch_subtree, filter, event, 0);
+    }
+    // Synchronous form: block until a matching change. Only this
+    // thread (through message/timer callbacks) can change the
+    // registry in the cooperative runtime, so pump while waiting;
+    // a change made by a callback completes the wait. There is no
+    // timeout in the Windows API, so none is invented here.
+    int slot = w32_reg_watch(index, watch_subtree, filter, (void*)0, 1);
+    if (slot < 0) return 8; // ERROR_NOT_ENOUGH_MEMORY
+    while (!w32_reg_watchers[slot].signaled) {
+        struct W32MsgOut msg;
+        if (w32_pump_once(&msg)) {
+            if (msg.message == 0x0012) break; // WM_QUIT
+            w32_DispatchMessageA(&msg);
+        } else {
+            sagami_sleep(5);
+            sagami_yield();
+        }
+    }
+    w32_reg_watchers[slot].used = 0;
+    return 0;
 }
 W32_M2_API int w32_RegSetKeySecurity(void* key, w32_u32 info, void* sd) {
     (void)info; (void)sd;

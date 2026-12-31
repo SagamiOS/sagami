@@ -295,3 +295,10 @@ GetFileAttributesExW
 CreateThreadpoolTimer
 SetThreadpoolTimer
 CloseThreadpoolTimer
+CreateThreadpoolWait
+SetThreadpoolWait
+CloseThreadpoolWait
+WaitForThreadpoolWaitCallbacks
+RegisterWaitForSingleObject
+UnregisterWaitEx
+CreateEventW
