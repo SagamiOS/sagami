@@ -2344,6 +2344,9 @@ struct W32BandSite {
         void* punk;
         w32_u32 id;
         w32_u32 state;
+        int min_w, min_h, max_w, max_h, ideal_w, ideal_h;
+        w32_u32 mode_flags;
+        unsigned short title[64];
     } bands[W32_MAX_BANDS];
     int band_count;
     w32_u32 next_band_id;
@@ -2370,6 +2373,19 @@ struct W32BandSite {
         void** vtbl;
         struct W32BandSite* owner;
     } desk_bar_client; // IDeskBarClient {EB0FE175-...}
+    struct {
+        void** vtbl;
+        struct W32BandSite* owner;
+    } unknown; // non-delegating IUnknown for aggregation
+    struct {
+        void** vtbl;
+        struct W32BandSite* owner;
+    } service_provider; // IServiceProvider
+    struct {
+        void** vtbl;
+        struct W32BandSite* owner;
+    } input_object_site; // IInputObjectSite
+    int qi_forwarding;
     void* hwnd; // rebar window, created on first GetWindow
     void* desk_bar_site; // punk from SetDeskBarSite
     w32_u32 desk_bar_mode;
@@ -2381,6 +2397,9 @@ static void* w32_band_site_ole_window_vtbl[5];
 static void* w32_band_site_command_vtbl[5];
 static void* w32_band_site_persist_vtbl[8];
 static void* w32_band_site_desk_vtbl[9];
+static void* w32_band_site_unknown_vtbl[3];
+static void* w32_band_site_service_vtbl[4];
+static void* w32_band_site_input_site_vtbl[4];
 // IID_IDeskBarClient: IOleWindow plus SetDeskBarSite,
 // SetModeDBC, UIActivateDBC, GetSize.
 static const W32Guid w32_iid_band_site_desk = {
@@ -2396,6 +2415,30 @@ static const W32Guid w32_iid_persist = {
     0x0000010Cu, 0x0000, 0x0000,
     {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
+
+// COM aggregation: when an outer unknown aggregates this site,
+// every interface except the non-delegating unknown delegates
+// QueryInterface/AddRef/Release to the outer object. Without
+// that delegation the aggregator's reference count never rises
+// for interfaces handed out through it, and the aggregator is
+// destroyed while still in use. The forwarding guard breaks
+// the outer -> inner -> outer cycle for interfaces this site
+// implements itself.
+static W32_API __attribute__((used)) w32_u32
+w32_band_site_add_ref(void* self) {
+    struct W32BandSite* site = (struct W32BandSite*)self;
+    if (site->outer)
+        return ((W32ComRefFn)(*(void***)site->outer)[1])(site->outer);
+    return (w32_u32)++site->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_band_site_release(void* self) {
+    struct W32BandSite* site = (struct W32BandSite*)self;
+    if (site->outer)
+        return ((W32ComRefFn)(*(void***)site->outer)[2])(site->outer);
+    int refs = --site->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
 static W32_API __attribute__((used)) w32_hresult w32_band_site_qi(
     void* self, const W32Guid* iid, void** out) {
     if (!out) return W32_E_POINTER;
@@ -2407,54 +2450,93 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_qi(
     print(" iid=");
     w32_print_guid(iid);
     print("\n");
-    if (w32_guid_equal(iid, &w32_iid_unknown) ||
-        w32_guid_equal(iid, &w32_iid_band_site)) {
-        ++site->ref_count;
+    void* result = (void*)0;
+    if (w32_guid_equal(iid, &w32_iid_unknown)) {
+        // Identity of an aggregated object is the outer unknown.
+        if (site->outer && !site->qi_forwarding) {
+            *out = site->outer;
+            ((W32ComRefFn)(*(void***)site->outer)[1])(site->outer);
+            return W32_S_OK;
+        }
+        result = self;
+    } else if (w32_guid_equal(iid, &w32_iid_band_site)) {
+        result = self;
+    } else if (w32_guid_equal(iid, &w32_iid_object_with_site)) {
+        result = &site->with_site;
+    } else if (w32_guid_equal(iid, &w32_iid_ole_window)) {
+        result = &site->ole_window;
+    } else if (w32_guid_equal(iid, &w32_iid_ole_command_target)) {
+        result = &site->command_target;
+    } else if (w32_guid_equal(iid, &w32_iid_persist_stream) ||
+               w32_guid_equal(iid, &w32_iid_persist)) {
+        result = &site->persist_stream;
+    } else if (w32_guid_equal(iid, &w32_iid_band_site_desk)) {
+        result = &site->desk_bar_client;
+    } else if (iid->data1 == 0x6D5140C1u && iid->data2 == 0x7436 &&
+               iid->data3 == 0x11CE) {
+        result = &site->service_provider; // IServiceProvider
+    } else if (iid->data1 == 0xF1DB8392u && iid->data2 == 0x7331 &&
+               iid->data3 == 0x11D0) {
+        result = &site->input_object_site; // IInputObjectSite
+    }
+    if (result) {
+        w32_band_site_add_ref(site);
+        *out = result;
+        return W32_S_OK;
+    }
+    if (site->outer && !site->qi_forwarding) {
+        site->qi_forwarding = 1;
+        w32_hresult hr = ((W32ComQueryInterfaceFn)
+                              (*(void***)site->outer)[0])(site->outer,
+                                                          iid, out);
+        site->qi_forwarding = 0;
+        return hr;
+    }
+    return W32_E_NOINTERFACE;
+}
+// Non-delegating unknown: the aggregator holds this pointer;
+// its AddRef/Release count only the inner object, and its
+// QueryInterface(IID_IUnknown) returns itself. Other
+// interfaces delegate to the outer object as usual.
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_unknown_qi(void* self, const W32Guid* iid, void** out) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown)) {
+        ++owner->ref_count;
         *out = self;
         return W32_S_OK;
     }
-    if (w32_guid_equal(iid, &w32_iid_object_with_site)) {
-        ++site->ref_count;
-        *out = &site->with_site;
-        return W32_S_OK;
-    }
-    if (w32_guid_equal(iid, &w32_iid_ole_window)) {
-        ++site->ref_count;
-        *out = &site->ole_window;
-        return W32_S_OK;
-    }
-    if (w32_guid_equal(iid, &w32_iid_ole_command_target)) {
-        ++site->ref_count;
-        *out = &site->command_target;
-        return W32_S_OK;
-    }
-    if (w32_guid_equal(iid, &w32_iid_persist_stream) ||
-        w32_guid_equal(iid, &w32_iid_persist)) {
-        ++site->ref_count;
-        *out = &site->persist_stream;
-        return W32_S_OK;
-    }
-    if (w32_guid_equal(iid, &w32_iid_band_site_desk)) {
-        ++site->ref_count;
-        *out = &site->desk_bar_client;
-        return W32_S_OK;
-    }
-    // Aggregated, but this is the non-delegating unknown the
-    // aggregator holds: unknown interfaces must be refused here,
-    // not delegated to the outer object -- the outer forwards
-    // them straight back to this object, which recursed until
-    // the stack overflowed. Interfaces the band site itself
-    // implements are added above as Explorer asks for them.
-    return W32_E_NOINTERFACE;
+    // Interfaces this site implements come from the inner
+    // object directly; only unknown interfaces delegate to
+    // the outer object. Forwarding inner interfaces to the
+    // outer object would hand the aggregator its own wrapper
+    // back as the inner interface and recurse.
+    w32_hresult hr = w32_band_site_qi(owner, iid, out);
+    if (hr >= 0 || !owner->outer || owner->qi_forwarding) return hr;
+    owner->qi_forwarding = 1;
+    hr = ((W32ComQueryInterfaceFn)(*(void***)owner->outer)[0])(
+        owner->outer, iid, out);
+    owner->qi_forwarding = 0;
+    return hr;
 }
 static W32_API __attribute__((used)) w32_u32
-w32_band_site_add_ref(void* self) {
-    return (w32_u32)++((struct W32BandSite*)self)->ref_count;
+w32_band_site_unknown_add_ref(void* self) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    return (w32_u32)++owner->ref_count;
 }
 static W32_API __attribute__((used)) w32_u32
-w32_band_site_release(void* self) {
-    struct W32BandSite* site = (struct W32BandSite*)self;
-    int refs = --site->ref_count;
+w32_band_site_unknown_release(void* self) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    int refs = --owner->ref_count;
     return refs > 0 ? (w32_u32)refs : 0;
 }
 static W32_API w32_hresult w32_band_site_get_window(void* self,
@@ -2462,7 +2544,7 @@ static W32_API w32_hresult w32_band_site_get_window(void* self,
 static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
     void* self, void* punk) {
     struct W32BandSite* site = (struct W32BandSite*)self;
-    print("win32 trace: BandSite AddBand\n");
+    print("win32 trace: BandSite AddBand punk="); w32_trace_hex32((w32_u32)(unsigned long)punk); print("\n");
     if (!punk) return W32_E_POINTER;
     if (site->band_count >= W32_MAX_BANDS) return W32_E_OUTOFMEMORY;
     void** vtbl = *(void***)punk;
@@ -2486,7 +2568,15 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
         typedef w32_hresult (*SetSiteFn)(void*, void*)
             __attribute__((ms_abi));
         void** sv = *(void***)with_site;
-        if (sv[3]) ((SetSiteFn)sv[3])(with_site, self);
+        // The band's site is the aggregated object as a whole:
+        // when an outer unknown aggregates this site, bands
+        // must see the outer object (its identity and the
+        // services it provides), not the inner site alone.
+        print("win32 trace: BandSite AddBand SetSite\n");
+        if (sv[3])
+            ((SetSiteFn)sv[3])(with_site,
+                               site->outer ? site->outer : self);
+        print("win32 trace: BandSite AddBand SetSite done\n");
         ((W32ComRefFn)sv[2])(with_site);
     }
     void* desk_band = (void*)0;
@@ -2498,8 +2588,53 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
             __attribute__((ms_abi));
         typedef w32_hresult (*ShowDWFn)(void*, int)
             __attribute__((ms_abi));
+        // Ask the band for its info with the ID this site
+        // assigned, as a rebar host does before inserting it.
+        // DESKBANDINFO is 560 bytes; dwMask requests every
+        // field the band can provide.
+        {
+            typedef w32_hresult (*GetBandInfoFn)(void*, w32_u32,
+                                                 w32_u32, void*)
+                __attribute__((ms_abi));
+            static unsigned char band_info[560];
+            for (int i = 0; i < 560; ++i) band_info[i] = 0;
+            *(w32_u32*)band_info = 0x7F; // DBIM_* all
+            print("win32 trace: BandSite AddBand GetBandInfo\n");
+            if (dv[8]) {
+                w32_hresult info_hr = ((GetBandInfoFn)dv[8])(
+                    desk_band,
+                    site->bands[site->band_count - 1].id, 0,
+                    band_info);
+                print("win32 trace: BandSite GetBandInfo hr=");
+                w32_trace_hex32(info_hr);
+                print("\n");
+                if (info_hr >= 0) {
+                    int* points = (int*)(band_info + 8);
+                    site->bands[site->band_count - 1].min_w =
+                        points[0];
+                    site->bands[site->band_count - 1].min_h =
+                        points[1];
+                    site->bands[site->band_count - 1].max_w =
+                        points[2];
+                    site->bands[site->band_count - 1].max_h =
+                        points[3];
+                    site->bands[site->band_count - 1].ideal_w =
+                        points[6];
+                    site->bands[site->band_count - 1].ideal_h =
+                        points[7];
+                    unsigned short* title =
+                        (unsigned short*)(band_info + 40);
+                    for (int i = 0; i < 63 && title[i]; ++i)
+                        site->bands[site->band_count - 1].title[i] =
+                            title[i];
+                    site->bands[site->band_count - 1].mode_flags =
+                        *(w32_u32*)(band_info + 552);
+                }
+            }
+        }
         void* band_hwnd = (void*)0;
         void* rebar = (void*)0;
+        print("win32 trace: BandSite AddBand GetWindow\n");
         if (dv[3] && ((GetWindowFn)dv[3])(desk_band, &band_hwnd) >= 0 &&
             band_hwnd &&
             w32_band_site_get_window(&site->ole_window, &rebar) >= 0 &&
@@ -2514,7 +2649,9 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
                 w32_invalidate_all_tops();
             }
         }
+        print("win32 trace: BandSite AddBand ShowDW\n");
         if (dv[5]) ((ShowDWFn)dv[5])(desk_band, 1);
+        print("win32 trace: BandSite AddBand ShowDW done\n");
         ((W32ComRefFn)dv[2])(desk_band);
     }
     return W32_S_OK;
@@ -2633,7 +2770,7 @@ w32_band_site_set_site(void* self, void* site_unknown) {
     struct W32BandSite* owner =
         ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
             ->owner;
-    print("win32 trace: BandSite SetSite\n");
+    print("win32 trace: BandSite SetSite punk="); w32_trace_hex32((w32_u32)(unsigned long)site_unknown); print("\n");
     if (owner->site)
         ((W32ComRefFn)(*(void***)owner->site)[2])(owner->site);
     owner->site = site_unknown;
@@ -2659,12 +2796,39 @@ w32_band_site_get_window(void* self, void** hwnd) {
             ->owner;
     if (!hwnd) return W32_E_POINTER;
     if (!owner->hwnd) {
-        // The band site owns a ReBarWindow32 the tray parents
-        // into Shell_TrayWnd and sizes; bands live inside it.
+        // The band site owns a ReBarWindow32 inside the desk
+        // bar site's window (the tray); bands live inside it.
+        // Parenting it to the desk bar window is what lets
+        // bands walk up to the tray for its services.
+        void* parent = (void*)0;
+        if (owner->desk_bar_site) {
+            void* ole_window = (void*)0;
+            void** vtbl = *(void***)owner->desk_bar_site;
+            if (vtbl && vtbl[0] &&
+                ((W32ComQueryInterfaceFn)vtbl[0])(
+                    owner->desk_bar_site, &w32_iid_ole_window,
+                    &ole_window) >= 0 &&
+                ole_window) {
+                typedef w32_hresult (*GetWindowFn)(void*, void**)
+                    __attribute__((ms_abi));
+                void** ov = *(void***)ole_window;
+                // A site that is this band site itself would
+                // recurse forever; only a foreign desk bar
+                // window can parent the rebar.
+                if (ole_window != (void*)&owner->ole_window &&
+                    ole_window != (void*)&owner->desk_bar_client &&
+                    ov[3])
+                    ((GetWindowFn)ov[3])(ole_window, &parent);
+                ((W32ComRefFn)ov[2])(ole_window);
+            }
+        }
+        print("win32 trace: BandSite rebar parent=");
+        w32_trace_hex32((w32_u32)(unsigned long)parent);
+        print("\n");
         owner->hwnd = w32_CreateWindowExA(
             0, "ReBarWindow32", "", 0x56000000u /* WS_CHILD |
             WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN */,
-            0, 0, 0, 0, (void*)0, (void*)0, (void*)0, (void*)0);
+            0, 0, 0, 0, parent, (void*)0, (void*)0, (void*)0);
         print("win32 trace: BandSite created rebar window\n");
     }
     *hwnd = owner->hwnd;
@@ -2774,7 +2938,7 @@ w32_band_site_set_desk_bar_site(void* self, void* punk_site) {
     struct W32BandSite* owner =
         ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
             ->owner;
-    print("win32 trace: BandSite SetDeskBarSite\n");
+    print("win32 trace: BandSite SetDeskBarSite punk="); w32_trace_hex32((w32_u32)(unsigned long)punk_site); print("\n");
     if (owner->desk_bar_site)
         ((W32ComRefFn)(*(void***)owner->desk_bar_site)[2])(
             owner->desk_bar_site);
@@ -2820,6 +2984,59 @@ w32_band_site_get_size(void* self, w32_u32 which, int* rect) {
     return W32_S_OK;
 }
 
+// IServiceProvider: bands ask their site for tray services.
+// Forward to the aggregating outer object first, then the
+// desk-bar site and the object-with-site site; refuse
+// honestly when none of them provides the service.
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_query_service(void* self, const W32Guid* service,
+                            const W32Guid* iid, void** out) {
+    struct W32BandSite* owner =
+        ((struct { void** vtbl; struct W32BandSite* owner; }*)self)
+            ->owner;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    print("win32 trace: BandSite QueryService service=");
+    if (service) w32_print_guid(service);
+    print(" iid=");
+    if (iid) w32_print_guid(iid);
+    print("\n");
+    void* candidates[3] = {owner->outer, owner->desk_bar_site,
+                           owner->site};
+    static const W32Guid iid_service_provider = {
+        0x6D5140C1u, 0x7436, 0x11CE,
+        {0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA}};
+    for (int i = 0; i < 3; ++i) {
+        void* punk = candidates[i];
+        if (!punk || punk == self) continue;
+        void* provider = (void*)0;
+        void** vtbl = *(void***)punk;
+        if (!vtbl || !vtbl[0]) continue;
+        if (((W32ComQueryInterfaceFn)vtbl[0])(
+                punk, &iid_service_provider, &provider) < 0 ||
+            !provider)
+            continue;
+        if (provider == self) {
+            ((W32ComRefFn)(*(void***)provider)[2])(provider);
+            continue;
+        }
+        typedef w32_hresult (*QueryServiceFn)(void*, const W32Guid*,
+                                              const W32Guid*, void**)
+            __attribute__((ms_abi));
+        void** pv = *(void***)provider;
+        w32_hresult hr = pv[3] ? ((QueryServiceFn)pv[3])(
+                                     provider, service, iid, out)
+                               : W32_E_NOTIMPL;
+        ((W32ComRefFn)pv[2])(provider);
+        if (hr >= 0) return hr;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_band_site_on_focus_change(void* self, void* punk, int set_focus) {
+    (void)self; (void)punk; (void)set_focus;
+    return W32_S_OK; // IInputObjectSite::OnFocusChangeIS
+}
 W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
                                                   const W32Guid* iid,
                                                   void** out) {
@@ -2896,6 +3113,28 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
             (void*)w32_band_site_ui_activate_dbc;
         w32_band_site_desk_vtbl[8] =
             (void*)w32_band_site_get_size;
+        w32_band_site_unknown_vtbl[0] =
+            (void*)w32_band_site_unknown_qi;
+        w32_band_site_unknown_vtbl[1] =
+            (void*)w32_band_site_unknown_add_ref;
+        w32_band_site_unknown_vtbl[2] =
+            (void*)w32_band_site_unknown_release;
+        w32_band_site_service_vtbl[0] =
+            (void*)w32_band_site_sub_qi;
+        w32_band_site_service_vtbl[1] =
+            (void*)w32_band_site_sub_add_ref;
+        w32_band_site_service_vtbl[2] =
+            (void*)w32_band_site_sub_release;
+        w32_band_site_service_vtbl[3] =
+            (void*)w32_band_site_query_service;
+        w32_band_site_input_site_vtbl[0] =
+            (void*)w32_band_site_sub_qi;
+        w32_band_site_input_site_vtbl[1] =
+            (void*)w32_band_site_sub_add_ref;
+        w32_band_site_input_site_vtbl[2] =
+            (void*)w32_band_site_sub_release;
+        w32_band_site_input_site_vtbl[3] =
+            (void*)w32_band_site_on_focus_change;
     }
     struct W32BandSite* site =
         (struct W32BandSite*)w32_alloc((int)sizeof(*site), 1);
@@ -2913,8 +3152,23 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
     site->persist_stream.owner = site;
     site->desk_bar_client.vtbl = w32_band_site_desk_vtbl;
     site->desk_bar_client.owner = site;
-    if (w32_guid_equal(iid, &w32_iid_unknown) ||
-        w32_guid_equal(iid, &w32_iid_band_site)) {
+    site->unknown.vtbl = w32_band_site_unknown_vtbl;
+    site->unknown.owner = site;
+    site->service_provider.vtbl = w32_band_site_service_vtbl;
+    site->service_provider.owner = site;
+    site->input_object_site.vtbl = w32_band_site_input_site_vtbl;
+    site->input_object_site.owner = site;
+    if (outer && !w32_guid_equal(iid, &w32_iid_unknown)) {
+        // Aggregation requires IID_IUnknown; anything else is
+        // refused instead of handing out a delegating pointer
+        // the aggregator would miscount.
+        return W32_E_NOINTERFACE;
+    }
+    if (w32_guid_equal(iid, &w32_iid_unknown)) {
+        *out = outer ? (void*)&site->unknown : (void*)site;
+        return W32_S_OK;
+    }
+    if (w32_guid_equal(iid, &w32_iid_band_site)) {
         *out = site;
         return W32_S_OK;
     }
@@ -2923,6 +3177,133 @@ W32_SHELL_HELPER w32_hresult w32_band_site_create(void* outer,
     --site->ref_count; // QI added one; creation ref transfers
     return W32_S_OK;
 }
+
+// ---- CLSID_StartMenuCacheAndAppResolver ---------------------------
+// The start-menu item cache is empty on this system: there are
+// no installed start-menu shortcuts to resolve, so the cache
+// object exists (Explorer's task band requires it to finish
+// SetSite) and every query method reports E_NOTIMPL rather
+// than inventing items. QI accepts the documented resolver /
+// cache IIDs; unknown IIDs are refused.
+static const W32Guid w32_clsid_app_resolver __attribute__((used)) = {
+    0x660B90C8u, 0x73A9, 0x4B58,
+    {0x8C, 0xAE, 0x35, 0x5B, 0x7F, 0x55, 0x34, 0x1B}};
+static const W32Guid w32_iid_start_menu_items_cache10
+    __attribute__((used)) = {
+    0xBA5A92AEu, 0xBFD7, 0x4916,
+    {0x85, 0x4F, 0x6B, 0x3A, 0x40, 0x2B, 0x84, 0xA8}};
+static const W32Guid w32_iid_app_resolver8 __attribute__((used)) = {
+    0xDE25675Au, 0x72DE, 0x44B4,
+    {0x93, 0x73, 0x05, 0x17, 0x04, 0x50, 0xC1, 0x40}};
+static const W32Guid w32_iid_app_resolver7 __attribute__((used)) = {
+    0x46A6EEFFu, 0x908E, 0x4DC6,
+    {0x92, 0xA6, 0x64, 0xBE, 0x91, 0x77, 0xB4, 0x1C}};
+struct W32AppResolver {
+    void** vtbl;
+    int ref_count;
+};
+static void* w32_app_resolver_vtbl[64] __attribute__((used));
+static W32_API __attribute__((used)) w32_hresult w32_app_resolver_qi(
+    void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_start_menu_items_cache10) ||
+        w32_guid_equal(iid, &w32_iid_app_resolver8) ||
+        w32_guid_equal(iid, &w32_iid_app_resolver7)) {
+        ++((struct W32AppResolver*)self)->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    print("win32 trace: AppResolver QueryInterface iid=");
+    w32_print_guid(iid);
+    print("\n");
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_app_resolver_add_ref(void* self) {
+    return (w32_u32)++((struct W32AppResolver*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_app_resolver_release(void* self) {
+    int refs = --((struct W32AppResolver*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+#define W32_APP_RESOLVER_SLOT(n)                                       \
+    static W32_API __attribute__((used)) w32_hresult                   \
+    w32_app_resolver_slot_##n(void* self, void* a, void* b, void* c,   \
+                              void* d) {                               \
+        (void)self; (void)a; (void)b; (void)c; (void)d;                \
+        print("win32 trace: AppResolver slot ");                       \
+        print_uint(n);                                                 \
+        print(" not implemented (empty cache)\n");                     \
+        return W32_E_NOTIMPL;                                          \
+    }
+W32_APP_RESOLVER_SLOT(3) W32_APP_RESOLVER_SLOT(4)
+W32_APP_RESOLVER_SLOT(5) W32_APP_RESOLVER_SLOT(6)
+W32_APP_RESOLVER_SLOT(7) W32_APP_RESOLVER_SLOT(8)
+W32_APP_RESOLVER_SLOT(9) W32_APP_RESOLVER_SLOT(10)
+W32_APP_RESOLVER_SLOT(11) W32_APP_RESOLVER_SLOT(12)
+W32_APP_RESOLVER_SLOT(13) W32_APP_RESOLVER_SLOT(14)
+W32_APP_RESOLVER_SLOT(15) W32_APP_RESOLVER_SLOT(16)
+W32_APP_RESOLVER_SLOT(17) W32_APP_RESOLVER_SLOT(18)
+W32_APP_RESOLVER_SLOT(19) W32_APP_RESOLVER_SLOT(20)
+W32_APP_RESOLVER_SLOT(21) W32_APP_RESOLVER_SLOT(22)
+W32_APP_RESOLVER_SLOT(23) W32_APP_RESOLVER_SLOT(24)
+W32_APP_RESOLVER_SLOT(25) W32_APP_RESOLVER_SLOT(26)
+W32_APP_RESOLVER_SLOT(27) W32_APP_RESOLVER_SLOT(28)
+W32_APP_RESOLVER_SLOT(29) W32_APP_RESOLVER_SLOT(30)
+W32_APP_RESOLVER_SLOT(31) W32_APP_RESOLVER_SLOT(32)
+W32_APP_RESOLVER_SLOT(33) W32_APP_RESOLVER_SLOT(34)
+W32_APP_RESOLVER_SLOT(35) W32_APP_RESOLVER_SLOT(36)
+W32_APP_RESOLVER_SLOT(37) W32_APP_RESOLVER_SLOT(38)
+W32_APP_RESOLVER_SLOT(39) W32_APP_RESOLVER_SLOT(40)
+#undef W32_APP_RESOLVER_SLOT
+W32_SHELL_HELPER w32_hresult w32_app_resolver_create(
+    const W32Guid* iid, void** out) {
+    if (!w32_app_resolver_vtbl[0]) {
+        w32_app_resolver_vtbl[0] = (void*)w32_app_resolver_qi;
+        w32_app_resolver_vtbl[1] = (void*)w32_app_resolver_add_ref;
+        w32_app_resolver_vtbl[2] = (void*)w32_app_resolver_release;
+#define W32_APP_RESOLVER_SET(n) \
+    w32_app_resolver_vtbl[n] = (void*)w32_app_resolver_slot_##n;
+        W32_APP_RESOLVER_SET(3) W32_APP_RESOLVER_SET(4)
+        W32_APP_RESOLVER_SET(5) W32_APP_RESOLVER_SET(6)
+        W32_APP_RESOLVER_SET(7) W32_APP_RESOLVER_SET(8)
+        W32_APP_RESOLVER_SET(9) W32_APP_RESOLVER_SET(10)
+        W32_APP_RESOLVER_SET(11) W32_APP_RESOLVER_SET(12)
+        W32_APP_RESOLVER_SET(13) W32_APP_RESOLVER_SET(14)
+        W32_APP_RESOLVER_SET(15) W32_APP_RESOLVER_SET(16)
+        W32_APP_RESOLVER_SET(17) W32_APP_RESOLVER_SET(18)
+        W32_APP_RESOLVER_SET(19) W32_APP_RESOLVER_SET(20)
+        W32_APP_RESOLVER_SET(21) W32_APP_RESOLVER_SET(22)
+        W32_APP_RESOLVER_SET(23) W32_APP_RESOLVER_SET(24)
+        W32_APP_RESOLVER_SET(25) W32_APP_RESOLVER_SET(26)
+        W32_APP_RESOLVER_SET(27) W32_APP_RESOLVER_SET(28)
+        W32_APP_RESOLVER_SET(29) W32_APP_RESOLVER_SET(30)
+        W32_APP_RESOLVER_SET(31) W32_APP_RESOLVER_SET(32)
+        W32_APP_RESOLVER_SET(33) W32_APP_RESOLVER_SET(34)
+        W32_APP_RESOLVER_SET(35) W32_APP_RESOLVER_SET(36)
+        W32_APP_RESOLVER_SET(37) W32_APP_RESOLVER_SET(38)
+        W32_APP_RESOLVER_SET(39) W32_APP_RESOLVER_SET(40)
+#undef W32_APP_RESOLVER_SET
+    }
+    struct W32AppResolver* resolver =
+        (struct W32AppResolver*)w32_alloc((int)sizeof(*resolver), 1);
+    if (!resolver) return W32_E_OUTOFMEMORY;
+    resolver->vtbl = w32_app_resolver_vtbl;
+    resolver->ref_count = 1;
+    if (w32_guid_equal(iid, &w32_iid_unknown)) {
+        *out = resolver;
+        return W32_S_OK;
+    }
+    w32_hresult hr = w32_app_resolver_qi(resolver, iid, out);
+    if (hr != W32_S_OK) return hr;
+    --resolver->ref_count;
+    return W32_S_OK;
+}
+
 W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     const W32Guid* clsid, void* outer, const W32Guid* iid, void** out);
 // ---- Shell Band Site Menu ----------------------------------------
@@ -2957,7 +3338,7 @@ struct W32BandSiteMenu {
 static void* w32_band_site_menu_vtbl[8];
 static void* w32_band_site_menu_service_vtbl[4];
 static void* w32_band_site_menu_site_vtbl[5];
-static void* w32_band_site_menu_host_vtbl[6];
+static void* w32_band_site_menu_host_vtbl[16];
 static void* w32_band_site_menu_cmd_vtbl[5];
 static const W32Guid w32_iid_context_menu3 = {
     0xBCFCE0A0u, 0xEC17, 0x11D0,
@@ -3218,6 +3599,25 @@ w32_band_site_menu_destroy_band(void* self, const W32Guid* clsid) {
     (void)clsid;
     return W32_E_NOTIMPL;
 }
+// The tray calls a slot past IBandHost's three methods on
+// this object (an undocumented extension interface). Report
+// E_NOTIMPL with the slot number instead of jumping through
+// a null vtable entry.
+#define W32_BAND_HOST_SLOT(n)                                          \
+    static W32_API __attribute__((used)) w32_hresult                   \
+    w32_band_site_menu_host_slot_##n(void* self, void* a, void* b,     \
+                                     void* c, void* d) {               \
+        (void)self; (void)a; (void)b; (void)c; (void)d;                \
+        print("win32 trace: BandSiteMenu host slot ");                  \
+        print_uint(n);                                                 \
+        print(" not implemented\n");                                   \
+        return W32_E_NOTIMPL;                                          \
+    }
+W32_BAND_HOST_SLOT(6) W32_BAND_HOST_SLOT(7) W32_BAND_HOST_SLOT(8)
+W32_BAND_HOST_SLOT(9) W32_BAND_HOST_SLOT(10) W32_BAND_HOST_SLOT(11)
+W32_BAND_HOST_SLOT(12) W32_BAND_HOST_SLOT(13) W32_BAND_HOST_SLOT(14)
+W32_BAND_HOST_SLOT(15)
+#undef W32_BAND_HOST_SLOT
 W32_SHELL_HELPER w32_hresult w32_band_site_menu_create(
     const W32Guid* iid, void** out) {
     if (!w32_band_site_menu_vtbl[0]) {
@@ -3270,6 +3670,15 @@ W32_SHELL_HELPER w32_hresult w32_band_site_menu_create(
             (void*)w32_band_site_menu_set_band_availability;
         w32_band_site_menu_host_vtbl[5] =
             (void*)w32_band_site_menu_destroy_band;
+#define W32_BAND_HOST_SET(n) \
+    w32_band_site_menu_host_vtbl[n] = \
+        (void*)w32_band_site_menu_host_slot_##n;
+        W32_BAND_HOST_SET(6) W32_BAND_HOST_SET(7)
+        W32_BAND_HOST_SET(8) W32_BAND_HOST_SET(9)
+        W32_BAND_HOST_SET(10) W32_BAND_HOST_SET(11)
+        W32_BAND_HOST_SET(12) W32_BAND_HOST_SET(13)
+        W32_BAND_HOST_SET(14) W32_BAND_HOST_SET(15)
+#undef W32_BAND_HOST_SET
         w32_band_site_menu_cmd_vtbl[0] =
             (void*)w32_band_site_menu_sub_qi;
         w32_band_site_menu_cmd_vtbl[1] =
@@ -3327,6 +3736,9 @@ W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     }
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) {
         return w32_taskband_pin_create(iid, out);
+    }
+    if (w32_guid_equal(clsid, &w32_clsid_app_resolver)) {
+        return w32_app_resolver_create(iid, out);
     }
     if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) {
         return w32_acc_prop_services_create(iid, out);
@@ -3400,6 +3812,7 @@ static void w32_class_factory_init_vtbl(void) {
 W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_app_resolver)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_rebar_band_site)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_band_site_menu)) return 1;
@@ -3524,13 +3937,43 @@ W32_SHELL_API w32_hresult w32_CoRevokeClassObject(w32_u32 cookie) {
     return W32_E_INVALIDARG;
 }
 // OLE drag-and-drop / clipboard: no OLE data path yet.
+// Drag-drop target registration: the target is kept per
+// window (AddRefed) so RevokeDragDrop and a later drop can
+// find it. No drag source exists yet, so no drop is ever
+// delivered; registration itself is real state, not a stub
+// success.
+static struct {
+    void* hwnd;
+    void* target;
+} w32_drop_targets[32];
 W32_SHELL_API w32_hresult w32_RegisterDragDrop(void* hwnd, void* target) {
-    (void)hwnd; (void)target;
-    return W32_E_NOTIMPL;
+    print("win32 trace: RegisterDragDrop hwnd=");
+    w32_trace_hex32((w32_u32)(unsigned long)hwnd);
+    print("\n");
+    if (!hwnd || !target) return W32_E_POINTER;
+    for (int i = 0; i < 32; ++i) {
+        if (w32_drop_targets[i].hwnd == hwnd)
+            return (w32_hresult)0x80040101u; // DRAGDROP_E_ALREADYREGISTERED
+    }
+    for (int i = 0; i < 32; ++i) {
+        if (w32_drop_targets[i].hwnd) continue;
+        w32_drop_targets[i].hwnd = hwnd;
+        w32_drop_targets[i].target = target;
+        ((W32ComRefFn)(*(void***)target)[1])(target);
+        return W32_S_OK;
+    }
+    return W32_E_OUTOFMEMORY;
 }
 W32_SHELL_API w32_hresult w32_RevokeDragDrop(void* hwnd) {
-    (void)hwnd;
-    return W32_E_NOTIMPL;
+    for (int i = 0; i < 32; ++i) {
+        if (w32_drop_targets[i].hwnd != hwnd) continue;
+        void* target = w32_drop_targets[i].target;
+        w32_drop_targets[i].hwnd = (void*)0;
+        w32_drop_targets[i].target = (void*)0;
+        if (target) ((W32ComRefFn)(*(void***)target)[2])(target);
+        return W32_S_OK;
+    }
+    return (w32_hresult)0x80040102u; // DRAGDROP_E_NOTREGISTERED
 }
 W32_SHELL_API w32_hresult w32_DoDragDrop(void* data, void* source,
                                          w32_u32 effects, w32_u32* effect) {

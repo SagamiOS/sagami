@@ -125,6 +125,34 @@ __declspec(dllimport) HRESULT CoCreateInstance(const GUID*, IUnknown*,
                                                unsigned long,
                                                const GUID*, void**);
 
+// Aggregating outer unknown for the COM aggregation checks:
+// its QueryInterface forwards band-site interfaces to the inner
+// non-delegating unknown, like the tray wrapper does.
+static IUnknown* agg_inner;
+static long agg_refs;
+static HRESULT agg_qi(IUnknown* self, const GUID* iid, void** out) {
+    (void)self;
+    if (!out) return (HRESULT)0x80004003L;
+    *out = NULL;
+    if (iid->Data1 == 0 && iid->Data2 == 0 && iid->Data3 == 0) {
+        ++agg_refs;
+        *out = self;
+        return S_OK;
+    }
+    if (!agg_inner) return (HRESULT)0x80004002L;
+    return agg_inner->lpVtbl->QueryInterface(agg_inner, iid, out);
+}
+static unsigned long agg_add_ref(IUnknown* self) {
+    (void)self;
+    return (unsigned long)++agg_refs;
+}
+static unsigned long agg_release(IUnknown* self) {
+    (void)self;
+    return (unsigned long)--agg_refs;
+}
+static IUnknownVtbl agg_vtbl = {agg_qi, agg_add_ref, agg_release};
+static IUnknown agg_outer = {&agg_vtbl};
+
 static int failures;
 static char report[2048];
 static int report_len;
@@ -259,6 +287,51 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
               service->lpVtbl->SetOwner(service, (IUnknown*)site) ==
                   S_OK,
           "IShellService SetOwner");
+
+    // COM aggregation: CoCreateInstance with an outer unknown
+    // returns the non-delegating unknown; interfaces obtained
+    // through it delegate AddRef/Release to the outer object,
+    // and QueryInterface(IID_IUnknown) on them returns the
+    // outer identity. Without this the aggregator is destroyed
+    // while still in use.
+    agg_refs = 1;
+    agg_inner = NULL;
+    check(CoCreateInstance(&CLSID_RebarBandSite, &agg_outer,
+                           CLSCTX_INPROC_SERVER, &IID_IUnknown,
+                           (void**)&agg_inner) == S_OK &&
+              agg_inner && agg_inner != &agg_outer,
+          "aggregated CoCreateInstance returns inner unknown");
+    IBandSite* agg_site = NULL;
+    long refs_before = agg_refs;
+    check(agg_inner &&
+              agg_inner->lpVtbl->QueryInterface(
+                  agg_inner, &IID_IBandSite, (void**)&agg_site) ==
+                  S_OK &&
+              agg_site && agg_refs == refs_before + 1,
+          "inner QI IBandSite AddRefs the outer object");
+    IUnknown* identity = NULL;
+    check(agg_site &&
+              agg_site->lpVtbl->QueryInterface(agg_site,
+                                               &IID_IUnknown,
+                                               (void**)&identity) ==
+                      S_OK &&
+                  identity == &agg_outer,
+          "aggregated identity is the outer unknown");
+    if (identity) identity->lpVtbl->Release(identity);
+    if (agg_site) agg_site->lpVtbl->Release(agg_site);
+    check(agg_refs == refs_before,
+          "aggregated Release delegates to the outer object");
+    IUnknown* inner_identity = NULL;
+    check(agg_inner &&
+              agg_inner->lpVtbl->QueryInterface(
+                  agg_inner, &IID_IUnknown,
+                  (void**)&inner_identity) == S_OK &&
+                  inner_identity == agg_inner,
+          "non-delegating unknown identity is itself");
+    if (inner_identity)
+        inner_identity->lpVtbl->Release(inner_identity);
+    if (agg_inner) agg_inner->lpVtbl->Release(agg_inner);
+    agg_inner = NULL;
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = WndProc;

@@ -630,7 +630,7 @@ W32_M2_API w32_hresult w32_RoGetAgileReference(w32_u32 options,
 // ---- shlwapi IUnknown helpers -------------------------------------------
 static const W32Guid w32_m2_iid_object_with_site __attribute__((used)) = {
     0xFC4801A3u, 0x2BA9, 0x11CF,
-    {0xA2, 0x29, 0x00, 0xAA, 0x00, 0x3C, 0x73, 0x52}};
+    {0xA2, 0x29, 0x00, 0xAA, 0x00, 0x3D, 0x73, 0x52}}; // IID_IObjectWithSite
 static const W32Guid w32_m2_iid_service_provider __attribute__((used)) = {
     0x6D5140C1u, 0x7436, 0x11CE,
     {0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA}};
@@ -644,15 +644,26 @@ W32_M2_API void w32_IUnknown_Set(void** target, void* unknown) {
     *target = unknown;
 }
 W32_M2_API w32_hresult w32_IUnknown_SetSite(void* unknown, void* site) {
+    print("win32 trace: IUnknown_SetSite punk=");
+    w32_trace_hex32((w32_u32)(unsigned long)unknown);
+    print(" site=");
+    w32_trace_hex32((w32_u32)(unsigned long)site);
+    print("\n");
     void* with_site = (void*)0;
     w32_hresult hr = w32_m2_qi(unknown, &w32_m2_iid_object_with_site,
                                &with_site);
+    print("win32 trace: IUnknown_SetSite qi hr=");
+    w32_trace_hex32(hr);
+    print("\n");
     if (hr < 0) return hr;
     typedef w32_hresult (*SetSiteFn)(void*, void*) __attribute__((ms_abi));
     void** vtbl = w32_m2_vtbl_of(with_site);
     hr = vtbl && vtbl[3] ? ((SetSiteFn)vtbl[3])(with_site, site)
                          : W32_E_NOTIMPL;
     w32_m2_release(with_site);
+    print("win32 trace: IUnknown_SetSite hr=");
+    w32_trace_hex32(hr);
+    print("\n");
     return hr;
 }
 W32_M2_API w32_hresult w32_IUnknown_GetSite(void* unknown,
@@ -673,6 +684,11 @@ W32_M2_API w32_hresult w32_IUnknown_GetSite(void* unknown,
 W32_M2_API w32_hresult w32_IUnknown_QueryService(
     void* unknown, const W32Guid* service, const W32Guid* iid, void** out) {
     if (out) *out = (void*)0;
+    print("win32 trace: IUnknown_QueryService service=");
+    if (service) w32_print_guid(service);
+    print(" iid=");
+    if (iid) w32_print_guid(iid);
+    print("\n");
     void* provider = (void*)0;
     w32_hresult hr = w32_m2_qi(unknown, &w32_m2_iid_service_provider,
                                &provider);
@@ -685,6 +701,9 @@ W32_M2_API w32_hresult w32_IUnknown_QueryService(
              ? ((QueryServiceFn)vtbl[3])(provider, service, iid, out)
              : W32_E_NOTIMPL;
     w32_m2_release(provider);
+    print("win32 trace: IUnknown_QueryService hr=");
+    w32_trace_hex32(hr);
+    print("\n");
     return hr;
 }
 W32_M2_API w32_hresult w32_IUnknown_GetWindow(void* unknown, void** hwnd) {
@@ -730,6 +749,7 @@ W32_M2_API w32_hresult w32_IUnknown_Exec(void* unknown,
              ? ((ExecFn)vtbl[4])(target, cmd_group, cmd_id, cmd_opt, in,
                                  out)
              : W32_E_NOTIMPL;
+    print("win32 trace: IUnknown_Exec done hr="); w32_trace_hex32(hr); print("\n");
     w32_m2_release(target);
     return hr;
 }

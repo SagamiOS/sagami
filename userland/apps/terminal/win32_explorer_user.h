@@ -139,6 +139,11 @@ static W32_API void* w32_GetAncestor(void* hwnd, w32_u32 flags) {
     return (void*)0;
 }
 static W32_API void* w32_SetParent(void* child, void* new_parent) {
+    print("win32 trace: SetParent child=");
+    w32_trace_hex32((w32_u32)(unsigned long)child);
+    print(" parent=");
+    w32_trace_hex32((w32_u32)(unsigned long)new_parent);
+    print("\n");
     int index = w32_index_of(child);
     struct W32Window* win = w32_win(index);
     if (!win) {

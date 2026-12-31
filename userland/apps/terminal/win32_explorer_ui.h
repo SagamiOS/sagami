@@ -2788,11 +2788,14 @@ static void w32_explorer_ui_reset(void) {
 // Programs reach these by ordinal through GetProcAddress on
 // comctl32 (DSA_Create is ordinal 320, DPA_Create 328), so the
 // symbol table registers the ordinal names too.
+// Layout matches comctl32's DSA/DPA handle, which Explorer
+// reads directly: cItem first, then capacity, item size and
+// grow count, then the item buffer.
 struct W32DynArray {
-    int item_size;
-    int grow;
     int count;
     int capacity;
+    int item_size;
+    int grow;
     unsigned char* items;
 };
 static int w32_dyn_reserve(struct W32DynArray* array, int capacity) {
