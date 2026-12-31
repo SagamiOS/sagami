@@ -1167,3 +1167,90 @@ tooltip creation, `GetWindowBand` round-trip and exact 0x0
 size), `child_window` PASS, `hello` PASS, genuine Notepad
 PASS. Next step: find the `std::terminate` after composition
 initialisation, then tray sizing/appbar/`ShowWindow`/paint.
+
+## Past composition initialisation: registry watcher, ExtensionFactory
+
+The `std::terminate` after composition-host initialisation was
+traced (terminate stack RVAs, then call-site disassembly) to
+Explorer's Search registry watcher: it creates/opens
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Search`, then
+registers `RegNotifyChangeKeyValue` with
+`REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET |
+REG_NOTIFY_THREAD_AGNOSTIC` and a threadpool wait on the event.
+`RegNotifyChangeKeyValue` returned
+`ERROR_CALL_NOT_IMPLEMENTED`, wil threw, and the exception was
+uncaught. The in-memory registry also had only 48 keys, which
+Explorer's start-up could exhaust, making `RegCreateKeyExW` fail
+the same way.
+
+Implemented, generically:
+
+- Registry capacity raised (256 keys, 16 values/key, 64-char
+  names, 512-byte values) and real change notification:
+  `RegNotifyChangeKeyValue` async registration is one-shot like
+  Windows (matching key/subtree + filter bit signals the event
+  and removes the registration); the synchronous form pumps
+  messages/timers while waiting. Key creation/deletion and value
+  set/delete notify watchers.
+- Threadpool waits are real: `CreateThreadpoolWait` /
+  `SetThreadpoolWait` / `CloseThreadpoolWait` /
+  `WaitForThreadpoolWaitCallbacks` and
+  `RegisterWaitForSingleObject` / `UnregisterWaitEx` keep state,
+  fire once per arming (synchronously on signal in the
+  cooperative thread model, timeouts from the message pump), and
+  can be re-armed from inside the callback.
+- Sync objects: table raised 32 -> 128 and `CloseHandle` now
+  frees sync objects instead of leaking every event/mutex.
+- `WindowsUdk.ApplicationModel.AppExtensions.ExtensionFactory`
+  activation works; its slot-10 request for the
+  search-appearance extension
+  (`com.microsoft.windows.extension.searchappearance`) returns
+  NULL with `S_OK` because no app extensions are installed,
+  which Explorer's caller handles. No fake extension is created.
+- `Windows.UI.ViewManagement.UISettings` activation and its
+  settings slots (hand preference, sizes, timings, animations,
+  colour values, change-event registration, text scale) answer
+  with the runtime's real light-theme/96-DPI settings.
+  `Windows.Media.Speech.UserSpeechPreferences` activates, but
+  its voice method still returns `E_NOTIMPL` (no speech voice is
+  installed; returning a NULL voice with `S_OK` crashes the
+  caller, so that is not done).
+- A factory object's slot 6 is now always
+  `IActivationFactory::ActivateInstance`, checked before
+  class-specific slot-6 methods; answering an instance method on
+  a factory previously handed back a NULL instance with `S_OK`.
+- Ordinals identified from public export tables and implemented:
+  `SHELL32.dll!#2` = `SHChangeNotifyRegister`,
+  `UxTheme.dll!#138` = `ShouldSystemUseDarkMode` (FALSE, light
+  theme), `UxTheme.dll!#132` = `ShouldAppsUseDarkMode` (FALSE).
+
+With that, genuine Explorer proceeds past composition
+initialisation, the Search registry watcher, ExtensionFactory
+and UISettings, lays out the search-control children
+(`SetWindowPos`/`ShowWindow` on ToolbarWindow32/Button/Static),
+and then its tray `WM_CREATE` still returns -1 (last traced call
+before the return is a duplicate `RegisterClass TrayButton`;
+making duplicate registration return the existing atom as a
+diagnostic did not change the result, so that is not the cause
+and the Windows behaviour was kept). The tray remains `0,0 0x0`
+and hidden, Explorer stays in its message wait, and no taskbar
+is drawn. Imports measure 1,114 of 1,292 implemented (178
+missing); Notepad remains 301/301.
+
+Verification status (QEMU, genuine Windows 10 Explorer):
+
+1. Composition host initialisation: PASS
+2. Taskbar drawn: FAIL (tray `WM_CREATE` returns -1, not sized,
+   shown or painted; screenshot shows no Explorer taskbar)
+3. Explorer desktop: FAIL (not reached)
+4. Taskbar + desktop together: FAIL (not reached)
+5. File manager window: FAIL (not reached)
+6. Mouse/keyboard operation of Explorer windows: NOT TESTED
+   (no Explorer window is shown yet)
+
+Next step: find why tray `WM_CREATE` returns -1 after the
+search-control layout (the failing sub-step is not yet traced;
+candidates include the `TaskbarMonitor` window property never
+being set and the unimplemented `SHCORE.dll!#121` /
+`UserSpeechPreferences` voice method), then tray
+sizing/appbar/`ShowWindow`/`WM_PAINT`.

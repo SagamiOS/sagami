@@ -93,8 +93,11 @@ the kernel.
   (301/301 imports implemented). A real Windows 10 Explorer.exe
   (also never bundled) loads, runs its shell thread, and creates
   the `Shell_TrayWnd` window: its `WM_CREATE` handler now runs
-  through Start/TrayButton/search-control child creation
-  (1,111 of 1,292 imports implemented), but the taskbar is not
+  through Start/TrayButton/search-control child creation,
+  composition-host initialisation, the Search registry watcher
+  and search-appearance extension lookup, but still returns -1
+  before sizing/showing the tray
+  (1,114 of 1,292 imports implemented), but the taskbar is not
   yet sized, shown or painted, and the desktop icons and file
   manager window are not reached; see
   `docs/explorer-compatibility.md`. 32-bit/.NET programs are not
