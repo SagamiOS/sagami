@@ -11,9 +11,10 @@ be read as "NVIDIA GPUs work"; the unimplemented list at the end
 is the honest scope.
 
 Code: `kernel/include/sagami/kernel/NvidiaGpu.hpp`,
-`kernel/src/NvidiaGpu.cpp`. As of writing these files are not yet
-wired into the Makefile or `Hardware.cpp`; that integration is a
-separate step, so a stock build does not run this detection yet.
+`kernel/src/NvidiaGpu.cpp`, wired into the Makefile and
+`Hardware.cpp` alongside the Intel detection: an NVIDIA GPU
+appears in the `devices` list as driver `nvidia-gpu-detect`
+with status `detected`, plus a compact summary section.
 
 ## What Phase 1 does
 
