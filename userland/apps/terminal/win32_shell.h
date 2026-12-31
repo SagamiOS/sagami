@@ -1992,13 +1992,12 @@ W32_SHELL_API int w32_SHCreateDirectoryExW(void* hwnd,
         return is_dir ? 183 : 80; // ALREADY_EXISTS / FILE_EXISTS
     return w32_shell_create_dirs(narrow) ? 0 : 3;
 }
-W32_SHELL_API int w32_SHCreateDirectory(void* hwnd, const char* path) {
-    (void)hwnd;
-    if (!path) return 87;
-    int is_dir = 0;
-    if (w32_shell_stat_winpath(path, &is_dir))
-        return is_dir ? 183 : 80;
-    return w32_shell_create_dirs(path) ? 0 : 3;
+// SHCreateDirectory takes a wide path (PCWSTR); it is also the
+// ordinal-only export #292 of the shdirectory API set / shcore,
+// which Explorer calls to create its per-user data directory.
+W32_SHELL_API int w32_SHCreateDirectory(void* hwnd,
+                                        const unsigned short* path) {
+    return w32_SHCreateDirectoryExW(hwnd, path, (void*)0);
 }
 // No shell window, tray, or appbar exists yet. These say so.
 W32_SHELL_API void w32_SHChangeNotify(long event_id, w32_u32 flags,

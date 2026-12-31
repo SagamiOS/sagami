@@ -2945,19 +2945,8 @@ static W32_API long w32_SetRestrictedErrorInfo(void* info) {
     (void)info;
     return 0;
 }
-static W32_API long w32_RoInitialize(int init_type) {
-    (void)init_type;
-    return 0; // S_OK; the string APIs below work without a runtime
-}
-static W32_API void w32_RoUninitialize(void) {}
-static W32_API long w32_RoGetActivationFactory(void* class_id,
-                                               const void* iid,
-                                               void** factory) {
-    (void)class_id;
-    (void)iid;
-    if (factory) *factory = (void*)0;
-    return -2147221164; // REGDB_E_CLASSNOTREG: no WinRT classes
-}
+// RoInitialize/RoUninitialize/RoGetActivationFactory live in
+// win32_winui.h (shared COM apartment, class-name logging).
 static W32_API long w32_RoGetMatchingRestrictedErrorInfo(void* info,
                                                          void** result) {
     (void)info;

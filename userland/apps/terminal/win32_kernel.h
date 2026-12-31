@@ -277,6 +277,24 @@ static W32_API w32_u32 w32_GetEnvironmentVariableA(const char* name,
     else if (w32_streq_ci(name, "COMPUTERNAME")) value = "SAGAMIOS";
     else if (w32_streq_ci(name, "NUMBER_OF_PROCESSORS")) value = "1";
     else if (w32_streq_ci(name, "OS")) value = "Windows_NT";
+    else if (w32_streq_ci(name, "USERPROFILE"))
+        value = "C:\\Users\\user";
+    else if (w32_streq_ci(name, "APPDATA"))
+        value = "C:\\Users\\user\\AppData\\Roaming";
+    else if (w32_streq_ci(name, "LOCALAPPDATA"))
+        value = "C:\\Users\\user\\AppData\\Local";
+    else if (w32_streq_ci(name, "ProgramData"))
+        value = "C:\\ProgramData";
+    else if (w32_streq_ci(name, "ProgramFiles"))
+        value = "C:\\Program Files";
+    else if (w32_streq_ci(name, "CommonProgramFiles"))
+        value = "C:\\Program Files\\Common Files";
+    else if (w32_streq_ci(name, "SystemDrive")) value = "C:";
+    else if (w32_streq_ci(name, "HOMEDRIVE")) value = "C:";
+    else if (w32_streq_ci(name, "HOMEPATH")) value = "\\Users\\user";
+    else if (w32_streq_ci(name, "USERDOMAIN")) value = "SAGAMIOS";
+    else if (w32_streq_ci(name, "PROCESSOR_ARCHITECTURE"))
+        value = "AMD64";
     if (!value) {
         w32_last_error = 203; // ERROR_ENVVAR_NOT_FOUND
         return 0;

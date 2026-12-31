@@ -22,6 +22,8 @@
 #include "win32_explorer_shell.h"
 #include "win32_explorer_misc2.h"
 #include "win32_explorer_dyn.h"
+#include "win32_sddl.h"
+#include "win32_winui.h"
 #include "win32_symbols.h"
 #include "win32_pe.h"
 #include "win32_sample.h"

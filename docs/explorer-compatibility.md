@@ -584,3 +584,74 @@ surface was filled in dependency order:
   (page fault above, no window). NOT TESTED — Explorer folder
   listing/navigation/file operations, delay-load DLL behaviour,
   real hardware.
+
+## Update: Windows 10 Explorer and WinUI activation (2026-12-31)
+
+The test binary is the Windows 10 build (FileVersion
+10.0.19041.6456), not Windows 11. Imports now measure 1,061 of
+1,292 implemented (231 missing); Notepad remains 301 of 301.
+
+Progress since the previous stopping point, all measured in QEMU
+with the real binary (never bundled or redistributed):
+
+- `api-ms-win-shell-shdirectory-l1-1-0.dll!#292` was identified
+  from the call site in the binary (it follows
+  `SHExpandEnvironmentStringsW` on
+  `%LocalAppData%\Microsoft\Windows\Explorer` and takes
+  `(NULL, path)`), and implemented as `SHCreateDirectory`. The
+  previous page fault at this call is gone. The name is a
+  call-site identification, not a verified export-table name.
+- Environment variables `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+  `ProgramData`, `ProgramFiles`, `SystemDrive`, `HOMEDRIVE`,
+  `HOMEPATH`, `USERDOMAIN`, `PROCESSOR_ARCHITECTURE` and others
+  now match the known-folder paths.
+- SDDL conversion (`ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+  `ConvertSidToStringSidW`, `ConvertStringSidToSidW`) parses
+  owner/group/DACL/SACL, ACE type/flag/rights codes, well-known
+  account aliases and literal SIDs into a real self-relative
+  security descriptor. Conditional ACEs, object GUIDs and
+  unknown codes fail with `ERROR_INVALID_PARAMETER`; success is
+  never faked.
+- WinUI / WinRT activation foundation (combase):
+  `RoInitialize`/`RoUninitialize` share the COM apartment state
+  (STA/MTA, `S_FALSE` on re-entry, `RPC_E_CHANGED_MODE` on a mode
+  switch, `E_INVALIDARG` on bad input) instead of always
+  succeeding. `RoActivateInstance`/`RoGetActivationFactory`
+  validate arguments (`E_POINTER`, `CO_E_NOTINITIALIZED`,
+  `E_INVALIDARG`), log each requested class name once, and return
+  `REGDB_E_CLASSNOTREG` for unregistered classes — the same
+  result an unpackaged process gets for WinUI 3
+  (`Microsoft.UI.Xaml`) on Windows 10. No XAML classes
+  (`Windows.UI.Xaml.*`, `Microsoft.UI.Xaml.*`, `CoreWindow`,
+  `DesktopWindowXamlSource`) are registered yet, and
+  `CreateDispatcherQueueController` returns `E_NOTIMPL` with a
+  null output. Visible WinUI (XAML islands, controls) is NOT
+  implemented.
+- One WinRT class is registered because Explorer activates it
+  during startup:
+  `Windows.ApplicationModel.Resources.Core.ResourceManager`.
+  It is a real `IInspectable` object (QueryInterface, AddRef,
+  Release, GetIids, GetRuntimeClassName, GetTrustLevel) whose
+  `MainResourceMap` and `DefaultContext` getters return child
+  `IInspectable` objects. Their class-specific interface methods
+  still return `E_NOTIMPL` with the vtable slot logged.
+  QueryInterface currently logs and accepts unverified IIDs;
+  that is a documented difference, not full interface support.
+
+Current Explorer stopping point in QEMU: PE load, import
+resolution, entry point, CRT/Shell initialization,
+`SHCreateDirectory`, SDDL conversion and `ResourceManager`
+activation all pass; the program then throws a C++ exception
+(SEH unwinding is not implemented) after querying an interface
+on the resource context. Unimplemented imports still called:
+`NInput.dll!#2506`, `SHELL32.dll!#899`, `SHELL32.dll!#188`, and
+`GetProcAddress` for `TestCreate` is unresolved. No Explorer
+window, folder list, folder navigation or file operation has
+been confirmed yet.
+
+Classification: Explorer window / folder list / navigation /
+file operations FAIL (not reached); WinUI activation rules and
+SDDL conversion PASS (`winui_activation_test` in QEMU);
+`explorer_cc_test` and `notepad_api_test` PASS in QEMU;
+visible XAML / DispatcherQueue / ResourceMap methods NOT
+TESTED because they are not implemented.

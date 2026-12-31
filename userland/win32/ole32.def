@@ -38,3 +38,5 @@ WindowsCreateString
 WindowsGetStringRawBuffer
 WindowsGetStringLen
 WindowsDeleteString
+RoActivateInstance
+RoGetActivationFactory
