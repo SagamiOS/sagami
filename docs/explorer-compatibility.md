@@ -1098,3 +1098,72 @@ Imports measure 1,111 of 1,292 implemented (181 missing).
 Next step: identify the null member dereferenced after
 `DynamicContent1` creation (which earlier call was expected to
 initialise it), then tray sizing/appbar/`ShowWindow`/paint.
+
+## Tray composition host initialisation
+
+The null dereference after `DynamicContent1` creation was traced
+to `CreateWindowInBand(band=16, tooltips_class32)` being refused:
+only `ZBID_DESKTOP` was accepted, so the search-highlights
+(FeedsContent) window initialisation failed and its partially
+constructed composition host was destroyed with an unset
+graphics-device member. `CreateWindowInBand` now accepts the
+`ZBID_*` bands, stores the band on the window, orders top-levels
+by band, and `GetWindowBand` reports it back. The predefined
+`tooltips_class32` class also exists now.
+
+Window management was tightened at the same time: 0x0
+captionless popups keep their exact size, `IsWindowVisible(NULL)`
+is FALSE, child/grandchild windows render and receive
+`WM_PAINT` recursively with accumulated client origins,
+`WM_ERASEBKGND` is delivered before `WM_PAINT`,
+`WM_WINDOWPOSCHANGING`/`WM_WINDOWPOSCHANGED` and
+`WM_PARENTNOTIFY` are sent, children get `WM_MOVE`/`WM_SIZE`,
+`DestroyWindow` destroys children recursively,
+`GetDesktopWindow` returns a real desktop window (`#32769`),
+message-only windows (`HWND_MESSAGE`) and invalid parents are
+handled, and the window/class limits were raised (256/128).
+
+With the tooltip created, Explorer proceeds into the
+FeedsContent composition host. The following now work well
+enough for that initialisation to complete in QEMU:
+`CreateDispatcherQueueController`, Compositor activation
+(factory + `ActivateInstance`), `ICompositorDesktopInterop::
+CreateDesktopWindowTarget`, `ICompositorInterop::
+CreateGraphicsDevice`, `D3D11CreateDevice` (including
+`ID3D11Multithread`, `IDXGIDevice`, `ID3D11Device4::
+RegisterDeviceRemovedEvent`), `D2D1CreateDevice` (d2d1 ordinal
+7) and a minimal Direct2D device/context, `DWriteCreateFactory`,
+and `CLSID_WICImagingFactory2` / `IWICImagingFactory`.
+Container/sprite visuals, easing functions, colour brushes and
+`ICompositionTarget::put_Root` are accepted. Composition
+drawing itself is not rasterised yet: visuals, surfaces and
+Direct2D drawing calls are object-model only.
+
+Explorer then continues past composition-host initialisation
+and stops later with `std::terminate` (exit code 3) after
+further device-removed event registration; the tray is still
+`0,0 0x0` and hidden at that point, so the taskbar is not yet
+sized, shown or painted.
+
+Verification status (QEMU, genuine Windows 10 Explorer):
+
+1. Explorer load: PASS
+2. Shell thread runs: PASS
+3. `WM_CREATE` runs: PASS (tray and children, incl. tooltip
+   in band 16)
+4. `Shell_TrayWnd` created: PASS (still `0,0 0x0`, hidden)
+5. Composition host initialisation: PASS (DispatcherQueue,
+   Compositor, DesktopWindowTarget, D3D11/D2D/DWrite/WIC,
+   root visual)
+6. `Shell_TrayWnd` shown: FAIL (not reached)
+7. Tray `WM_PAINT`: FAIL (not reached)
+8. Taskbar drawn on screen: FAIL (screenshot shows only the
+   SagamiOS desktop/terminal; no Explorer taskbar)
+9. Explorer desktop: FAIL (not reached)
+10. File manager window: FAIL (not reached)
+
+Regression checks: `tray_window_test` PASS (including band 16
+tooltip creation, `GetWindowBand` round-trip and exact 0x0
+size), `child_window` PASS, `hello` PASS, genuine Notepad
+PASS. Next step: find the `std::terminate` after composition
+initialisation, then tray sizing/appbar/`ShowWindow`/paint.
