@@ -62,8 +62,12 @@ struct W32WinuiObject {
     int ref_count;
     int is_factory;
     char class_name[96];
+    // Qualifier map storage (IMap<String,String>) and language list.
+    int entry_count;
+    char entry_keys[16][48];
+    char entry_values[16][96];
 };
-static struct W32WinuiObject w32_winui_objects[8];
+static struct W32WinuiObject w32_winui_objects[16];
 static void* w32_winui_vtable[40];
 static void* w32_winui_factory_vtable[40];
 static void* w32_winui_create_object(const char*, int);
@@ -129,32 +133,356 @@ W32_WINUI_VTBL w32_hresult w32_winui_get_trust_level(void* self,
 static const char* w32_winui_resource_manager =
     "Windows.ApplicationModel.Resources.Core.ResourceManager";
 
+
+static const char* w32_winui_resource_map =
+    "Windows.ApplicationModel.Resources.Core.ResourceMap";
+static const char* w32_winui_resource_context =
+    "Windows.ApplicationModel.Resources.Core.ResourceContext";
+static const char* w32_winui_qualifier_map =
+    "Windows.Foundation.Collections.IMap`2<String,String>";
+static const char* w32_winui_languages =
+    "Windows.Foundation.Collections.IVectorView`1<String>";
+W32_WINUI_HELPER int w32_winui_is(struct W32WinuiObject* o,
+                                  const char* name) {
+    return streq(o->class_name, name);
+}
+W32_WINUI_HELPER void w32_winui_hstring_to_char(void* hstring, char* out,
+                                                int cap) {
+    w32_u32 length = 0;
+    const unsigned short* text =
+        w32_WindowsGetStringRawBuffer(hstring, &length);
+    int i = 0;
+    for (; i < (int)length && i + 1 < cap; ++i)
+        out[i] = text[i] < 128 ? (char)text[i] : '?';
+    out[i] = 0;
+}
+W32_WINUI_HELPER w32_hresult w32_winui_char_to_hstring(const char* text,
+                                                       void** out) {
+    unsigned short wide[128];
+    int i = 0;
+    for (; text[i] && i < 127; ++i)
+        wide[i] = (unsigned char)text[i];
+    wide[i] = 0;
+    return (w32_hresult)w32_WindowsCreateString(wide, (w32_u32)i, out);
+}
+W32_WINUI_HELPER int w32_winui_map_find(struct W32WinuiObject* o,
+                                        const char* key) {
+    for (int i = 0; i < o->entry_count; ++i)
+        if (streq(o->entry_keys[i], key)) return i;
+    return -1;
+}
+W32_WINUI_HELPER int w32_winui_map_put(struct W32WinuiObject* o,
+                                       const char* key,
+                                       const char* value) {
+    int i = w32_winui_map_find(o, key);
+    int replaced = i >= 0;
+    if (!replaced) {
+        if (o->entry_count >= 16) return -1;
+        i = o->entry_count++;
+        w32_copy_str(o->entry_keys[i], 48, key);
+    }
+    w32_copy_str(o->entry_values[i], 96, value);
+    return replaced;
+}
+W32_WINUI_HELPER void* w32_winui_make_qualifier_map(void) {
+    struct W32WinuiObject* map = (struct W32WinuiObject*)
+        w32_winui_create_object(w32_winui_qualifier_map, 0);
+    if (!map) return (void*)0;
+    // Defaults consistent with the runtime locale (ja-JP, 96 DPI).
+    w32_winui_map_put(map, "language", "ja-JP");
+    w32_winui_map_put(map, "scale", "100");
+    w32_winui_map_put(map, "contrast", "standard");
+    w32_winui_map_put(map, "homeregion", "JP");
+    w32_winui_map_put(map, "devicefamily", "Desktop");
+    return map;
+}
+
 // IResourceManager slot 6/7: get_MainResourceMap /
 // get_DefaultContext (declaration order). Both return a real
 // IInspectable child object; their own interface methods still
 // return E_NOTIMPL with the slot logged.
-W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self,
-                                                 void** out) {
-    if (!out) return W32_E_POINTER;
-    *out = (void*)0;
+// Slot dispatch by runtime class. WinRT interface methods all sit
+// after the 6 IInspectable slots; each class below documents the
+// interface layout it follows. Unknown combinations return
+// E_NOTIMPL with the slot logged (never fake success).
+W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
+                                                 void* b, void* c) {
+    (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
-    if (!streq(object->class_name, w32_winui_resource_manager))
-        return W32_E_NOTIMPL;
-    *out = w32_winui_create_object(
-        "Windows.ApplicationModel.Resources.Core.ResourceMap", 0);
-    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    void** out = (void**)a;
+    if (w32_winui_is(object, w32_winui_resource_manager)) {
+        // IResourceManager::get_MainResourceMap
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_resource_map, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_resource_context)) {
+        // IResourceContext::get_QualifierValues -> IMap<String,String>
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_make_qualifier_map();
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IMap<String,String>::Lookup(key, value)
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        char key[48];
+        w32_winui_hstring_to_char(a, key, sizeof(key));
+        int i = w32_winui_map_find(object, key);
+        if (i < 0) return (w32_hresult)0x8000000Bu; // E_BOUNDS
+        return w32_winui_char_to_hstring(object->entry_values[i],
+                                         (void**)b);
+    }
+    if (w32_winui_is(object, w32_winui_languages)) {
+        // IVectorView<String>::GetAt(index, value)
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        if ((w32_u32)(unsigned long)a != 0)
+            return (w32_hresult)0x8000000Bu; // E_BOUNDS
+        return w32_winui_char_to_hstring("ja-JP", (void**)b);
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // IResourceMap::get_ResourceCount (no PRI is loaded, so the
+        // honest count of this map is zero).
+        if (!out) return W32_E_POINTER;
+        *(w32_u32*)out = 0;
+        return W32_S_OK;
+    }
+    print("win32: WinRT unimplemented interface slot 6\n");
+    return W32_E_NOTIMPL;
 }
-W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self,
-                                                 void** out) {
-    if (!out) return W32_E_POINTER;
-    *out = (void*)0;
+W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self, void* a,
+                                                 void* b, void* c) {
+    (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
-    if (!streq(object->class_name, w32_winui_resource_manager))
-        return W32_E_NOTIMPL;
-    *out = w32_winui_create_object(
-        "Windows.ApplicationModel.Resources.Core.ResourceContext",
-        0);
-    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    void** out = (void**)a;
+    if (w32_winui_is(object, w32_winui_resource_manager)) {
+        // IResourceManager::get_DefaultContext
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_resource_context, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_resource_context)) {
+        // IResourceContext::get_Languages -> IVectorView<String>
+        if (!out) return W32_E_POINTER;
+        *out = w32_winui_create_object(w32_winui_languages, 0);
+        return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map) ||
+        w32_winui_is(object, w32_winui_languages)) {
+        // IMap::get_Size / IVectorView::get_Size
+        if (!out) return W32_E_POINTER;
+        *(w32_u32*)out = w32_winui_is(object, w32_winui_languages)
+                             ? 1u
+                             : (w32_u32)object->entry_count;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // IResourceMap::GetSubtree(reference, subtree): an empty map
+        // has no subtrees, so this fails like a missing reference.
+        (void)a;
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu; // E_BOUNDS (not found)
+    }
+    print("win32: WinRT unimplemented interface slot 7\n");
+    return W32_E_NOTIMPL;
+}
+// Slots 8-14 with real behaviour for the classes above; anything
+// else keeps the logged E_NOTIMPL stub.
+W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
+                                                 void* b, void* c) {
+    (void)c;
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_resource_context)) {
+        // IResourceContext::put_Languages: accepted; the qualifier
+        // map remains the source of truth in this runtime.
+        (void)a;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IMap::HasKey(key, found)
+        if (!b) return W32_E_POINTER;
+        char key[48];
+        w32_winui_hstring_to_char(a, key, sizeof(key));
+        *(unsigned char*)b = w32_winui_map_find(object, key) >= 0;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_languages)) {
+        // IVectorView::IndexOf(value, index, found)
+        if (!b || !c) return W32_E_POINTER;
+        char value[96];
+        w32_winui_hstring_to_char(a, value, sizeof(value));
+        int found = streq(value, "ja-JP");
+        *(w32_u32*)b = 0;
+        *(unsigned char*)c = (unsigned char)found;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // IResourceMap::TryGetSubtree(reference, subtree): null, S_OK.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_manager)) {
+        // IResourceManager::get_AllResourceMaps -> empty qualifier
+        // style map object (no packages are loaded).
+        if (!a) return W32_E_POINTER;
+        *(void**)a = w32_winui_create_object(w32_winui_qualifier_map, 0);
+        return *(void**)a ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    print("win32: WinRT unimplemented interface slot 8\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
+                                                 void* b, void* c) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_resource_context)) {
+        // IResourceContext::Clone(context)
+        if (!a) return W32_E_POINTER;
+        *(void**)a = w32_winui_create_object(w32_winui_resource_context, 0);
+        return *(void**)a ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IMap::GetView(view): the same object serves as its view
+        // for Lookup/Size/HasKey (documented partial behaviour).
+        if (!a) return W32_E_POINTER;
+        ++object->ref_count;
+        *(void**)a = self;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_languages)) {
+        // IVectorView::GetMany(start, capacity, items, actual)
+        w32_u32 start = (w32_u32)(unsigned long)a;
+        w32_u32 capacity = (w32_u32)(unsigned long)b;
+        void** items = (void**)c;
+        // actual count is the 5th argument; not reachable here, so
+        // only the single language is written when it fits.
+        if (start == 0 && capacity >= 1 && items)
+            return w32_winui_char_to_hstring("ja-JP", &items[0]);
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // IResourceMap::GetValue(resource, candidate): no PRI, so
+        // the resource is not found (E_BOUNDS), never a fake value.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    print("win32: WinRT unimplemented interface slot 9\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_10_impl(void* self, void* a,
+                                                  void* b, void* c) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IMap::Insert(key, value, replaced)
+        char key[48], value[96];
+        w32_winui_hstring_to_char(a, key, sizeof(key));
+        w32_winui_hstring_to_char(b, value, sizeof(value));
+        int replaced = w32_winui_map_put(object, key, value);
+        if (replaced < 0) return W32_E_OUTOFMEMORY;
+        if (c) *(unsigned char*)c = (unsigned char)replaced;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // GetValue(resource, context, candidate)
+        if (!c) return W32_E_POINTER;
+        *(void**)c = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    if (w32_winui_is(object, w32_winui_resource_context)) {
+        // CreateMatchingContext / OverrideToMatch style entry:
+        // hand back a fresh context object.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = w32_winui_create_object(w32_winui_resource_context, 0);
+        return *(void**)b ? W32_S_OK : W32_E_OUTOFMEMORY;
+    }
+    print("win32: WinRT unimplemented interface slot 10\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
+                                                  void* b, void* c) {
+    (void)c;
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IMap::Remove(key)
+        char key[48];
+        w32_winui_hstring_to_char(a, key, sizeof(key));
+        int i = w32_winui_map_find(object, key);
+        if (i < 0) return (w32_hresult)0x8000000Bu;
+        for (int j = i + 1; j < object->entry_count; ++j) {
+            w32_copy_str(object->entry_keys[j - 1], 48,
+                         object->entry_keys[j]);
+            w32_copy_str(object->entry_values[j - 1], 96,
+                         object->entry_values[j]);
+        }
+        --object->entry_count;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // GetValueByIndex(index, pair): empty map, out of bounds.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    print("win32: WinRT unimplemented interface slot 11\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_12_impl(void* self, void* a,
+                                                  void* b, void* c) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        object->entry_count = 0; // IMap::Clear
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // GetValueByIndex(index, context, pair)
+        if (!c) return W32_E_POINTER;
+        *(void**)c = (void*)0;
+        return (w32_hresult)0x8000000Bu;
+    }
+    (void)a; (void)b;
+    print("win32: WinRT unimplemented interface slot 12\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
+                                                  void* b, void* c) {
+    (void)c;
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // TryGetValue(resource, candidate): null candidate, S_OK.
+        if (!b) return W32_E_POINTER;
+        *(void**)b = (void*)0;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        // IObservableMap::add_MapChanged(handler, token): no change
+        // notifications are delivered (documented partial).
+        if (!b) return W32_E_POINTER;
+        *(w32_i64*)b = 1;
+        return W32_S_OK;
+    }
+    (void)a;
+    print("win32: WinRT unimplemented interface slot 13\n");
+    return W32_E_NOTIMPL;
+}
+W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
+                                                  void* b, void* c) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    if (w32_winui_is(object, w32_winui_resource_map)) {
+        // TryGetValue(resource, context, candidate)
+        if (!c) return W32_E_POINTER;
+        *(void**)c = (void*)0;
+        return W32_S_OK;
+    }
+    if (w32_winui_is(object, w32_winui_qualifier_map)) {
+        (void)a; // remove_MapChanged(token)
+        return W32_S_OK;
+    }
+    (void)b;
+    print("win32: WinRT unimplemented interface slot 14\n");
+    return W32_E_NOTIMPL;
 }
 #define W32_WINUI_SLOT(n)                                              \
     W32_WINUI_VTBL w32_hresult w32_winui_slot_##n(void* self) {      \
@@ -162,9 +490,6 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self,
         print("win32: WinRT unimplemented interface slot " #n "\n");   \
         return W32_E_NOTIMPL;                                          \
     }
-W32_WINUI_SLOT(8)
-W32_WINUI_SLOT(9) W32_WINUI_SLOT(10) W32_WINUI_SLOT(11)
-W32_WINUI_SLOT(12) W32_WINUI_SLOT(13) W32_WINUI_SLOT(14)
 W32_WINUI_SLOT(15) W32_WINUI_SLOT(16) W32_WINUI_SLOT(17)
 W32_WINUI_SLOT(18) W32_WINUI_SLOT(19) W32_WINUI_SLOT(20)
 W32_WINUI_SLOT(21) W32_WINUI_SLOT(22) W32_WINUI_SLOT(23)
@@ -175,7 +500,7 @@ W32_WINUI_SLOT(33) W32_WINUI_SLOT(34) W32_WINUI_SLOT(35)
 W32_WINUI_SLOT(36) W32_WINUI_SLOT(37) W32_WINUI_SLOT(38)
 W32_WINUI_SLOT(39)
 static void w32_winui_clear_objects(void) {
-    for (int i = 0; i < 8; ++i) w32_winui_objects[i].ref_count = 0;
+    for (int i = 0; i < 16; ++i) w32_winui_objects[i].ref_count = 0;
 }
 W32_WINUI_HELPER void w32_winui_init_vtables(void) {
     if (w32_winui_vtable[0]) return;
@@ -185,10 +510,10 @@ W32_WINUI_HELPER void w32_winui_init_vtables(void) {
         (void*)w32_winui_get_class_name,
         (void*)w32_winui_get_trust_level,
         (void*)w32_winui_slot_6_impl, (void*)w32_winui_slot_7_impl,
-        (void*)w32_winui_slot_8, (void*)w32_winui_slot_9,
-        (void*)w32_winui_slot_10, (void*)w32_winui_slot_11,
-        (void*)w32_winui_slot_12, (void*)w32_winui_slot_13,
-        (void*)w32_winui_slot_14, (void*)w32_winui_slot_15,
+        (void*)w32_winui_slot_8_impl, (void*)w32_winui_slot_9_impl,
+        (void*)w32_winui_slot_10_impl, (void*)w32_winui_slot_11_impl,
+        (void*)w32_winui_slot_12_impl, (void*)w32_winui_slot_13_impl,
+        (void*)w32_winui_slot_14_impl, (void*)w32_winui_slot_15,
         (void*)w32_winui_slot_16, (void*)w32_winui_slot_17,
         (void*)w32_winui_slot_18, (void*)w32_winui_slot_19,
         (void*)w32_winui_slot_20, (void*)w32_winui_slot_21,
@@ -210,13 +535,14 @@ W32_WINUI_HELPER void w32_winui_init_vtables(void) {
 W32_WINUI_HELPER void* w32_winui_create_object(const char* class_name,
                                                int is_factory) {
     w32_winui_init_vtables();
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (w32_winui_objects[i].ref_count > 0) continue;
         struct W32WinuiObject* object = &w32_winui_objects[i];
         object->vtable = is_factory ? w32_winui_factory_vtable
                                     : w32_winui_vtable;
         object->ref_count = 1;
         object->is_factory = is_factory;
+        object->entry_count = 0;
         w32_copy_str(object->class_name, 96, class_name);
         return object;
     }
@@ -248,8 +574,13 @@ W32_WINUI_API w32_hresult w32_winui_RoActivateInstance(void* class_id,
     *out = (void*)0;
     if (w32_com_ref_count <= 0) return W32_CO_E_NOTINITIALIZED;
     if (!class_id) return W32_E_INVALIDARG;
-    if (w32_winui_class_is(class_id, w32_winui_resource_manager)) {
-        *out = w32_winui_create_object(w32_winui_resource_manager, 0);
+    if (w32_winui_class_is(class_id, w32_winui_resource_manager) ||
+        w32_winui_class_is(class_id, w32_winui_resource_context)) {
+        const char* name = w32_winui_class_is(class_id,
+                                              w32_winui_resource_manager)
+                               ? w32_winui_resource_manager
+                               : w32_winui_resource_context;
+        *out = w32_winui_create_object(name, 0);
         return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
     w32_winui_log_class(class_id);
