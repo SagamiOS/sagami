@@ -22,6 +22,17 @@ struct Rect {
     int32_t height = 0;
 };
 
+// 32bpp direct-colour channel layout of a surface.
+struct PixelLayout {
+    uint8_t red_pos = 16;
+    uint8_t green_pos = 8;
+    uint8_t blue_pos = 0;
+    uint8_t red_mask = 8;
+    uint8_t green_mask = 8;
+    uint8_t blue_mask = 8;
+    [[nodiscard]] bool operator==(const PixelLayout&) const = default;
+};
+
 struct BitmapSprite {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -91,6 +102,11 @@ public:
     [[nodiscard]] uint32_t height() const { return height_; }
     [[nodiscard]] size_t byteSize() const { return static_cast<size_t>(pitch_) * height_; }
     [[nodiscard]] uint32_t pitch() const { return pitch_; }
+    // Channel layout, for the BasicRender/BasicDisplay layers.
+    [[nodiscard]] PixelLayout pixelLayout() const {
+        return {red_pos_, green_pos_, blue_pos_,
+                red_mask_, green_mask_, blue_mask_};
+    }
 
     void setDrawBuffer(volatile uint8_t* buffer);
     void setClip(Rect clip);

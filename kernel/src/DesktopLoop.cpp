@@ -363,10 +363,19 @@ bool runDesktopLoop(FramebufferInfo fb_info) {
             }
             back_buffer.setClip(screen_rect);
             drag_buffer.setClip(cursor_composited_rect);
-            drag_buffer.copyRectFrom(back_buffer, cursor_composited_rect);
+            // Copy and present each damaged rect instead of the
+            // merged bounding box: disjoint damage no longer
+            // copies the undamaged area between rects twice.
+            // The cursor rects are part of the dirty set, so
+            // the composited cursor is covered.
+            for (uint32_t i = 0; i < dirty_region.count; ++i) {
+                drag_buffer.copyRectFrom(back_buffer, dirty_region.rects[i]);
+            }
             desktop.renderCursor(drag_buffer);
             drag_buffer.setClip(screen_rect);
-            framebuffer.presentRectFrom(drag_buffer, cursor_composited_rect);
+            for (uint32_t i = 0; i < dirty_region.count; ++i) {
+                framebuffer.presentRectFrom(drag_buffer, dirty_region.rects[i]);
+            }
             displayed_cursor_rect = new_cursor_rect;
             last_render_tick = tick;
             dirty = false;

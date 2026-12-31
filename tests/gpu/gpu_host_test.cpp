@@ -5,6 +5,9 @@
 // prove anything about real GPU hardware, which stays
 // unverified until it is measured on a real machine.
 
+#include "sagami/kernel/BasicDisplay.hpp"
+#include "sagami/kernel/BasicRender.hpp"
+#include "sagami/kernel/Gpu2d.hpp"
 #include "sagami/kernel/GpuInfo.hpp"
 #include "sagami/kernel/GpuMemory.hpp"
 #include "sagami/kernel/IntelGpuInit.hpp"
@@ -229,11 +232,119 @@ static void testIntelInitPreconditions() {
     CHECK((report.blockers & kIntelBlockerBar0Missing) != 0);
 }
 
+static void testCpu2d() {
+    // divideBy255 is exact over the whole blend numerator range.
+    for (uint32_t v = 0; v <= 255u * 255u; ++v) {
+        if (divideBy255(v) != v / 255u) {
+            CHECK(false);
+            break;
+        }
+        if (v == 255u * 255u) {
+            CHECK(true);
+        }
+    }
+    // Overflow-hostile rects clip to nothing / the surface.
+    Rect clipped = clipRectToSurface(
+        {2000000000, 0, 2000000000, 10}, 100, 100,
+        {0, 0, 100, 100});
+    CHECK(clipped.width <= 0);
+    clipped = clipRectToSurface({-5, -5, 20, 20}, 100, 100,
+                                {0, 0, 8, 8});
+    CHECK(clipped.x == 0 && clipped.y == 0);
+    CHECK(clipped.width == 8 && clipped.height == 8);
+
+    uint32_t row[7] {};
+    fillPixels32(row, 0xAABBCCDDu, 7);
+    for (uint32_t pixel : row) {
+        CHECK(pixel == 0xAABBCCDDu);
+    }
+    fillPixels32(row + 1, 0x11223344u, 5); // odd alignment start
+    CHECK(row[0] == 0xAABBCCDDu && row[1] == 0x11223344u);
+    CHECK(row[5] == 0x11223344u && row[6] == 0xAABBCCDDu);
+
+    // Copy with different pitches; padding must not be copied.
+    uint8_t src[4 * 4 * 2] {};
+    uint8_t dst[6 * 4 * 2] {};
+    for (int i = 0; i < 8; ++i) {
+        reinterpret_cast<uint32_t*>(src)[i] =
+            0x1000u + static_cast<uint32_t>(i);
+    }
+    copyRect32(dst, 24, src, 16, 4, 2, {1, 0, 2, 2},
+               {0, 0, 4, 2});
+    CHECK(reinterpret_cast<uint32_t*>(dst)[1] == 0x1001u);
+    CHECK(reinterpret_cast<uint32_t*>(dst)[2] == 0x1002u);
+    CHECK(reinterpret_cast<uint32_t*>(dst)[0] == 0u);
+    CHECK(reinterpret_cast<uint32_t*>(dst)[6 + 1] == 0x1005u);
+
+    // Overlapping same-surface copy (scroll down one row).
+    uint32_t surface[4 * 3] {};
+    for (int i = 0; i < 12; ++i) {
+        surface[i] = static_cast<uint32_t>(i);
+    }
+    copyRect32(reinterpret_cast<uint8_t*>(surface) + 16, 16,
+               reinterpret_cast<const uint8_t*>(surface), 16,
+               4, 3, {0, 0, 4, 2}, {0, 0, 4, 3});
+    CHECK(surface[4] == 0u && surface[7] == 3u);
+    CHECK(surface[8] == 4u && surface[11] == 7u);
+
+    // Blend matches the reference formula.
+    const PixelLayout layout {};
+    const uint32_t dst_pixel = packPixel32({10, 20, 30, 255},
+                                           layout);
+    const uint32_t blended =
+        blendPixel32(dst_pixel, {200, 100, 50, 255}, 128, layout);
+    const Rgba out = unpackPixel32(blended, layout);
+    CHECK(out.r == (200 * 128 + 10 * 127) / 255);
+    CHECK(out.g == (100 * 128 + 20 * 127) / 255);
+    CHECK(out.b == (50 * 128 + 30 * 127) / 255);
+    CHECK(blendPixel32(dst_pixel, {1, 2, 3, 255}, 0, layout) ==
+          dst_pixel);
+}
+
+static void testDriverSelection() {
+    // Hardware renderer registered but unavailable: the
+    // software Basic Render fallback must win.
+    const RenderDriverInfo renderers[] = {
+        {"basic", RenderBackendKind::SoftwareBasic, 0, true,
+         false, ""},
+        {"intel", RenderBackendKind::IntelHardware, 100, false,
+         true, ""},
+        {"nvidia", RenderBackendKind::NvidiaHardware, 100,
+         false, true, ""},
+    };
+    CHECK(selectRenderDriver(renderers, 3) == 0);
+    // Once a hardware renderer is genuinely available, it wins.
+    RenderDriverInfo with_hw[3] = {renderers[0], renderers[1],
+                                   renderers[2]};
+    with_hw[1].available = true;
+    CHECK(selectRenderDriver(with_hw, 3) == 1);
+    CHECK(selectRenderDriver(renderers, 0) == -1);
+
+    const DisplayDriverInfo displays[] = {
+        {"basic", DisplayBackendKind::FirmwareFramebuffer, 0,
+         true, false, ""},
+        {"intel", DisplayBackendKind::IntelNative, 100, false,
+         true, ""},
+    };
+    CHECK(selectDisplayDriver(displays, 2) == 0);
+    DisplayDriverInfo display_hw[2] = {displays[0], displays[1]};
+    display_hw[1].available = true;
+    CHECK(selectDisplayDriver(display_hw, 2) == 1);
+
+    // The registered software renderer is honestly labelled.
+    initializeBasicRender();
+    CHECK(!basicRenderHardwareAccelerated());
+    CHECK(basicRenderActiveDriver().kind ==
+          RenderBackendKind::SoftwareBasic);
+}
+
 int main() {
     testCapabilities();
     testAllocator();
     testPoolsUnavailable();
     testIntelInitPreconditions();
+    testCpu2d();
+    testDriverSelection();
     std::printf("gpu host tests: %d checks, %d failures\n",
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -1,6 +1,8 @@
 #include "sagami/kernel/Hardware.hpp"
 
 #include "sagami/kernel/Ahci.hpp"
+#include "sagami/kernel/BasicDisplay.hpp"
+#include "sagami/kernel/BasicRender.hpp"
 #include "sagami/kernel/GpuMemory.hpp"
 #include "sagami/kernel/Hda.hpp"
 #include "sagami/kernel/IntelGpu.hpp"
@@ -363,6 +365,11 @@ void initializeHardwareDevices() {
     initializeNvidiaGpus();
     initializeGpuMemory();
     initializeIntelGpuInit();
+    // Display/render selection after GPU state is known. Both
+    // fall back to the basic paths when no vendor driver is
+    // initialised, which is always the case today.
+    initializeBasicDisplay();
+    initializeBasicRender();
     pciScan(scanCallback, nullptr);
     serialWrite("hardware: pci device scan complete\n");
 }
@@ -434,6 +441,19 @@ uint32_t formatHardwareDeviceList(char* out, uint32_t capacity) {
     }
     appendIntelGpuSummary(out, index, capacity);
     appendNvidiaGpuSummary(out, index, capacity);
+    appendText(out, index, capacity, "\nDisplay: ");
+    appendText(out, index, capacity,
+               basicDisplayActiveDriver().name);
+    appendText(out, index, capacity, " (");
+    appendText(out, index, capacity,
+               basicDisplayActiveDriver().status);
+    appendText(out, index, capacity, ")\nRender: ");
+    appendText(out, index, capacity,
+               basicRenderActiveDriver().name);
+    appendText(out, index, capacity,
+               basicRenderHardwareAccelerated()
+                   ? " (hardware accelerated)\n"
+                   : " (software, no GPU acceleration)\n");
     return index;
 }
 

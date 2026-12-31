@@ -1,4 +1,7 @@
 #include "sagami/kernel/Framebuffer.hpp"
+#include "sagami/kernel/BasicDisplay.hpp"
+#include "sagami/kernel/BasicRender.hpp"
+#include "sagami/kernel/Gpu2d.hpp"
 #include "sagami/kernel/Cursor.hpp"
 #include "sagami/kernel/Font.hpp"
 #include "sagami/kernel/Rtc.hpp"
@@ -116,54 +119,66 @@ void Framebuffer::setClip(Rect clip) {
 }
 
 extern "C" void* memcpy(void* dest, const void* src, size_t n);
+extern "C" void memset32(uint32_t* dest, uint32_t value, size_t count);
 
 void Framebuffer::copyRectFrom(const Framebuffer& source_buffer, Rect rect) {
-    int32_t x0 = maxInt(rect.x, 0);
-    int32_t y0 = maxInt(rect.y, 0);
-    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
-
-    x0 = maxInt(x0, clip_.x);
-    y0 = maxInt(y0, clip_.y);
-    x1 = minInt(x1, clip_.x + clip_.width);
-    y1 = minInt(y1, clip_.y + clip_.height);
-
-    if (x0 >= x1 || y0 >= y1) {
+    // Render blit through BasicRender. Same-format surfaces take
+    // the row-copy path; differing channel layouts convert per
+    // pixel instead of copying raw values into wrong channels.
+    if (pixelLayout() == source_buffer.pixelLayout()) {
+        basicRenderCopyRect(
+            const_cast<uint8_t*>(buffer_), pitch_,
+            const_cast<const uint8_t*>(source_buffer.buffer_),
+            source_buffer.pitch_, width_, height_, clip_, rect);
         return;
     }
-
-    const size_t row_bytes = static_cast<size_t>(x1 - x0) * 4u;
-    for (int32_t y = y0; y < y1; ++y) {
-        auto* destination = const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_ + static_cast<size_t>(x0) * 4u);
-        const auto* source = const_cast<const uint8_t*>(source_buffer.buffer_ + static_cast<size_t>(y) * source_buffer.pitch_ + static_cast<size_t>(x0) * 4u);
-        memcpy(destination, source, row_bytes);
+    const Rect clipped = clipRectToSurface(rect, width_, height_, clip_);
+    for (int32_t y = clipped.y; y < clipped.y + clipped.height; ++y) {
+        auto* destination = reinterpret_cast<volatile uint32_t*>(
+            buffer_ + static_cast<size_t>(y) * pitch_);
+        const auto* source = reinterpret_cast<const volatile uint32_t*>(
+            source_buffer.buffer_ +
+            static_cast<size_t>(y) * source_buffer.pitch_);
+        for (int32_t x = clipped.x; x < clipped.x + clipped.width; ++x) {
+            destination[x] = pack(source_buffer.unpack(source[x]));
+        }
     }
 }
 
 void Framebuffer::presentFrom(const Framebuffer& back_buffer) {
-    memcpy(const_cast<uint8_t*>(front_buffer_), const_cast<uint8_t*>(back_buffer.buffer_), static_cast<size_t>(height_) * pitch_);
+    // Scanout present through BasicDisplay. Only visible pixels
+    // are copied (no pitch padding), and differing pitches or
+    // channel layouts are handled instead of assumed away.
+    if (pixelLayout() == back_buffer.pixelLayout()) {
+        basicDisplayPresent(
+            const_cast<uint8_t*>(front_buffer_), pitch_,
+            const_cast<const uint8_t*>(back_buffer.buffer_),
+            back_buffer.pitch_, width_, height_);
+        return;
+    }
+    presentRectFrom(back_buffer,
+                    {0, 0, static_cast<int32_t>(width_),
+                     static_cast<int32_t>(height_)});
 }
 
 void Framebuffer::presentRectFrom(const Framebuffer& back_buffer, Rect rect) {
-    int32_t x0 = maxInt(rect.x, 0);
-    int32_t y0 = maxInt(rect.y, 0);
-    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
-
-    x0 = maxInt(x0, clip_.x);
-    y0 = maxInt(y0, clip_.y);
-    x1 = minInt(x1, clip_.x + clip_.width);
-    y1 = minInt(y1, clip_.y + clip_.height);
-
-    if (x0 >= x1 || y0 >= y1) {
+    if (pixelLayout() == back_buffer.pixelLayout()) {
+        basicDisplayPresentRect(
+            const_cast<uint8_t*>(front_buffer_), pitch_,
+            const_cast<const uint8_t*>(back_buffer.buffer_),
+            back_buffer.pitch_, width_, height_, clip_, rect);
         return;
     }
-
-    const size_t row_bytes = static_cast<size_t>(x1 - x0) * 4u;
-    for (int32_t y = y0; y < y1; ++y) {
-        auto* destination = const_cast<uint8_t*>(front_buffer_ + static_cast<size_t>(y) * pitch_ + static_cast<size_t>(x0) * 4u);
-        const auto* source = const_cast<const uint8_t*>(back_buffer.buffer_ + static_cast<size_t>(y) * back_buffer.pitch_ + static_cast<size_t>(x0) * 4u);
-        memcpy(destination, source, row_bytes);
+    const Rect clipped = clipRectToSurface(rect, width_, height_, clip_);
+    for (int32_t y = clipped.y; y < clipped.y + clipped.height; ++y) {
+        auto* destination = reinterpret_cast<volatile uint32_t*>(
+            front_buffer_ + static_cast<size_t>(y) * pitch_);
+        const auto* source = reinterpret_cast<const volatile uint32_t*>(
+            back_buffer.buffer_ +
+            static_cast<size_t>(y) * back_buffer.pitch_);
+        for (int32_t x = clipped.x; x < clipped.x + clipped.width; ++x) {
+            destination[x] = pack(back_buffer.unpack(source[x]));
+        }
     }
 }
 
@@ -171,28 +186,9 @@ void Framebuffer::clear(Rgba color) {
     fillRect({0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)}, color);
 }
 
-extern "C" void memset32(uint32_t* dest, uint32_t value, size_t count);
-
 void Framebuffer::fillRect(Rect rect, Rgba color) {
-    int32_t x0 = maxInt(rect.x, 0);
-    int32_t y0 = maxInt(rect.y, 0);
-    int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
-    
-    x0 = maxInt(x0, clip_.x);
-    y0 = maxInt(y0, clip_.y);
-    x1 = minInt(x1, clip_.x + clip_.width);
-    y1 = minInt(y1, clip_.y + clip_.height);
-
-    if (x0 >= x1 || y0 >= y1) return;
-
-    const uint32_t pixel = pack(color);
-    const uint32_t width = x1 - x0;
-
-    for (int32_t y = y0; y < y1; ++y) {
-        uint32_t* row = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(buffer_ + static_cast<size_t>(y) * pitch_)) + x0;
-        memset32(row, pixel, width);
-    }
+    basicRenderFillRect(const_cast<uint8_t*>(buffer_), pitch_,
+                        width_, height_, clip_, rect, pack(color));
 }
 
 void Framebuffer::drawRect(Rect rect, Rgba color) {
@@ -345,16 +341,9 @@ void Framebuffer::drawSelectionRect(Rect rect) {
 }
 
 void Framebuffer::blendRect(Rect rect, Rgba color, uint8_t alpha) {
-    const int32_t x0 = maxInt(rect.x, 0);
-    const int32_t y0 = maxInt(rect.y, 0);
-    const int32_t x1 = maxInt(minInt(rect.x + rect.width, static_cast<int32_t>(width_)), 0);
-    const int32_t y1 = maxInt(minInt(rect.y + rect.height, static_cast<int32_t>(height_)), 0);
-
-    for (int32_t y = y0; y < y1; ++y) {
-        for (int32_t x = x0; x < x1; ++x) {
-            blendPixel(x, y, color, alpha);
-        }
-    }
+    basicRenderBlendRect(const_cast<uint8_t*>(buffer_), pitch_,
+                         width_, height_, clip_, rect, color,
+                         alpha, pixelLayout());
 }
 
 void Framebuffer::fillRoundedRect(Rect rect, int32_t radius, Rgba color, uint8_t alpha) {
@@ -426,24 +415,8 @@ void Framebuffer::blendPixel(int32_t x, int32_t y, Rgba color, uint8_t alpha) {
         x < clip_.x || y < clip_.y || x >= clip_.x + clip_.width || y >= clip_.y + clip_.height) {
         return;
     }
-    if (alpha == 255) {
-        putPixel(x, y, color);
-        return;
-    }
-
     auto* pixel = reinterpret_cast<volatile uint32_t*>(buffer_ + static_cast<size_t>(y) * pitch_ + static_cast<size_t>(x) * 4);
-    const Rgba dst = unpack(*pixel);
-    const uint8_t dst_r = dst.r;
-    const uint8_t dst_g = dst.g;
-    const uint8_t dst_b = dst.b;
-    const uint32_t inv_alpha = 255u - alpha;
-    const Rgba blended {
-        static_cast<uint8_t>((static_cast<uint32_t>(color.r) * alpha + static_cast<uint32_t>(dst_r) * inv_alpha) / 255u),
-        static_cast<uint8_t>((static_cast<uint32_t>(color.g) * alpha + static_cast<uint32_t>(dst_g) * inv_alpha) / 255u),
-        static_cast<uint8_t>((static_cast<uint32_t>(color.b) * alpha + static_cast<uint32_t>(dst_b) * inv_alpha) / 255u),
-        255,
-    };
-    *pixel = pack(blended);
+    *pixel = blendPixel32(*pixel, color, alpha, pixelLayout());
 }
 
 void Framebuffer::drawDesktop(Rgba topbar, Rgba topbar_text, Rgba menu_text) {

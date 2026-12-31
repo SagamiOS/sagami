@@ -143,6 +143,9 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/Framebuffer.cpp \
 	kernel/src/GpuInfo.cpp \
 	kernel/src/GpuMemory.cpp \
+	kernel/src/Gpu2d.cpp \
+	kernel/src/BasicDisplay.cpp \
+	kernel/src/BasicRender.cpp \
 	kernel/src/Gdt.cpp \
 	kernel/src/Hardware.cpp \
 	kernel/src/NvidiaGpu.cpp \
@@ -256,6 +259,9 @@ test-host-gpu:
 		tests/gpu/gpu_host_test.cpp \
 		kernel/src/GpuInfo.cpp \
 		kernel/src/GpuMemory.cpp \
+		kernel/src/Gpu2d.cpp \
+		kernel/src/BasicDisplay.cpp \
+		kernel/src/BasicRender.cpp \
 		kernel/drivers/Video/IntelGpuInit.cpp \
 		-o build/tests/gpu_host_test
 	./build/tests/gpu_host_test
