@@ -3825,6 +3825,309 @@ W32_SHELL_API int w32_ShellDDEInit(int enable) {
     return 1;
 }
 
+
+// ---- RPCRT4 / OLE bind context -----------------------------------------
+// String binding compose/parse and UUID parsing are real; there is
+// no RPC server to call, so NdrClientCall3 returns NULL instead of
+// inventing a reply, and binding handles only carry parsed state.
+W32_SHELL_API int w32_UuidFromStringW(const unsigned short* text,
+                                      W32Guid* uuid) {
+    if (!text || !uuid) return 1705; // RPC_S_INVALID_STRING_UUID
+    return w32_guid_from_wstr(text, uuid) == W32_S_OK ? 0 : 1705;
+}
+W32_SHELL_API int w32_RpcStringBindingComposeW(
+    const unsigned short* uuid, const unsigned short* protseq,
+    const unsigned short* addr, const unsigned short* endpoint,
+    const unsigned short* options, unsigned short** binding) {
+    if (!binding) return 87;
+    *binding = (unsigned short*)0;
+    char text[512];
+    text[0] = 0;
+    char part[160];
+    if (uuid && uuid[0]) {
+        w32_copy_wstr(part, sizeof(part), uuid);
+        w32_shell_cat(text, sizeof(text), part);
+        w32_shell_cat(text, sizeof(text), "@");
+    }
+    if (protseq && protseq[0]) {
+        w32_copy_wstr(part, sizeof(part), protseq);
+        w32_shell_cat(text, sizeof(text), part);
+        w32_shell_cat(text, sizeof(text), ":");
+    }
+    if (addr && addr[0]) {
+        w32_copy_wstr(part, sizeof(part), addr);
+        w32_shell_cat(text, sizeof(text), part);
+    }
+    if ((endpoint && endpoint[0]) || (options && options[0])) {
+        w32_shell_cat(text, sizeof(text), "[");
+        if (endpoint && endpoint[0]) {
+            w32_copy_wstr(part, sizeof(part), endpoint);
+            w32_shell_cat(text, sizeof(text), part);
+        }
+        if (options && options[0]) {
+            if (endpoint && endpoint[0])
+                w32_shell_cat(text, sizeof(text), ",");
+            w32_copy_wstr(part, sizeof(part), options);
+            w32_shell_cat(text, sizeof(text), part);
+        }
+        w32_shell_cat(text, sizeof(text), "]");
+    }
+    *binding = w32_shell_dup_wstr(text);
+    return *binding ? 0 : 8; // RPC_S_OUT_OF_MEMORY-ish
+}
+W32_SHELL_API int w32_RpcStringFreeW(unsigned short** text) {
+    if (!text) return 87;
+    *text = (unsigned short*)0; // bump heap, reclaimed at exit
+    return 0;
+}
+struct W32RpcBinding {
+    int used;
+    char text[256];
+    w32_u32 auth_level;
+    w32_u32 auth_service;
+};
+static struct W32RpcBinding w32_rpc_bindings[8] __attribute__((used));
+W32_SHELL_API int w32_RpcBindingFromStringBindingW(
+    const unsigned short* text, void** binding) {
+    if (!text || !binding) return 87;
+    *binding = (void*)0;
+    for (int i = 0; i < 8; ++i) {
+        if (w32_rpc_bindings[i].used) continue;
+        w32_rpc_bindings[i].used = 1;
+        w32_copy_wstr(w32_rpc_bindings[i].text, 256, text);
+        *binding = &w32_rpc_bindings[i];
+        return 0;
+    }
+    return 8;
+}
+W32_SHELL_API int w32_RpcBindingSetAuthInfoExW(void* binding,
+                                               const unsigned short* name,
+                                               w32_u32 level,
+                                               w32_u32 service,
+                                               void* identity,
+                                               w32_u32 authz,
+                                               void* security_qos) {
+    (void)name; (void)identity; (void)authz; (void)security_qos;
+    struct W32RpcBinding* b = (struct W32RpcBinding*)binding;
+    if (!b || !b->used) return 1702; // RPC_S_INVALID_BINDING
+    b->auth_level = level;
+    b->auth_service = service;
+    return 0;
+}
+W32_SHELL_API int w32_RpcBindingFree(void** binding) {
+    if (!binding) return 87;
+    struct W32RpcBinding* b = (struct W32RpcBinding*)binding[0];
+    if (b) b->used = 0;
+    *binding = (void*)0;
+    return 0;
+}
+W32_SHELL_API void* w32_NdrClientCall3(void* stub_desc, w32_u32 format,
+                                       void* args) {
+    (void)stub_desc; (void)format; (void)args;
+    print("win32: NdrClientCall3 with no RPC server\n");
+    return (void*)0;
+}
+W32_SHELL_API int w32_I_RpcExceptionFilter(w32_u32 code) {
+    // EXCEPTION_EXECUTE_HANDLER for RPC-family codes, else continue
+    // searching (0), matching the documented filter behaviour.
+    return (code >= 1700 && code <= 1900) ? 1 : 0;
+}
+// IBindCtx with a real object-parameter map and bind options.
+struct W32BindCtx {
+    void** vtbl;
+    int ref_count;
+    int param_count;
+    char param_names[8][64];
+    void* param_objects[8];
+    unsigned char bind_options[64];
+    w32_u32 bind_options_size;
+};
+static void* w32_bind_ctx_vtbl[13] __attribute__((used));
+static const W32Guid w32_iid_bind_ctx __attribute__((used)) = {
+    0x0000000Eu, 0x0000, 0x0000,
+    {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_qi(void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (w32_guid_equal(iid, &w32_iid_unknown) ||
+        w32_guid_equal(iid, &w32_iid_bind_ctx)) {
+        ++((struct W32BindCtx*)self)->ref_count;
+        *out = self;
+        return W32_S_OK;
+    }
+    return W32_E_NOINTERFACE;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_bind_add_ref(void* self) {
+    return (w32_u32)++((struct W32BindCtx*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_bind_release(void* self) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    int refs = --ctx->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_register_bound(void* self, void* object) {
+    (void)self;
+    return object ? W32_S_OK : W32_E_POINTER;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_revoke_bound(void* self, void* object) {
+    (void)self;
+    return object ? W32_S_OK : W32_E_POINTER;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_release_bound(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_set_options(void* self, void* options) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    if (!options) return W32_E_POINTER;
+    w32_u32 size = *(w32_u32*)options; // BIND_OPTS.cbStruct
+    if (size > sizeof(ctx->bind_options))
+        size = sizeof(ctx->bind_options);
+    unsigned char* src = (unsigned char*)options;
+    for (w32_u32 i = 0; i < size; ++i) ctx->bind_options[i] = src[i];
+    ctx->bind_options_size = size;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_get_options(void* self, void* options) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    if (!options) return W32_E_POINTER;
+    w32_u32 capacity = *(w32_u32*)options;
+    w32_u32 size = ctx->bind_options_size;
+    if (size > capacity) size = capacity;
+    unsigned char* dst = (unsigned char*)options;
+    for (w32_u32 i = 0; i < size; ++i) dst[i] = ctx->bind_options[i];
+    if (capacity >= 4) *(w32_u32*)options = capacity;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_get_rot(void* self, void** rot) {
+    (void)self;
+    if (rot) *rot = (void*)0;
+    return W32_E_NOTIMPL; // no running object table yet
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_register_param(void* self, const unsigned short* name,
+                        void* object) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    if (!name || !object) return W32_E_POINTER;
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    for (int i = 0; i < ctx->param_count; ++i) {
+        if (w32_shell_streq(ctx->param_names[i], narrow)) {
+            ctx->param_objects[i] = object;
+            return W32_S_OK;
+        }
+    }
+    if (ctx->param_count >= 8) return W32_E_OUTOFMEMORY;
+    int i = ctx->param_count++;
+    w32_copy_str(ctx->param_names[i], 64, narrow);
+    ctx->param_objects[i] = object;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_get_param(void* self, const unsigned short* name,
+                   void** object) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    if (!object) return W32_E_POINTER;
+    *object = (void*)0;
+    if (!name) return W32_E_POINTER;
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    for (int i = 0; i < ctx->param_count; ++i) {
+        if (w32_shell_streq(ctx->param_names[i], narrow)) {
+            *object = ctx->param_objects[i];
+            return W32_S_OK;
+        }
+    }
+    return W32_E_FAIL;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_enum_param(void* self, void** enumerator) {
+    (void)self;
+    if (enumerator) *enumerator = (void*)0;
+    return W32_E_NOTIMPL;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_bind_revoke_param(void* self, const unsigned short* name) {
+    struct W32BindCtx* ctx = (struct W32BindCtx*)self;
+    if (!name) return W32_E_POINTER;
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    for (int i = 0; i < ctx->param_count; ++i) {
+        if (!w32_shell_streq(ctx->param_names[i], narrow)) continue;
+        for (int j = i + 1; j < ctx->param_count; ++j) {
+            w32_copy_str(ctx->param_names[j - 1], 64,
+                         ctx->param_names[j]);
+            ctx->param_objects[j - 1] = ctx->param_objects[j];
+        }
+        --ctx->param_count;
+        return W32_S_OK;
+    }
+    return W32_E_FAIL;
+}
+W32_SHELL_API w32_hresult w32_CreateBindCtx(w32_u32 reserved,
+                                            void** out) {
+    (void)reserved;
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!w32_bind_ctx_vtbl[0]) {
+        w32_bind_ctx_vtbl[0] = (void*)w32_bind_qi;
+        w32_bind_ctx_vtbl[1] = (void*)w32_bind_add_ref;
+        w32_bind_ctx_vtbl[2] = (void*)w32_bind_release;
+        w32_bind_ctx_vtbl[3] = (void*)w32_bind_register_bound;
+        w32_bind_ctx_vtbl[4] = (void*)w32_bind_revoke_bound;
+        w32_bind_ctx_vtbl[5] = (void*)w32_bind_release_bound;
+        w32_bind_ctx_vtbl[6] = (void*)w32_bind_set_options;
+        w32_bind_ctx_vtbl[7] = (void*)w32_bind_get_options;
+        w32_bind_ctx_vtbl[8] = (void*)w32_bind_get_rot;
+        w32_bind_ctx_vtbl[9] = (void*)w32_bind_register_param;
+        w32_bind_ctx_vtbl[10] = (void*)w32_bind_get_param;
+        w32_bind_ctx_vtbl[11] = (void*)w32_bind_enum_param;
+        w32_bind_ctx_vtbl[12] = (void*)w32_bind_revoke_param;
+    }
+    struct W32BindCtx* ctx =
+        (struct W32BindCtx*)w32_alloc((int)sizeof(*ctx), 1);
+    if (!ctx) return W32_E_OUTOFMEMORY;
+    ctx->vtbl = w32_bind_ctx_vtbl;
+    ctx->ref_count = 1;
+    *out = ctx;
+    return W32_S_OK;
+}
+// ReleaseStgMedium: STGMEDIUM { DWORD tymed; union handle; IUnknown*
+// pUnkForRelease } -- release the handle for the tymeds this
+// runtime produces (HGLOBAL), and the punk when present.
+W32_SHELL_API void w32_ReleaseStgMedium(void* medium) {
+    if (!medium) return;
+    w32_u32* words = (w32_u32*)medium;
+    void** pointers = (void**)medium;
+    w32_u32 tymed = words[0];
+    void* handle = pointers[1];
+    void* punk = pointers[2];
+    if (tymed == 1 && handle) w32_GlobalFree(handle); // TYMED_HGLOBAL
+    if (punk) {
+        void** vtbl = *(void***)punk;
+        W32ComRefFn release = (W32ComRefFn)vtbl[2];
+        release(punk);
+    }
+    words[0] = 0;
+    pointers[1] = (void*)0;
+    pointers[2] = (void*)0;
+}
+W32_SHELL_API w32_hresult w32_CoAllowSetForegroundWindow(void* unknown,
+                                                         void* reserved) {
+    (void)reserved;
+    return unknown ? W32_S_OK : W32_E_INVALIDARG;
+}
+
 // ---- common controls / shell window ---------------------------------
 // SysListView32, SysTreeView32, SysTabControl32, SysHeader32,
 // msctls_progress32, msctls_trackbar32, ToolbarWindow32 and
