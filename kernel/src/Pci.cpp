@@ -176,6 +176,80 @@ uint32_t probeBarMask(const PciDevice& device, uint8_t bar_index,
 
 } // namespace
 
+bool pciProbeBar(const PciDevice& device, uint8_t bar_index, PciBarInfo& out) {
+    out = {};
+    if (bar_index >= 6 || (device.header_type & 0x7Fu) != 0) {
+        return false;
+    }
+    const uint8_t offset = static_cast<uint8_t>(0x10 + bar_index * 4);
+    const uint32_t original =
+        pciReadConfig32(device.bus, device.slot, device.function, offset);
+    const bool io = (original & 0x1u) != 0;
+    const bool is64 = !io && ((original >> 1) & 0x3u) == 0x2u;
+    if (is64 && bar_index + 1 >= 6) {
+        return false;
+    }
+    const uint32_t original_high = is64
+        ? pciReadConfig32(device.bus, device.slot, device.function,
+                          static_cast<uint8_t>(offset + 4))
+        : 0;
+
+    // Size with decode disabled so the all-ones probe value is
+    // never decoded as an address, then restore everything.
+    const uint32_t command =
+        pciReadConfig32(device.bus, device.slot, device.function, 0x04);
+    pciWriteConfig32(device.bus, device.slot, device.function, 0x04,
+                     command & ~0x3u);
+    pciWriteConfig32(device.bus, device.slot, device.function, offset,
+                     0xFFFFFFFFu);
+    if (is64) {
+        pciWriteConfig32(device.bus, device.slot, device.function,
+                         static_cast<uint8_t>(offset + 4), 0xFFFFFFFFu);
+    }
+    const uint32_t mask =
+        pciReadConfig32(device.bus, device.slot, device.function, offset);
+    const uint32_t mask_high = is64
+        ? pciReadConfig32(device.bus, device.slot, device.function,
+                          static_cast<uint8_t>(offset + 4))
+        : 0;
+    if (is64) {
+        pciWriteConfig32(device.bus, device.slot, device.function,
+                         static_cast<uint8_t>(offset + 4), original_high);
+    }
+    pciWriteConfig32(device.bus, device.slot, device.function, offset,
+                     original);
+    pciWriteConfig32(device.bus, device.slot, device.function, 0x04,
+                     command);
+
+    if (pciReadConfig32(device.bus, device.slot, device.function, offset) !=
+            original ||
+        (is64 && pciReadConfig32(device.bus, device.slot, device.function,
+                                 static_cast<uint8_t>(offset + 4)) !=
+                     original_high)) {
+        serialWrite("pci: BAR probe restore mismatch\n");
+    }
+
+    const uint64_t address_mask = io
+        ? static_cast<uint64_t>(mask & ~0x3u)
+        : ((static_cast<uint64_t>(mask_high) << 32) | (mask & ~0xFu));
+    if (address_mask == 0) {
+        return false; // BAR not implemented
+    }
+    out.io = io;
+    out.is64 = is64;
+    out.prefetchable = !io && (original & 0x8u) != 0;
+    out.base = io ? static_cast<uint64_t>(original & ~0x3u)
+                  : ((static_cast<uint64_t>(original_high) << 32) |
+                     (original & ~0xFu));
+    // 32-bit BARs size in 32-bit arithmetic; only a 64-bit BAR's
+    // mask spans the full 64 bits.
+    out.size = is64 ? (~address_mask + 1u)
+                    : static_cast<uint64_t>(
+                          static_cast<uint32_t>(~address_mask) + 1u);
+    out.size_known = out.size != 0;
+    return true;
+}
+
 uintptr_t pciEnsureMemoryBar(const PciDevice& device, uint8_t bar_index) {
     if (bar_index >= 6) {
         return 0;

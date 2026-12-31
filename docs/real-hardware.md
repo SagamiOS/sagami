@@ -54,7 +54,7 @@ photo of either screen is the most useful bug report.
 | --- | --- |
 | CPU | Any x86-64 CPU with PAE/SSE (all Intel/AMD since ~2006). Extra cores are started and parked; the scheduler uses one core. |
 | RAM | 1 GiB or more recommended. Memory above 4 GiB is recognised but the allocator manages the first 4 GiB. |
-| Display | The firmware GOP (UEFI) or VBE (BIOS) framebuffer at its native resolution, 32 bpp direct colour. There is no native GPU driver and no resolution change after boot (except on QEMU/VMware BGA adapters), so a 1920x1080 panel runs at 1920x1080 and rendering is done by the CPU. |
+| Display | The firmware GOP (UEFI) or VBE (BIOS) framebuffer at its native resolution, 32 bpp direct colour. There is no native GPU driver and no resolution change after boot (except on QEMU/VMware BGA adapters), so a 1920x1080 panel runs at 1920x1080 and rendering is done by the CPU. Intel GPUs (HD/UHD/Iris/Iris Xe/Arc) are detected and reported in the serial log and the `devices` list (Phase 1, detection only; see `docs/intel-gpu.md`), but are not modeset or accelerated yet. |
 | Keyboard | PS/2 keyboard when present (many laptops), otherwise a USB HID keyboard on UHCI/OHCI/EHCI/xHCI. |
 | Pointer | PS/2 mouse, or USB HID mouse/tablet. I2C touchpads (common on recent laptops) are **not** supported; use a USB mouse. |
 | Storage | AHCI SATA disks are detected and read (first controller). Legacy IDE primary master is read when present. NVMe, eMMC, RAID/RST-mode SATA and USB mass-storage boot are not supported as system disks. Nothing is written to internal disks by the desktop or shell. |
