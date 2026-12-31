@@ -21,8 +21,8 @@ typedef unsigned int w32_u32;
 typedef unsigned long long w32_u64;
 typedef long long w32_i64;
 
-#define W32_MAX_WINDOWS 64
-#define W32_MAX_CLASSES 32
+#define W32_MAX_WINDOWS 256
+#define W32_MAX_CLASSES 128
 #define W32_BORDER 10
 #define W32_CAPTION 38
 // Frame cap is the desktop client limit, not a screen size: on a
@@ -101,6 +101,7 @@ enum W32ControlKind {
     W32_CTRL_TRACKBAR,
     W32_CTRL_TOOLBAR,
     W32_CTRL_REBAR,
+    W32_CTRL_TOOLTIP,
 };
 
 struct W32Window {
@@ -109,6 +110,9 @@ struct W32Window {
     int owner;  // owning top-level index or -1
     int z;      // Z-order among siblings; larger is in front
     int topmost;
+    int band; // ZBID_* z-band (1 = ZBID_DESKTOP, the normal band)
+    int is_desktop;
+    int message_only;
     int minimized;
     int maximized;
     int minimized_from_maximized;
@@ -622,7 +626,8 @@ static int w32_any_minimized(void) {
 }
 // Effective stacking key: topmost windows form a band above the rest.
 static int w32_z_key(struct W32Window* win) {
-    return win->z + (win->topmost ? 1000000 : 0);
+    return win->z + (win->topmost ? 1000000 : 0) +
+           (win->parent < 0 ? win->band * 2000000 : 0);
 }
 // Largest a maximized window gets: the screen minus the desktop
 // top bar and taskbar, capped by the client frame limit.
@@ -2418,6 +2423,12 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
         }
         break;
     }
+    case W32_CTRL_TOOLTIP: {
+        w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(255, 255, 225));
+        w32_frame_rect(c, x, y, win->w, win->h, w32_rgb(118, 118, 118));
+        w32_draw_text(c, x + 4, y + 2, label, -1, w32_rgb(0, 0, 0), 15);
+        break;
+    }
     default:
         break;
     }
@@ -2475,6 +2486,24 @@ static void w32_render_background_for(int index) {
                    w32_rgba(140, 165, 190, 220));
 }
 
+// Render a window's descendants in sibling Z-order, recursing
+// into grandchildren (tray -> TrayButton -> ToolbarWindow32 ...)
+// with accumulated client origins. Custom child windows paint
+// themselves through WM_PAINT (delivered by the composite);
+// predefined controls are drawn here from their state.
+static void w32_render_children(struct W32Canvas* c, int parent,
+                                int ox, int oy) {
+    int children[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(parent, children);
+    for (int i = 0; i < count; ++i) {
+        struct W32Window* win = w32_win(children[i]);
+        if (!win || !win->visible) continue;
+        if (win->control_kind != W32_CTRL_NONE)
+            w32_draw_control(c, children[i], ox, oy);
+        w32_render_children(c, children[i], ox + win->x, oy + win->y);
+    }
+}
+
 // Render one window's controls (in sibling Z-order) and its
 // caption buttons, above its WM_PAINT drawing.
 static void w32_render_controls_for(int index) {
@@ -2483,12 +2512,7 @@ static void w32_render_controls_for(int index) {
     struct W32Canvas c = w32_window_canvas(top);
     int ox, oy;
     w32_client_origin_for(top, &ox, &oy);
-    int children[W32_MAX_WINDOWS];
-    int count = w32_sorted_siblings(index, children);
-    for (int i = 0; i < count; ++i) {
-        struct W32Window* win = w32_win(children[i]);
-        if (win && win->visible) w32_draw_control(&c, children[i], ox, oy);
-    }
+    w32_render_children(&c, index, ox, oy);
     w32_draw_menu_bar(&c, index);
     if (w32_window_has_caption(top)) {
         w32_draw_caption_button(&c, index, 0,

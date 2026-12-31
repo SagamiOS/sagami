@@ -175,6 +175,9 @@ static int w32_queue_pop(struct W32Msg* out) {
 static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
                         w32_i64 lparam);
 static void w32_menu_dismiss(int cancel_mode);
+static void w32_window_client_origin(int index, int* ox, int* oy);
+static W32_API void* w32_GetDC(void* hwnd);
+static W32_API int w32_ReleaseDC(void* hwnd, void* hdc);
 static int w32_menu_is_active(void);
 static void w32_invalidate(int index) {
     struct W32Window* win = w32_win(index);
@@ -214,6 +217,8 @@ static int w32_control_kind_of(const char* class_name) {
     if (w32_streq_ci(class_name, "ToolbarWindow32"))
         return W32_CTRL_TOOLBAR;
     if (w32_streq_ci(class_name, "RebarWindow32")) return W32_CTRL_REBAR;
+    if (w32_streq_ci(class_name, "tooltips_class32"))
+        return W32_CTRL_TOOLTIP;
     return W32_CTRL_NONE;
 }
 static struct W32Class* w32_find_class(const char* name) {
@@ -290,8 +295,8 @@ static void w32_clamp_top_rect(struct W32Window* win) {
         win->y = w32_clamp(win->y, 0, w32_screen_h - 80);
         return;
     }
-    win->w = w32_clamp(win->w, 1, W32_FRAME_MAX_W);
-    win->h = w32_clamp(win->h, 1, W32_FRAME_MAX_H);
+    win->w = w32_clamp(win->w, 0, W32_FRAME_MAX_W);
+    win->h = w32_clamp(win->h, 0, W32_FRAME_MAX_H);
     int sliver_x = win->w < 40 ? win->w : 40;
     int sliver_y = win->h < 40 ? win->h : 40;
     win->x = w32_clamp(win->x, -(win->w - sliver_x),
@@ -411,6 +416,26 @@ static void w32_grow_frame_for_drag(int fx, int fy) {
 // comes from the message pump (or UpdateWindow), after creation
 // has finished. Structural changes made from inside WM_PAINT set
 // the dirty flag and are picked up by another pass.
+// Deliver WM_PAINT to visible custom child windows (those with
+// their own window procedure or a subclass), recursing into
+// grandchildren. Predefined controls are drawn from state by
+// w32_render_controls_for and do not get a synthetic WM_PAINT.
+static void w32_paint_children(int parent) {
+    int children[W32_MAX_WINDOWS];
+    int count = w32_sorted_siblings(parent, children);
+    for (int i = 0; i < count; ++i) {
+        struct W32Window* win = w32_win(children[i]);
+        if (!win || !win->visible) continue;
+        if (win->wndproc || win->subclass_count > 0) {
+            win->needs_paint = 0;
+            win->has_painted = 1;
+            w32_send(children[i], WM_PAINT, 0, 0);
+            if (!w32_win(children[i])) continue;
+        }
+        w32_paint_children(children[i]);
+    }
+}
+
 static void w32_composite(int paint_all) {
     if (w32_compositing) {
         w32_composite_dirty = 1;
@@ -426,11 +451,22 @@ static void w32_composite(int paint_all) {
         int count = w32_sorted_siblings(-1, tops);
         for (int i = 0; i < count; ++i) {
             struct W32Window* win = w32_win(tops[i]);
-            if (!w32_window_shown(win)) continue;
+            if (!w32_window_shown(win) || win->is_desktop ||
+                win->message_only)
+                continue;
             w32_render_background_for(tops[i]);
             if (paint_all || win->has_painted) {
                 win->needs_paint = 0;
+                void* erase_dc = w32_GetDC(w32_hwnd_of(tops[i]));
+                if (erase_dc) {
+                    w32_send(tops[i], WM_ERASEBKGND,
+                             (w32_u64)(unsigned long)erase_dc, 0);
+                    w32_ReleaseDC(w32_hwnd_of(tops[i]), erase_dc);
+                }
+                if (!w32_window_shown(w32_win(tops[i]))) continue;
                 w32_send(tops[i], WM_PAINT, 0, 0);
+                if (w32_window_shown(w32_win(tops[i])))
+                    w32_paint_children(tops[i]);
             }
             if (w32_window_shown(w32_win(tops[i])))
                 w32_render_controls_for(tops[i]);
@@ -474,17 +510,27 @@ static void w32_present_full(void) { w32_composite(0); }
 static void w32_notify_rect_changed(int index, int old_x, int old_y,
                                     int old_w, int old_h) {
     struct W32Window* win = w32_win(index);
-    if (!win || win->parent >= 0) return;
+    if (!win) return;
     if (win->x != old_x || win->y != old_y) {
         int cx, cy;
-        w32_client_origin_for(win, &cx, &cy);
-        cy -= w32_menu_bar_height(win);
+        if (win->parent >= 0) {
+            cx = win->x;
+            cy = win->y;
+        } else {
+            w32_client_origin_for(win, &cx, &cy);
+            cy -= w32_menu_bar_height(win);
+        }
         w32_send(index, WM_MOVE, 0,
                  (w32_i64)(((cy & 0xFFFF) << 16) | (cx & 0xFFFF)));
     }
     if (win->w != old_w || win->h != old_h || win->minimized) {
         int cw = 0, ch = 0;
-        if (!win->minimized) w32_client_size(win, &cw, &ch);
+        if (win->parent >= 0) {
+            cw = win->w;
+            ch = win->h;
+        } else if (!win->minimized) {
+            w32_client_size(win, &cw, &ch);
+        }
         w32_u64 kind = win->minimized   ? 1
                        : win->maximized ? 2
                                         : 0;
@@ -798,7 +844,8 @@ static int w32_create_window_wide(w32_u32 ex_style,
     // runtime reset does not know about.
     int any_used = 0;
     for (int i = 0; i < W32_MAX_WINDOWS; ++i)
-        if (w32_windows[i].used) any_used = 1;
+        if (w32_windows[i].used && !w32_windows[i].is_desktop)
+            any_used = 1;
     if (!any_used) {
         w32_z_counter = 0;
         w32_hover_caption_window = -1;
@@ -851,6 +898,7 @@ static int w32_create_window_wide(w32_u32 ex_style,
     win->id = id;
     win->enabled = (style & WS_DISABLED) == 0;
     win->visible = (style & WS_VISIBLE) != 0;
+    win->band = 1; // ZBID_DESKTOP until CreateWindowInBand says else
     win->needs_paint = 1;
     win->list_sel = -1;
     if (!is_child && w32_menu_index_of((void*)(unsigned long)id) >= 0)
@@ -874,7 +922,9 @@ static int w32_create_window_wide(w32_u32 ex_style,
         int cascade = 0;
         for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
             if (i != index && w32_windows[i].used &&
-                w32_windows[i].parent < 0) {
+                w32_windows[i].parent < 0 &&
+                !w32_windows[i].is_desktop &&
+                !w32_windows[i].message_only) {
                 ++cascade;
             }
         }
@@ -986,6 +1036,12 @@ static int w32_create_window_wide(w32_u32 ex_style,
     } else if (win->visible) {
         w32_invalidate(w32_top_ancestor(index));
     }
+    if (is_child && !(ex_style & 0x00000004u) &&
+        w32_win(parent_index)) {
+        w32_send(parent_index, WM_PARENTNOTIFY,
+                 (w32_u64)(0x0001u | ((w32_u32)id << 16)),
+                 (w32_i64)(unsigned long)w32_hwnd_of(index));
+    }
     return index;
 }
 
@@ -1005,6 +1061,14 @@ static void* w32_create_window_api(w32_u32 ex_style,
                                    void* instance, void* param,
                                    int wide) {
     int parent_index = w32_index_of(parent);
+    int message_only = parent == (void*)(w32_i64)-3; // HWND_MESSAGE
+    if (parent && !message_only && parent_index < 0) {
+        w32_last_error = 1400; // ERROR_INVALID_WINDOW_HANDLE
+        return (void*)0;
+    }
+    if (parent_index >= 0 && w32_windows[parent_index].is_desktop)
+        parent_index = -1; // child of desktop == top-level here
+    if (message_only) parent_index = -1;
     // Diagnostic: which windows a program actually creates is the
     // stopping-point evidence (serial log only).
     print("win32: CreateWindowEx class=");
@@ -1034,6 +1098,10 @@ static void* w32_create_window_api(w32_u32 ex_style,
         }
     }
     print("\n");
+    if (index >= 0 && message_only) {
+        w32_windows[index].message_only = 1;
+        w32_windows[index].visible = 0;
+    }
     return index < 0 ? (void*)0 : w32_hwnd_of(index);
 }
 static W32_API void* w32_CreateWindowExA(w32_u32 ex_style,
@@ -1067,6 +1135,42 @@ static W32_API void* w32_CreateWindowExW(w32_u32 ex_style,
                                  parent, menu, instance, param, 1);
 }
 static void w32_shell_window_destroyed(int index); // win32_shell.h
+
+// The desktop window (#32769): a real window slot covering the
+// screen, excluded from compositing/hit-testing. GetDesktopWindow
+// returns it; creating a window with it as parent makes a
+// top-level window, as on Windows.
+static int w32_desktop_index = -1;
+static void* w32_ensure_desktop(void) {
+    if (w32_desktop_index >= 0 && w32_win(w32_desktop_index) &&
+        w32_windows[w32_desktop_index].is_desktop)
+        return w32_hwnd_of(w32_desktop_index);
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (w32_windows[i].used) continue;
+        struct W32Window* win = &w32_windows[i];
+        for (unsigned int j = 0; j < sizeof(*win); ++j)
+            ((unsigned char*)win)[j] = 0;
+        win->used = 1;
+        win->is_desktop = 1;
+        win->parent = -1;
+        win->owner = -1;
+        win->subclass_level = -1;
+        win->list_sel = -1;
+        win->band = 1;
+        win->visible = 1;
+        win->enabled = 1;
+        win->x = 0;
+        win->y = 0;
+        w32_probe_screen();
+        win->w = w32_screen_w;
+        win->h = w32_screen_h;
+        win->style = 0x96000000u; // WS_POPUP|WS_VISIBLE|WS_CLIPSIBLINGS|WS_CLIPCHILDREN
+        w32_copy_str(win->class_name, sizeof(win->class_name), "#32769");
+        w32_desktop_index = i;
+        return w32_hwnd_of(i);
+    }
+    return (void*)0;
+}
 static W32_API int w32_DestroyWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
@@ -1081,16 +1185,22 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
         w32_menu_hover_bar_window = -1;
         w32_menu_hover_bar_pos = -1;
     }
+    if (win->parent >= 0 && !(win->ex_style & 0x00000004u) &&
+        w32_win(win->parent)) {
+        w32_send(win->parent, WM_PARENTNOTIFY,
+                 (w32_u64)(0x0002u | ((w32_u32)win->id << 16)),
+                 (w32_i64)(unsigned long)hwnd);
+    }
     w32_send(index, WM_DESTROY, 0, 0);
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (w32_windows[i].used && w32_windows[i].parent == index)
+            w32_DestroyWindow(w32_hwnd_of(i));
+    }
     if (w32_win(index)) w32_send(index, WM_NCDESTROY, 0, 0);
     // Owned top-levels are destroyed with their owner.
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         if (w32_windows[i].used && w32_windows[i].owner == index)
             w32_DestroyWindow(w32_hwnd_of(i));
-    }
-    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
-        if (w32_windows[i].used && w32_windows[i].parent == index)
-            w32_windows[i].used = 0;
     }
     win->used = 0;
     w32_shell_window_destroyed(index);
@@ -1279,9 +1389,8 @@ static W32_API int w32_GetWindowRect(void* hwnd, struct W32Rect* rect) {
         rect->right = win->x + win->w;
         rect->bottom = win->y + win->h;
     } else {
-        struct W32Window* parent = w32_win(win->parent);
         int ox = 0, oy = 0;
-        if (parent) w32_client_origin_for(parent, &ox, &oy);
+        w32_window_client_origin(win->parent, &ox, &oy);
         rect->left = ox + win->x;
         rect->top = oy + win->y;
         rect->right = rect->left + win->w;
@@ -1368,6 +1477,29 @@ static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
         print(" visible="); w32_trace_int(win->visible);
         print("\n"); } }
     int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
+    // WM_WINDOWPOSCHANGING: the handler may adjust the proposed
+    // rect/flags in the WINDOWPOS structure.
+    struct {
+        void* hwnd;
+        void* insert_after;
+        int x, y, cx, cy;
+        w32_u32 flags;
+    } pos;
+    pos.hwnd = hwnd;
+    pos.insert_after = after;
+    pos.x = (flags & 0x0002) ? win->x : x;
+    pos.y = (flags & 0x0002) ? win->y : y;
+    pos.cx = (flags & 0x0001) ? win->w : w;
+    pos.cy = (flags & 0x0001) ? win->h : h;
+    pos.flags = flags;
+    if (!(flags & 0x0400)) { // SWP_NOSENDCHANGING
+        w32_send(index, WM_WINDOWPOSCHANGING, 0,
+                 (w32_i64)(unsigned long)&pos);
+        if (!w32_win(index)) return 1;
+        x = pos.x; y = pos.y; w = pos.cx; h = pos.cy;
+        flags = pos.flags;
+        after = pos.insert_after;
+    }
     // Z-order: HWND_TOP / BOTTOM / TOPMOST / NOTOPMOST / a sibling.
     if (!(flags & 0x0004)) { // SWP_NOZORDER
         w32_i64 after_value = (w32_i64)(unsigned long)after;
@@ -1412,8 +1544,16 @@ static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x, int y,
             w32_activate(index);
         }
         w32_refit_frame();
-        w32_notify_rect_changed(index, ox, oy, ow, oh);
     }
+    if (!(flags & 0x0400)) {
+        pos.x = win->x; pos.y = win->y;
+        pos.cx = win->w; pos.cy = win->h;
+        pos.flags = flags;
+        w32_send(index, WM_WINDOWPOSCHANGED, 0,
+                 (w32_i64)(unsigned long)&pos);
+        if (!w32_win(index)) return 1;
+    }
+    w32_notify_rect_changed(index, ox, oy, ow, oh);
     w32_invalidate_all_tops();
     w32_present_full();
     return 1;
@@ -1440,6 +1580,7 @@ static W32_API int w32_IsWindowVisible(void* hwnd) {
     // WS_VISIBLE up the parent chain; a minimized window still
     // counts as visible, as in Windows (IsIconic says minimized).
     struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win) return 0;
     while (win) {
         if (!win->visible) return 0;
         win = win->parent >= 0 ? w32_win(win->parent) : (struct W32Window*)0;
@@ -1553,6 +1694,7 @@ static W32_API int w32_IsWindow(void* hwnd) {
 static W32_API void* w32_GetParent(void* hwnd) {
     struct W32Window* win = w32_win(w32_index_of(hwnd));
     if (!win) return (void*)0;
+    if (win->message_only) return (void*)(w32_i64)-3; // HWND_MESSAGE
     if (win->parent >= 0) return w32_hwnd_of(win->parent);
     if (win->owner >= 0) return w32_hwnd_of(win->owner);
     return (void*)0;
@@ -1862,8 +2004,7 @@ static void w32_window_client_origin(int index, int* ox, int* oy) {
     if (win->parent < 0) {
         w32_client_origin_for(win, ox, oy);
     } else {
-        struct W32Window* parent = w32_win(win->parent);
-        if (parent) w32_client_origin_for(parent, ox, oy);
+        w32_window_client_origin(win->parent, ox, oy);
         *ox += win->x;
         *oy += win->y;
     }

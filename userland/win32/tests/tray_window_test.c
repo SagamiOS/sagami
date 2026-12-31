@@ -74,6 +74,12 @@ __declspec(dllimport) HWND CreateWindowExW(DWORD, const unsigned short*,
                                            HINSTANCE, void*);
 __declspec(dllimport) HWND FindWindowA(const char*, const char*);
 __declspec(dllimport) unsigned short GetClassWord(HWND, int);
+__declspec(dllimport) void* LoadLibraryA(const char*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+typedef HWND (*CreateWindowInBandFn)(DWORD, const unsigned short*,
+    const unsigned short*, DWORD, int, int, int, int, HWND, HMENU,
+    HINSTANCE, void*, DWORD);
+typedef BOOL (*GetWindowBandFn)(HWND, DWORD*);
 
 static int failures;
 static HWND main_hwnd;
@@ -231,6 +237,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
               taskbar.uEdge == ABE_BOTTOM &&
               taskbar.rc.bottom == screen_h,
           "ABM_GETTASKBARPOS reports the strip");
+
+    // Shell components create tooltip windows in ZBID_SYSTEM_TOOLS
+    // (16); the band must be accepted, stored and reported back,
+    // and the predefined tooltip class must exist.
+    void* rtcore = LoadLibraryA("api-ms-win-rtcore-ntuser-private-l1-1-0");
+    CreateWindowInBandFn create_in_band = rtcore
+        ? (CreateWindowInBandFn)GetProcAddress(rtcore,
+                                               "CreateWindowInBand")
+        : NULL;
+    GetWindowBandFn get_band = rtcore
+        ? (GetWindowBandFn)GetProcAddress(rtcore, "GetWindowBand")
+        : NULL;
+    check(create_in_band && get_band, "CreateWindowInBand resolves");
+    if (create_in_band && get_band) {
+        HWND tip = create_in_band(
+            0x00000008L, L"tooltips_class32", L"", 0x80000001L,
+            0, 0, 0, 0, hwnd, NULL, hInstance, NULL, 16);
+        check(tip != NULL, "tooltip created in band 16 at 0x0");
+        DWORD band = 0;
+        check(tip && get_band(tip, &band) && band == 16,
+              "GetWindowBand round-trips band 16");
+        RECT tip_rc = {0};
+        check(tip && GetWindowRect(tip, &tip_rc) &&
+                  tip_rc.right - tip_rc.left == 0 &&
+                  tip_rc.bottom - tip_rc.top == 0,
+              "0x0 window keeps its exact size");
+        if (tip) DestroyWindow(tip);
+        check(create_in_band(0, L"tooltips_class32", L"", WS_POPUP,
+                             0, 0, 10, 10, NULL, NULL, hInstance,
+                             NULL, 99) == NULL,
+              "invalid band is rejected");
+    }
+    check(!IsWindowVisible(NULL), "IsWindowVisible(NULL) is FALSE");
 
     check(SetShellWindow(hwnd) && GetShellWindow() == hwnd,
           "SetShellWindow/GetShellWindow round-trip");

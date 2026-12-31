@@ -126,7 +126,7 @@ PLANS = {
     "button": [("wait", 1.0), ("click", 280, 220), ("wait", 0.5),
                ("click", 280, 220), ("wait", 0.5),
                ("click", 280, 220), ("wait", 1.0)],
-    "child_window": [("wait", 1.0), ("click", 320, 259),
+    "child_window": [("wait", 2.0), ("click", 320, 259),
                      ("wait", 0.5), ("click", 544, 259),
                      ("wait", 1.0)],
     "menu": [("wait", 1.0), ("click", 285, 287), ("wait", 1.0),

@@ -2316,16 +2316,32 @@ W32_M2_API void* w32_CreateWindowInBand(
     w32_u32 ex_style, const unsigned short* class_name,
     const unsigned short* title, w32_u32 style, int x, int y, int w, int h,
     void* parent, void* menu, void* instance, void* param, w32_u32 band) {
-    if (band != 1) { // only ZBID_DESKTOP exists here
-        w32_last_error = 5; // ERROR_ACCESS_DENIED
+    // ZBID_* bands 0..19 (ZBID_DEFAULT..ZBID_ABOVELOCK_UX).
+    // Shell components legitimately create windows in higher
+    // bands (the tray search tooltip uses ZBID_SYSTEM_TOOLS=16);
+    // refusing them fails shell initialisation. The band is
+    // stored on the window and orders top-levels in the
+    // composite; GetWindowBand reports it back.
+    if (band > 19) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return (void*)0;
     }
-    return w32_CreateWindowExW(ex_style, class_name, title, style, x, y, w, h,
-                               parent, menu, instance, param);
+    void* hwnd = w32_CreateWindowExW(ex_style, class_name, title, style,
+                                     x, y, w, h, parent, menu, instance,
+                                     param);
+    print("win32 trace: CreateWindowInBand band=");
+    w32_trace_int((int)band);
+    print(" result="); w32_trace_int(hwnd ? 1 : 0); print("\n");
+    if (hwnd) {
+        struct W32Window* win = w32_win(w32_index_of(hwnd));
+        if (win) win->band = (int)band;
+    }
+    return hwnd;
 }
 W32_M2_API int w32_GetWindowBand(void* hwnd, w32_u32* band) {
-    if (w32_m2_window_index(hwnd) < 0 || !band) return w32_m2_fail(1400);
-    *band = 1; // ZBID_DESKTOP
+    int index = w32_m2_window_index(hwnd);
+    if (index < 0 || !band) return w32_m2_fail(1400);
+    *band = (w32_u32)w32_windows[index].band;
     return 1;
 }
 W32_M2_API void* w32_RegisterPowerSettingNotification(void* recipient,

@@ -76,7 +76,7 @@ static W32_API void* w32_GetForegroundWindow(void) {
     return w32_GetActiveWindow();
 }
 static W32_API void* w32_GetDesktopWindow(void) {
-    return w32_top_index >= 0 ? w32_hwnd_of(w32_top_index) : (void*)0;
+    return w32_ensure_desktop();
 }
 static W32_API int w32_CharUpperBuffA(char* s, w32_u32 len) {
     for (w32_u32 i = 0; i < len && s[i]; ++i) {
