@@ -107,6 +107,7 @@ PLANS = {
     "seh_test": [("wait", 2.0)],
     "dxgi_d3d11_test": [("wait", 3.0)],
     "tray_window_test": [("wait", 2.0)],
+    "band_site_test": [("wait", 2.0)],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
