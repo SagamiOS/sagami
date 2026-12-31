@@ -118,6 +118,84 @@ static const void* w32_rsrc_bytes(unsigned long type, unsigned long name,
 #define W32_RT_GROUP_CURSOR 12
 #define W32_RT_GROUP_ICON 14
 
+// Built-in UI strings for MUI-only programs (defined below).
+static const char* w32_mui_fallback_string(w32_u32 id);
+
+// Synthesised RT_STRING blocks for MUI-only programs. Explorer
+// reads tray button titles with FindResourceExW(RT_STRING)
+// directly instead of LoadString, so the LoadString fallback
+// never reaches it and tray WM_CREATE fails on the first titled
+// button. When the image has no string block but the block holds
+// a built-in UI string, build the standard block layout (16
+// length-prefixed UTF-16 strings) from our own strings. A small
+// ring keeps earlier blocks alive while later ones are built.
+#define W32_MUI_BLOCKS 8
+#define W32_MUI_BLOCK_BYTES 4096
+static unsigned char w32_mui_block_data[W32_MUI_BLOCKS]
+                                       [W32_MUI_BLOCK_BYTES];
+static w32_u32 w32_mui_block_size[W32_MUI_BLOCKS];
+static int w32_mui_block_next;
+struct W32MuiEntry {
+    w32_u32 slot;
+    w32_u32 size;
+    w32_u32 code_page;
+    w32_u32 reserved;
+};
+static struct W32MuiEntry w32_mui_entries[W32_MUI_BLOCKS];
+static int w32_mui_entry_index(const void* found) {
+    for (int i = 0; i < W32_MUI_BLOCKS; ++i)
+        if (found == (const void*)&w32_mui_entries[i]) return i;
+    return -1;
+}
+static void* w32_mui_string_block(unsigned long name) {
+    if (name >= 0x10000 || name == 0) return (void*)0;
+    w32_u32 base = ((w32_u32)name - 1) * 16;
+    int any = 0;
+    for (w32_u32 i = 0; i < 16; ++i)
+        if (w32_mui_fallback_string(base + i)) any = 1;
+    if (!any) return (void*)0;
+    int slot = w32_mui_block_next;
+    w32_mui_block_next = (w32_mui_block_next + 1) % W32_MUI_BLOCKS;
+    unsigned char* out = w32_mui_block_data[slot];
+    w32_u32 at = 0;
+    for (w32_u32 i = 0; i < 16; ++i) {
+        const char* text = w32_mui_fallback_string(base + i);
+        w32_u32 length = 0;
+        if (text) while (text[length]) ++length;
+        if (at + 2 + length * 2 > W32_MUI_BLOCK_BYTES) length = 0;
+        out[at] = (unsigned char)(length & 0xFF);
+        out[at + 1] = (unsigned char)(length >> 8);
+        at += 2;
+        for (w32_u32 j = 0; j < length; ++j) {
+            out[at] = (unsigned char)text[j];
+            out[at + 1] = 0;
+            at += 2;
+        }
+    }
+    w32_mui_block_size[slot] = at;
+    w32_mui_entries[slot].slot = (w32_u32)slot;
+    w32_mui_entries[slot].size = at;
+    w32_mui_entries[slot].code_page = 1200; // UTF-16LE
+    w32_mui_entries[slot].reserved = 0;
+    print("win32 trace: FindResource RT_STRING block=");
+    print_uint((unsigned int)name);
+    print(" synthesised from built-in UI strings\n");
+    return (void*)&w32_mui_entries[slot];
+}
+static void w32_trace_resource_miss(unsigned long type,
+                                    unsigned long name) {
+    static int shown;
+    if (shown >= 40) return;
+    ++shown;
+    print("win32 trace: FindResource miss type=");
+    if (type < 0x10000) print_uint((unsigned int)type);
+    else print("(named)");
+    print(" name=");
+    if (name < 0x10000) print_uint((unsigned int)name);
+    else print("(named)");
+    print("\n");
+}
+
 static W32_API void* w32_FindResourceW(void* module,
                                        const unsigned short* name,
                                        const unsigned short* type) {
@@ -125,6 +203,12 @@ static W32_API void* w32_FindResourceW(void* module,
     const unsigned char* entry =
         w32_rsrc_data_entry((unsigned long)type, (unsigned long)name, 0);
     if (!entry) {
+        if ((unsigned long)type == W32_RT_STRING) {
+            void* block = w32_mui_string_block((unsigned long)name);
+            if (block) return block;
+        }
+        w32_trace_resource_miss((unsigned long)type,
+                                (unsigned long)name);
         w32_last_error = 1813; // ERROR_RESOURCE_TYPE_NOT_FOUND
         return (void*)0;
     }
@@ -138,6 +222,12 @@ static W32_API void* w32_FindResourceExW(void* module,
     const unsigned char* entry = w32_rsrc_data_entry(
         (unsigned long)type, (unsigned long)name, language);
     if (!entry) {
+        if ((unsigned long)type == W32_RT_STRING) {
+            void* block = w32_mui_string_block((unsigned long)name);
+            if (block) return block;
+        }
+        w32_trace_resource_miss((unsigned long)type,
+                                (unsigned long)name);
         w32_last_error = 1813;
         return (void*)0;
     }
@@ -146,12 +236,16 @@ static W32_API void* w32_FindResourceExW(void* module,
 static W32_API void* w32_LoadResource(void* module, void* found) {
     (void)module;
     if (!found) return (void*)0;
+    int mui = w32_mui_entry_index(found);
+    if (mui >= 0) return w32_mui_block_data[mui];
     w32_u32 data_rva = w32_rsrc_u32((const unsigned char*)found);
     return (unsigned char*)w32_image_base + data_rva;
 }
 static W32_API w32_u32 w32_SizeofResource(void* module, void* found) {
     (void)module;
     if (!found) return 0;
+    int mui = w32_mui_entry_index(found);
+    if (mui >= 0) return w32_mui_block_size[mui];
     return w32_rsrc_u32((const unsigned char*)found + 4);
 }
 static W32_API void* w32_LockResource(void* loaded) { return loaded; }
@@ -191,6 +285,16 @@ static const char* w32_mui_fallback_string(w32_u32 id) {
     case 3001: return "Do you want to save changes to %1?";
     case 3002: return "Save";
     case 3003: return "Don't Save";
+    // Tray button titles (ids measured from the real program's
+    // calls; the wording is this layer's own UI text).
+    case 852: return "Start";
+    case 856: return "Clock";
+    case 900: return "Task View";
+    case 905: return "Touch Keyboard";
+    case 906: return "Touch Keyboard";
+    case 909: return "Pen Workspace";
+    case 910: return "Virtual Touchpad";
+    case 913: return "Control Center";
     default: return (const char*)0;
     }
 }
