@@ -1182,6 +1182,295 @@ static W32_API int w32_ImageList_Draw(void* handle, int index, void* hdc,
     }
     return 1;
 }
+
+// ---- hooks / deferred positioning / message extras -------------------
+// Hooks are registered and can be removed; the input path does not
+// dispatch WH_* callbacks yet, so CallNextHookEx reports the
+// message unhandled (0) rather than pretending a hook ran. That is
+// a documented partial implementation.
+struct W32Hook {
+    int used;
+    int type;
+    void* proc;
+    void* module;
+    w32_u32 thread_id;
+};
+static struct W32Hook w32_hooks[16] __attribute__((used));
+static w32_i64 w32_message_extra_info __attribute__((used));
+static W32_API void* w32_SetWindowsHookExW(int type, void* proc,
+                                           void* module,
+                                           w32_u32 thread_id) {
+    if (!proc) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return (void*)0;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (w32_hooks[i].used) continue;
+        w32_hooks[i].used = 1;
+        w32_hooks[i].type = type;
+        w32_hooks[i].proc = proc;
+        w32_hooks[i].module = module;
+        w32_hooks[i].thread_id = thread_id;
+        return (void*)(unsigned long)(0x484F4F4Bu + (unsigned long)i);
+    }
+    w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+    return (void*)0;
+}
+static W32_API void* w32_SetWindowsHookExA(int type, void* proc,
+                                           void* module,
+                                           w32_u32 thread_id) {
+    return w32_SetWindowsHookExW(type, proc, module, thread_id);
+}
+static W32_API int w32_UnhookWindowsHookEx(void* hook) {
+    unsigned long value = (unsigned long)hook;
+    if (value < 0x484F4F4Bu || value >= 0x484F4F4Bu + 16) {
+        w32_last_error = 1404; // ERROR_INVALID_HOOK_HANDLE
+        return 0;
+    }
+    int i = (int)(value - 0x484F4F4Bu);
+    if (!w32_hooks[i].used) {
+        w32_last_error = 1404;
+        return 0;
+    }
+    w32_hooks[i].used = 0;
+    return 1;
+}
+static W32_API w32_i64 w32_CallNextHookEx(void* hook, int code,
+                                          w32_u64 wparam,
+                                          w32_i64 lparam) {
+    (void)hook; (void)code; (void)wparam; (void)lparam;
+    return 0; // no further hook in the chain ran
+}
+static W32_API w32_i64 w32_SetMessageExtraInfo(w32_i64 info) {
+    w32_i64 previous = w32_message_extra_info;
+    w32_message_extra_info = info;
+    return previous;
+}
+static W32_API w32_i64 w32_GetMessageExtraInfo(void) {
+    return w32_message_extra_info;
+}
+static W32_API int w32_InSendMessage(void) {
+    return 0; // single thread: never inside a sent message here
+}
+// Deferred window positioning: Begin/Defer collect, End applies
+// through the real SetWindowPos path.
+struct W32DeferPos {
+    int used;
+    int count;
+    struct {
+        void* hwnd;
+        void* after;
+        int x, y, w, h;
+        w32_u32 flags;
+    } items[16];
+};
+static struct W32DeferPos w32_defer_positions[4] __attribute__((used));
+static W32_API void* w32_BeginDeferWindowPos(int count) {
+    if (count < 0) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (w32_defer_positions[i].used) continue;
+        w32_defer_positions[i].used = 1;
+        w32_defer_positions[i].count = 0;
+        return (void*)(unsigned long)(0x4445504Fu + (unsigned long)i);
+    }
+    w32_last_error = 8;
+    return (void*)0;
+}
+W32_SHELL_HELPER struct W32DeferPos* w32_defer_of(void* handle) {
+    unsigned long value = (unsigned long)handle;
+    if (value < 0x4445504Fu || value >= 0x4445504Fu + 4)
+        return (struct W32DeferPos*)0;
+    struct W32DeferPos* defer = &w32_defer_positions[value - 0x4445504Fu];
+    return defer->used ? defer : (struct W32DeferPos*)0;
+}
+static W32_API void* w32_DeferWindowPos(void* handle, void* hwnd,
+                                        void* after, int x, int y,
+                                        int w, int h, w32_u32 flags) {
+    struct W32DeferPos* defer = w32_defer_of(handle);
+    if (!defer || !w32_win(w32_index_of(hwnd)) ||
+        defer->count >= 16) {
+        w32_last_error = 87;
+        return (void*)0;
+    }
+    int i = defer->count++;
+    defer->items[i].hwnd = hwnd;
+    defer->items[i].after = after;
+    defer->items[i].x = x;
+    defer->items[i].y = y;
+    defer->items[i].w = w;
+    defer->items[i].h = h;
+    defer->items[i].flags = flags;
+    return handle;
+}
+static W32_API int w32_EndDeferWindowPos(void* handle) {
+    struct W32DeferPos* defer = w32_defer_of(handle);
+    if (!defer) {
+        w32_last_error = 87;
+        return 0;
+    }
+    int ok = 1;
+    for (int i = 0; i < defer->count; ++i) {
+        if (!w32_SetWindowPos(defer->items[i].hwnd,
+                              defer->items[i].after,
+                              defer->items[i].x, defer->items[i].y,
+                              defer->items[i].w, defer->items[i].h,
+                              defer->items[i].flags))
+            ok = 0;
+    }
+    defer->used = 0;
+    defer->count = 0;
+    return ok;
+}
+// GetUpdateRect(hwnd, rect, erase): the whole client area when a
+// paint is pending, empty (FALSE) otherwise.
+static W32_API int w32_GetUpdateRect(void* hwnd, void* rect,
+                                     int erase) {
+    (void)erase;
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win) {
+        w32_last_error = 1400; // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    if (rect) {
+        int* r = (int*)rect;
+        r[0] = 0; r[1] = 0;
+        r[2] = win->needs_paint ? win->w : 0;
+        r[3] = win->needs_paint ? win->h : 0;
+    }
+    return win->needs_paint != 0;
+}
+// GetWindowRgnBox(hwnd, rect): no window regions are set in this
+// runtime, so the box is the window rect and the result is
+// SIMPLEREGION (2) only when a region exists; NULLREGION (1) with
+// an empty rect otherwise -- matching a regionless window.
+static W32_API int w32_GetWindowRgnBox(void* hwnd, void* rect) {
+    struct W32Window* win = w32_win(w32_index_of(hwnd));
+    if (!win) {
+        w32_last_error = 1400;
+        return 0; // ERROR
+    }
+    if (rect) {
+        int* r = (int*)rect;
+        r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0;
+    }
+    return 1; // NULLREGION
+}
+static W32_API int w32_GetClassInfoW(void* instance,
+                                     const unsigned short* name,
+                                     void* info) {
+    // WNDCLASSW and WNDCLASSEXW share the leading layout this
+    // runtime fills; forward to the Ex implementation.
+    return w32_GetClassInfoExW(instance, name, info);
+}
+static W32_API int w32_EnumThreadWindows(w32_u32 thread_id, void* proc,
+                                         w32_i64 lparam) {
+    (void)thread_id; // one thread owns every window here
+    if (!proc) {
+        w32_last_error = 87;
+        return 0;
+    }
+    typedef int (*EnumProc)(void*, w32_i64);
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        if (!w32_windows[i].used || w32_windows[i].parent >= 0)
+            continue;
+        if (!((EnumProc)proc)(w32_hwnd_of(i), lparam)) break;
+    }
+    return 1;
+}
+// SendMessageTimeoutW: delivery is synchronous in this runtime, so
+// the timeout never expires; the result is written when asked.
+static W32_API w32_i64 w32_SendMessageTimeoutW(
+    void* hwnd, w32_u32 message, w32_u64 wparam, w32_i64 lparam,
+    w32_u32 flags, w32_u32 timeout, w32_u64* result) {
+    (void)flags; (void)timeout;
+    if (!w32_win(w32_index_of(hwnd))) {
+        w32_last_error = 1400;
+        return 0;
+    }
+    w32_i64 value = w32_SendMessageA(hwnd, message, wparam, lparam);
+    if (result) *result = (w32_u64)value;
+    return 1;
+}
+static W32_API int w32_SendMessageCallbackW(void* hwnd, w32_u32 message,
+                                            w32_u64 wparam,
+                                            w32_i64 lparam, void* callback,
+                                            w32_u64 data) {
+    if (!w32_win(w32_index_of(hwnd))) {
+        w32_last_error = 1400;
+        return 0;
+    }
+    w32_i64 value = w32_SendMessageA(hwnd, message, wparam, lparam);
+    if (callback) {
+        typedef void (*SendAsyncProc)(void*, w32_u32, w32_u64,
+                                      w32_i64);
+        ((SendAsyncProc)callback)(hwnd, message, data, value);
+    }
+    return 1;
+}
+// SetCoalescableTimer is SetTimer with coalescing tolerance; the
+// timer model here already coalesces to the message pump.
+static W32_API w32_u64 w32_SetCoalescableTimer(void* hwnd, w32_u64 id,
+                                               w32_u32 interval,
+                                               void* proc,
+                                               w32_u32 tolerance) {
+    (void)tolerance;
+    return w32_SetTimer(hwnd, id, interval, proc);
+}
+// GDI extras with real state.
+static W32_API int w32_GdiFlush(void) {
+    w32_present_full();
+    return 1;
+}
+static W32_API w32_u32 w32_GetBkColor(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return 0xFFFFFFFFu; // CLR_INVALID
+    return dc->bk_color;
+}
+struct W32ViewportOrg {
+    int used;
+    int x, y;
+};
+static struct W32ViewportOrg w32_viewport_orgs[W32_MAX_DC]
+    __attribute__((used));
+W32_SHELL_HELPER int w32_dc_slot(void* hdc) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc) return -1;
+    return (int)(dc - w32_dcs);
+}
+static W32_API int w32_SetViewportOrgEx(void* hdc, int x, int y,
+                                        void* previous) {
+    int slot = w32_dc_slot(hdc);
+    if (slot < 0) return 0;
+    if (previous) {
+        int* p = (int*)previous;
+        p[0] = w32_viewport_orgs[slot].x;
+        p[1] = w32_viewport_orgs[slot].y;
+    }
+    w32_viewport_orgs[slot].used = 1;
+    w32_viewport_orgs[slot].x = x;
+    w32_viewport_orgs[slot].y = y;
+    return 1;
+}
+static W32_API int w32_GetViewportOrgEx(void* hdc, void* point) {
+    int slot = w32_dc_slot(hdc);
+    if (slot < 0 || !point) return 0;
+    int* p = (int*)point;
+    p[0] = w32_viewport_orgs[slot].x;
+    p[1] = w32_viewport_orgs[slot].y;
+    return 1;
+}
+static W32_API int w32_OffsetWindowOrgEx(void* hdc, int dx, int dy,
+                                         void* previous) {
+    int slot = w32_dc_slot(hdc);
+    if (slot < 0) return 0;
+    return w32_SetViewportOrgEx(hdc, w32_viewport_orgs[slot].x + dx,
+                                w32_viewport_orgs[slot].y + dy,
+                                previous);
+}
+
 static void w32_explorer_user_reset(void) {
     w32_registered_count = 0;
     for (int i = 0; i < W32_MAX_DC; ++i) w32_dc_rop2[i] = 0;
@@ -1189,4 +1478,12 @@ static void w32_explorer_user_reset(void) {
         w32_image_lists[i].used = 0;
         w32_image_lists[i].count = 0;
     }
+    for (int i = 0; i < 16; ++i) w32_hooks[i].used = 0;
+    for (int i = 0; i < 4; ++i) w32_defer_positions[i].used = 0;
+    for (int i = 0; i < W32_MAX_DC; ++i) {
+        w32_viewport_orgs[i].used = 0;
+        w32_viewport_orgs[i].x = 0;
+        w32_viewport_orgs[i].y = 0;
+    }
+    w32_message_extra_info = 0;
 }
