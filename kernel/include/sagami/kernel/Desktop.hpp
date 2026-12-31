@@ -268,6 +268,8 @@ private:
     int32_t selection_start_x_ = 0;
     int32_t selection_start_y_ = 0;
     char client_title_[64] = "DOOM";
+    uint32_t client_frame_width_ = 0;
+    uint32_t client_frame_height_ = 0;
     // Icon grid cells, native apps in two columns on the left and
     // Python apps along the bottom row, as before dragging existed.
     static constexpr int32_t icon_count = 13;

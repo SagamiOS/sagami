@@ -109,10 +109,9 @@ PLANS = {
     "tray_window_test": [("wait", 2.0)],
     "band_site_test": [("wait", 2.0)],
     # Real Explorer shell: give the tray time to show, then
-    # minimise the terminal so the Win32 frame (taskbar) is
-    # visible in the screenshot.
-    "explorer": [("wait", 6.0), ("click", 770, 65),
-                 ("wait", 1.0), ("shot", "taskbar")],
+    # capture. Clicking the terminal title bar would raise the
+    # terminal over the Win32 frame, so do not click at all.
+    "explorer": [("wait", 7.0), ("shot", "taskbar")],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],

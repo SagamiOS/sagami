@@ -637,23 +637,40 @@ void Desktop::showClientWindow() {
     }
     client_title_[sizeof(client_title_) - 1] = '\0';
     windows_[index].title = client_title_;
-    if (!windows_[index].visible) {
+    DisplayClientFrame frame;
+    const bool have_frame = displayClientFrame(frame) &&
+                            frame.width > 0 && frame.height > 0;
+    const bool frame_resized =
+        have_frame && (frame.width != client_frame_width_ ||
+                       frame.height != client_frame_height_);
+    if (have_frame) {
+        client_frame_width_ = frame.width;
+        client_frame_height_ = frame.height;
+    }
+    if (!windows_[index].visible || frame_resized) {
         // Size the window to the client's frame so GUI programs get
-        // their exact geometry instead of letterboxing.
-        DisplayClientFrame frame;
-        if (displayClientFrame(frame) && frame.width > 0 &&
-            frame.height > 0) {
+        // their exact geometry instead of letterboxing. This also
+        // runs when the frame itself grows (a shell window that
+        // starts small and later spans the screen), and the window
+        // is fitted into the usable desktop area between the top
+        // bar and the taskbar so the frame's bottom edge -- a
+        // taskbar strip, say -- is not hidden under our taskbar.
+        if (have_frame) {
             WindowModel& window = windows_[index];
             window.maximized = false;
             window.snapped = false;
             const bool raw = displayClientRawChrome();
+            const int32_t usable_height =
+                static_cast<int32_t>(screen_height_) - 28 -
+                kTaskbarHeight;
             window.frame.width = clampInt(
                 static_cast<int32_t>(frame.width) + (raw ? 0 : 12), 320,
-                maxInt(320, static_cast<int32_t>(screen_width_) - 16));
+                maxInt(320, static_cast<int32_t>(screen_width_) -
+                                (raw ? 0 : 16)));
             window.frame.height = clampInt(
                 static_cast<int32_t>(frame.height) +
                     (raw ? 0 : kTitlebarHeight + 6 + kStatusBarHeight),
-                240, maxInt(240, static_cast<int32_t>(screen_height_) - 44));
+                240, maxInt(240, usable_height));
             window.frame.x = clampInt(
                 window.frame.x, 0,
                 maxInt(0, static_cast<int32_t>(screen_width_) -
@@ -661,10 +678,12 @@ void Desktop::showClientWindow() {
             window.frame.y = clampInt(
                 window.frame.y, 28,
                 maxInt(28, static_cast<int32_t>(screen_height_) -
-                               window.frame.height));
+                               kTaskbarHeight - window.frame.height));
             window.restore_frame = window.frame;
         }
-        focusWindowByKind(WindowKind::Doom);
+        if (!windows_[index].visible) {
+            focusWindowByKind(WindowKind::Doom);
+        }
         title_changed = true;
     }
     // Called on every submitted frame; only repaint the chrome when
