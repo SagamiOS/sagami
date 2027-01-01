@@ -77,6 +77,30 @@ Status compositeLayers(Surface& destination, const Layer* layers,
         order[j] = key;
     }
 
+    // Structurally opaque cover rects, in Z order. A layer's
+    // pixels under any opaque layer above it never reach the
+    // screen, so they are culled instead of blended.
+    auto opaque_cover = [&](uint32_t above) {
+        const Layer& top = layers[order[above]];
+        if (!top.visible || top.constant_alpha != 255 ||
+            top.color_key_enabled || top.surface == nullptr) {
+            return Rect {};
+        }
+        if (formatHasAlpha(top.surface->format) &&
+            top.use_pixel_alpha) {
+            return Rect {};
+        }
+        Rect rect = intersectRect(
+            {top.x, top.y,
+             static_cast<int32_t>(top.surface->width),
+             static_cast<int32_t>(top.surface->height)},
+            clip_rect);
+        if (top.has_clip) {
+            rect = intersectRect(rect, top.clip);
+        }
+        return rect;
+    };
+
     for (uint32_t n = 0; n < layer_count; ++n) {
         const Layer& layer = layers[order[n]];
         if (!layer.visible || layer.constant_alpha == 0 ||
@@ -96,6 +120,26 @@ Status compositeLayers(Surface& destination, const Layer* layers,
             ++local.layers_skipped;
             continue;
         }
+        // Cover rects from opaque layers above this one.
+        Rect covers[max_layers] {};
+        uint32_t cover_count = 0;
+        for (uint32_t m = n + 1; m < layer_count; ++m) {
+            const Rect cover = opaque_cover(m);
+            if (!rectEmpty(cover)) {
+                covers[cover_count++] = cover;
+            }
+        }
+        auto covered = [&](int32_t dx, int32_t dy) {
+            for (uint32_t i = 0; i < cover_count; ++i) {
+                if (dx >= covers[i].x &&
+                    dx < covers[i].x + covers[i].width &&
+                    dy >= covers[i].y &&
+                    dy < covers[i].y + covers[i].height) {
+                    return true;
+                }
+            }
+            return false;
+        };
         ++local.layers_drawn;
         const int32_t src_x0 = dest_rect.x - layer.x;
         const int32_t src_y0 = dest_rect.y - layer.y;
@@ -103,6 +147,7 @@ Status compositeLayers(Surface& destination, const Layer* layers,
         // Opaque row-copy fast path: same format, source alpha
         // is structurally 255 (X format), no modulation at all.
         const bool row_copy =
+            cover_count == 0 &&
             source.format == destination.format &&
             !formatHasAlpha(source.format) &&
             layer.constant_alpha == 255 && !layer.color_key_enabled;
@@ -127,8 +172,23 @@ Status compositeLayers(Surface& destination, const Layer* layers,
             const int32_t sy = src_y0 + row;
             for (int32_t col = 0; col < dest_rect.width; ++col) {
                 const int32_t dx = dest_rect.x + col;
+                if (covered(dx, dy)) {
+                    ++local.pixels_occluded;
+                    continue;
+                }
                 const uint32_t value =
                     *pixelAddress(source, src_x0 + col, sy);
+                // Unmodulated opaque pixel in the destination
+                // format: raw copy, no unpack/scale/pack.
+                if (layer.constant_alpha == 255 &&
+                    !layer.color_key_enabled &&
+                    layer.use_pixel_alpha &&
+                    source.format == destination.format &&
+                    unpackPixel(value, source.format).a == 255) {
+                    *pixelAddress(destination, dx, dy) = value;
+                    ++local.pixels_copied_opaque;
+                    continue;
+                }
                 const EffectivePixel effective =
                     effectivePixel(layer, value, source.format);
                 if (effective.skip) {
@@ -159,6 +219,7 @@ Status compositeLayers(Surface& destination, const Layer* layers,
         stats->pixels_blended += local.pixels_blended;
         stats->pixels_copied_opaque += local.pixels_copied_opaque;
         stats->pixels_skipped += local.pixels_skipped;
+        stats->pixels_occluded += local.pixels_occluded;
     }
     return Status::Ok;
 }

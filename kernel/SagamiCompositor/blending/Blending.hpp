@@ -42,6 +42,7 @@ struct CompositeStats {
     uint64_t pixels_blended = 0;
     uint64_t pixels_copied_opaque = 0; // opaque fast path
     uint64_t pixels_skipped = 0;       // transparent / colour-keyed
+    uint64_t pixels_occluded = 0;      // under an opaque layer above
 };
 
 static constexpr uint32_t max_layers = 64;
@@ -51,9 +52,11 @@ static constexpr uint32_t max_layers = 64;
 // coordinates, additionally clipped to the destination).
 // Opaque pixels take a direct-copy path, fully transparent
 // layers/pixels are skipped, and a same-format opaque layer
-// copies whole rows. There is no occlusion culling: layers
-// under an opaque layer are still drawn, which costs time but
-// never correctness. The caller's layer array is not mutated.
+// copies whole rows. Occlusion culling: pixels under a
+// structurally opaque layer above (X format, or pixel alpha
+// ignored, at constant alpha 255 with no colour key) are
+// skipped, since that layer overwrites them opaquely later in
+// the same pass. The caller's layer array is not mutated.
 [[nodiscard]] Status compositeLayers(Surface& destination,
                                      const Layer* layers,
                                      uint32_t layer_count, Rect clip,

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <vector>
 
 using namespace sagami::kernel;
@@ -650,6 +651,69 @@ void testBackendAndCompositor() {
 
 } // namespace
 
+void testOcclusionAndBenchmark() {
+    // A translucent layer under a structurally opaque layer:
+    // covered pixels are culled, visible ones still blend.
+    Owned dst(64, 64);
+    clearSurface(dst.surface, {0, 0, 0, 255});
+    Owned under(64, 64);
+    clearSurface(under.surface, {255, 0, 0, 128});
+    Owned over(32, 32, PixelFormat::Xrgb8888);
+    clearSurface(over.surface, {0, 255, 0, 255});
+    Layer layers[2] {};
+    layers[0] = layerOf(under, 0, 0, 0);
+    layers[1] = layerOf(over, 16, 16, 1);
+    CompositeStats stats {};
+    CHECK(compositeLayers(dst.surface, layers, 2,
+                          dst.surface.bounds(), &stats) ==
+          Status::Ok);
+    CHECK(stats.pixels_occluded == 32u * 32u);
+    CHECK(dst.at(20, 20).g == 255 && dst.at(20, 20).r == 0);
+    CHECK(dst.at(4, 4).r > 100);
+
+    // Load measurement: the QEMU scene shape on the host --
+    // opaque backdrop, blurred glass panel, 50% layered panel.
+    Owned backdrop(1024, 768);
+    for (int32_t y = 0; y < 768; ++y) {
+        fillSurfaceRect(backdrop.surface, {0, y, 1024, 1},
+                        {static_cast<uint8_t>(y / 4),
+                         static_cast<uint8_t>(120 + y / 8),
+                         static_cast<uint8_t>(220 - y / 8), 255});
+    }
+    Owned frame(1024, 768);
+    Owned scratch(1024, 768);
+    Owned layered(340, 230);
+    clearSurface(layered.surface, {238, 246, 252, 255});
+    Layer stack[1] {};
+    stack[0] = layerOf(layered, 360, 250, 0);
+    stack[0].constant_alpha = 128;
+    GlassParams glass {};
+    glass.blur_radius = 4;
+    const int iterations = 50;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < iterations; ++i) {
+        clearSurface(frame.surface, {0, 0, 0, 0});
+        Layer back[1] {};
+        back[0] = layerOf(backdrop, 0, 0, 0);
+        (void)compositeLayers(frame.surface, back, 1,
+                        frame.surface.bounds());
+        (void)compositeGlassPanel(frame.surface, frame.surface,
+                            {190, 140, 460, 300}, glass,
+                            scratch.surface);
+        (void)compositeLayers(frame.surface, stack, 1,
+                        frame.surface.bounds());
+    }
+    const auto elapsed = std::chrono::duration_cast<
+        std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start);
+    std::printf("compositor benchmark: 1024x768 backdrop + "
+                "460x300 glass blur + 340x230 layered 50%%: "
+                "%.2f ms/frame over %d frames (host)\n",
+                static_cast<double>(elapsed.count()) /
+                    iterations / 1000.0,
+                iterations);
+}
+
 int main() {
     testFormatsAndColour();
     testSurfaceValidation();
@@ -662,6 +726,7 @@ int main() {
     testShadow();
     testGlass();
     testBackendAndCompositor();
+    testOcclusionAndBenchmark();
     std::printf("compositor host tests: %d checks, %d failures\n",
                 g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
