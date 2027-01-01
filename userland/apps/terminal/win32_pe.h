@@ -56,6 +56,9 @@ static void w32_put_u16(unsigned char* base, int offset, w32_u16 value) {
     base[offset + 1] = (unsigned char)(value >> 8);
 }
 
+// Main-thread TEB bounds, restored when context 0 resumes.
+static unsigned long w32_teb_main_base;
+static unsigned long w32_teb_main_limit;
 static void w32_install_teb(void* image) {
     for (unsigned int i = 0; i < sizeof(w32_teb); ++i) w32_teb[i] = 0;
     for (unsigned int i = 0; i < sizeof(w32_peb); ++i) w32_peb[i] = 0;
@@ -69,6 +72,8 @@ static void w32_install_teb(void* image) {
     w32_put_u64(w32_teb, 0x00, (w32_u64)-1); // SEH chain end
     w32_put_u64(w32_teb, 0x08, stack_base);
     w32_put_u64(w32_teb, 0x10, stack_base - 0x100000ul);
+    w32_teb_main_base = stack_base;
+    w32_teb_main_limit = stack_base - 0x100000ul;
     w32_put_u64(w32_teb, 0x30, (w32_u64)(unsigned long)w32_teb);
     w32_put_u64(w32_teb, 0x40, 1); // ClientId.UniqueProcess
     w32_put_u64(w32_teb, 0x48, 1); // ClientId.UniqueThread
@@ -115,6 +120,22 @@ static void w32_install_teb(void* image) {
     sagami_set_user_gs_base(w32_teb);
 }
 static void w32_remove_teb(void) { sagami_set_user_gs_base((void*)0); }
+static void w32_context_teb_update(w32_u32 tid,
+                                   unsigned long stack_base,
+                                   unsigned long stack_limit) {
+    if (!stack_base) {
+        // Main context: restore its own bounds.
+        if (w32_teb_main_base) {
+            w32_put_u64(w32_teb, 0x08, w32_teb_main_base);
+            w32_put_u64(w32_teb, 0x10, w32_teb_main_limit);
+        }
+        w32_put_u64(w32_teb, 0x48, 1);
+        return;
+    }
+    w32_put_u64(w32_teb, 0x08, stack_base);
+    w32_put_u64(w32_teb, 0x10, stack_limit);
+    w32_put_u64(w32_teb, 0x48, tid ? tid : 1);
+}
 
 // One stub per missing import so the log can name it. Each stub is
 // 16 bytes: mov r10d, index; jmp w32_stub_trampoline. The index
@@ -478,6 +499,7 @@ static void w32_reset_runtime(void) {
     for (int i = 0; i < W32_MAX_MENU_ITEMS; ++i)
         w32_menu_items[i].used = 0;
     w32_menu_close();
+    w32_coop_reset();
     w32_shell_reset();
     w32_explorer_reset();
     w32_explorer_user_reset();
@@ -562,6 +584,11 @@ static int w32_run_pe(const unsigned char* file, int file_size,
     w32_apply_relocations(image, &info, delta);
 
     w32_reset_runtime();
+    // Native MSStyles theme selected with the `theme` shell
+    // command: parse it into the fresh heap before the program
+    // creates windows, so frame/controls/UxTheme draw themed
+    // from the first paint.
+    w32_ms_load_for_run();
     w32_image_base = image;
     w32_image_size = info.size_of_image;
     w32_seh_register_image(image, info.size_of_image,

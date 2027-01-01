@@ -156,3 +156,122 @@ static void command_win32(const char* args) {
         print("\n");
     }
 }
+
+// `theme` shell command: select a real Windows visual style
+// for Win32 programs. The selection is parsed and applied at
+// the start of the next Win32 run (the runtime heap resets
+// per run) and stays selected for later runs in this session.
+//   theme                          show the current selection
+//   theme /disk/themes/aero.theme  select a .theme file
+//   theme /disk/themes/aero/aero.msstyles
+//   theme none                     back to standard drawing
+static void command_theme(const char* args) {
+    args = skip_spaces(args);
+    if (*args == '\0') {
+        if (!w32_ms_pending_theme[0] &&
+            !w32_ms_pending_msstyles[0]) {
+            print("theme: none selected (standard Aero drawing)\n");
+            print("usage: theme <path.theme|path.msstyles>|none\n");
+            return;
+        }
+        print("theme: ");
+        print(w32_ms_pending_theme[0] ? w32_ms_pending_theme
+                                      : w32_ms_pending_msstyles);
+        print("\n");
+        if (w32_ms_pending_msstyles[0]) {
+            print("  msstyles: ");
+            print(w32_ms_pending_msstyles);
+            print("\n");
+        }
+        if (w32_ms_color_style[0]) {
+            print("  color style: ");
+            print(w32_ms_color_style);
+            print("  size: ");
+            print(w32_ms_size_name[0] ? w32_ms_size_name
+                                      : "NormalSize");
+            print("\n");
+        }
+        if (w32_ms_wallpaper[0]) {
+            print("  wallpaper: ");
+            print(w32_ms_wallpaper);
+            print("\n");
+        }
+        print("  applies to the next win32 run\n");
+        return;
+    }
+    if (streq(args, "none") || streq(args, "off")) {
+        w32_ms_pending_theme[0] = '\0';
+        w32_ms_pending_msstyles[0] = '\0';
+        w32_ms_reset_settings();
+        print("theme: cleared (standard Aero drawing)\n");
+        return;
+    }
+    char path[160];
+    resolve_path(args, path, sizeof(path));
+    struct sagami_stat st;
+    if (sagami_stat(path, &st) < 0 || st.size == 0) {
+        print("theme: cannot open ");
+        print(path);
+        print("\n");
+        return;
+    }
+    if (w32_ms_ends_with_ci(path, ".msstyles")) {
+        w32_ms_reset_settings();
+        w32_ms_pending_theme[0] = '\0';
+        w32_copy_str(w32_ms_pending_msstyles,
+                     sizeof(w32_ms_pending_msstyles), path);
+        print("theme: selected ");
+        print(path);
+        print(" (");
+        print_uint(st.size);
+        print(" bytes); applies to the next win32 run\n");
+        return;
+    }
+    if (!w32_ms_ends_with_ci(path, ".theme")) {
+        print("theme: expected a .theme or .msstyles file\n");
+        return;
+    }
+    // Parse now so a bad selection fails here, not inside the
+    // next program. The heap is scratch space until that run.
+    w32_heap_reset();
+    unsigned char* text = (unsigned char*)0;
+    int size = w32_ms_read_file(path, &text);
+    if (size <= 0) {
+        print("theme: cannot read ");
+        print(path);
+        print("\n");
+        return;
+    }
+    w32_ms_reset_settings();
+    char msstyles_value[192];
+    w32_ms_parse_theme_text((char*)text, size, msstyles_value,
+                            sizeof(msstyles_value));
+    char resolved[160];
+    resolved[0] = '\0';
+    if (msstyles_value[0])
+        w32_ms_resolve_sibling(path, msstyles_value, resolved,
+                               sizeof(resolved));
+    if (!resolved[0]) {
+        print("theme: could not resolve the .msstyles named by ");
+        print(path);
+        print(" (");
+        print(msstyles_value[0] ? msstyles_value : "no Path");
+        print(")\n");
+        return;
+    }
+    w32_copy_str(w32_ms_pending_theme,
+                 sizeof(w32_ms_pending_theme), path);
+    w32_copy_str(w32_ms_pending_msstyles,
+                 sizeof(w32_ms_pending_msstyles), resolved);
+    print("theme: selected ");
+    print(path);
+    print("\n  msstyles: ");
+    print(resolved);
+    print("\n");
+    if (w32_ms_wallpaper[0]) {
+        print("  wallpaper: ");
+        print(w32_ms_wallpaper);
+        print("\n");
+    }
+    print("  applies to the next win32 run\n");
+}

@@ -596,6 +596,24 @@ static void w32_composite(int paint_all) {
                 : (w32_u32*)0;
         struct W32Canvas c = w32_frame_canvas();
         for (int i = 0; i < c.width * c.height; ++i) c.pixels[i] = 0;
+        // Loaded theme: desktop background (wallpaper or
+        // colorization shade) behind every window.
+        w32_ms_draw_desktop(&c);
+        if (w32_ms_theme_changed_pending) {
+            // Theme applied at run start: notify existing
+            // top-level windows once they exist, as Windows
+            // broadcasts WM_THEMECHANGED on a theme change.
+            int any = 0;
+            for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+                struct W32Window* win = w32_win(i);
+                if (win && win->parent < 0 && !win->message_only) {
+                    w32_post(i, 0x031A, 0, 0); // WM_THEMECHANGED
+                    w32_invalidate(i);
+                    any = 1;
+                }
+            }
+            if (any) w32_ms_theme_changed_pending = 0;
+        }
         int tops[W32_MAX_WINDOWS];
         int count = w32_sorted_siblings(-1, tops);
         for (int i = 0; i < count; ++i) {
@@ -6199,6 +6217,7 @@ static void w32_fill_msg(struct W32MsgOut* out, const struct W32Msg* m) {
 // is empty, the composite runs here and delivers WM_PAINT to each
 // window's procedure directly.
 static void w32_tp_timers_pump(void); // win32_notepad.h
+static int w32_coop_yield(void);      // win32_kernel.h
 static int w32_pump_once(struct W32MsgOut* out) {
     w32_tp_timers_pump();
     w32_poll_input();
@@ -6255,8 +6274,12 @@ static W32_API int w32_GetMessageA(struct W32MsgOut* msg, void* hwnd,
         if (w32_pump_once(msg)) {
             return msg->message == WM_QUIT ? 0 : 1;
         }
-        sagami_sleep(5);
-        sagami_yield();
+        // No message: this context blocks, so another thread
+        // (the shell's tray/desktop) gets its turn.
+        if (!w32_coop_yield()) {
+            sagami_sleep(5);
+            sagami_yield();
+        }
     }
 }
 static W32_API int w32_GetMessageW(struct W32MsgOut* msg, void* hwnd,
@@ -6309,8 +6332,10 @@ static W32_API int w32_WaitMessage(void) {
     { static int n; if (n++ < 5) print("win32 trace: WaitMessage\n"); }
     struct W32MsgOut msg;
     while (!w32_pump_once(&msg)) {
-        sagami_sleep(5);
-        sagami_yield();
+        if (!w32_coop_yield()) {
+            sagami_sleep(5);
+            sagami_yield();
+        }
     }
     // Re-queue so GetMessage sees it.
     if (msg.message != WM_PAINT && msg.message != WM_QUIT)

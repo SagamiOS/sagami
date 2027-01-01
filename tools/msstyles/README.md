@@ -33,16 +33,19 @@ python3 test_msstyles.py ./msstyles-tool       # synthetic fixture test
 
 Microsoft does not publish the `.msstyles` binary format. The PE
 resource tree, PNG/BMP payloads and `.theme` INI syntax are
-standard and are parsed exactly. The internal layout of `STREAM`
-property records and the class/part/state -> property mapping
-tables are **not** documented, so they are not guessed:
-`STREAM`/`COLOR`/`SIZE`/`MARGINS` payloads are exposed
-structurally (size, int32 words, printable strings) and marked
-`semantics: unknown (undocumented)` in JSON output. Connecting a
-specific class/part/state to its image and margins therefore
-still needs the mapping from a real file's observable data or
-further reverse engineering; the renderer takes image, margins
-and frame explicitly instead of inventing them.
+standard and are parsed exactly. This host tool still exposes
+`STREAM`/`COLOR`/`SIZE`/`MARGINS` payloads structurally (size,
+int32 words, printable strings) and its renderer takes image,
+margins and frame explicitly.
+
+The class/part/state -> property mapping has since been decoded
+from a real file's observable data and is implemented in the
+native engine (`userland/apps/terminal/win32_msstyles.h`, see
+`docs/msstyles-theme.md`): `CMAP` is the class-name table and
+`VARIANT NORMAL` holds 32-byte-headed property records whose
+image properties name the `IMAGE` resource id. That engine is
+what SagamiOS itself draws with; this tool remains the
+inspector and preview renderer.
 
 No Microsoft theme assets are bundled or redistributed. Supply
 your own `.msstyles`/`.theme` files from a licensed Windows

@@ -808,6 +808,10 @@ static void w32_frame_rect(struct W32Canvas* c, int x, int y, int w, int h,
     w32_fill_rect(c, x, y, 1, h, color);
     w32_fill_rect(c, x + w - 1, y, 1, h, color);
 }
+// Native MSStyles theme engine: real .msstyles parts drawn
+// into the same canvas as the standard Aero frame.
+#include "win32_msstyles.h"
+
 // Rounded rect with 4x supersampled corners.
 static int w32_rounded_inside(int px, int py, int w, int h, int radius) {
     int cx = px < radius ? radius : (px >= w - radius ? w - radius - 1 : px);
@@ -1275,6 +1279,21 @@ static void w32_draw_caption_button(struct W32Canvas* c, int index,
                 w32_hover_caption_window == index;
     int pressed = w32_press_caption == which &&
                   w32_press_caption_window == index;
+    // Loaded .msstyles: Window min/max/close parts (15/17/18,
+    // restore 19) with their glyph images. State order in the
+    // 8-frame strip is normal/hot/pressed/disabled, then the
+    // same four for an inactive window. Geometry and hit
+    // testing stay the measured Aero rects either way.
+    if (w32_ms_loaded) {
+        int part = which == 0 ? 15
+                   : which == 2 ? 18
+                   : win->maximized ? 19 : 17;
+        int state = !enabled ? 4 : pressed ? 3 : hover ? 2 : 1;
+        if (index != w32_top_index) state += 4;
+        if (w32_ms_draw_class(c, "Window", part, state, x, y, w,
+                              h))
+            return;
+    }
     w32_u32 border = which == 2 ? w32_rgba(110, 60, 52, 255)
                                 : w32_rgba(106, 125, 150, 255);
     if (!enabled) border = w32_rgba(140, 155, 175, 255);
@@ -1464,6 +1483,42 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
                                    w32_rgba(255, 255, 255, a));
             }
         }
+    }
+    // Loaded .msstyles: colorization tint from the .theme file
+    // over the glass, then the Window caption/frame parts
+    // (caption 1, frame left/right/bottom 7/8/9; frame 0 of
+    // each 2-frame strip is active, frame 1 inactive). The
+    // blurred backdrop still shows through translucent pixels.
+    if (w32_ms_loaded) {
+        if (w32_ms_colorization && w32_ms_transparency) {
+            int a = (int)(w32_ms_colorization >> 24);
+            if (a > 0) {
+                w32_u32 tint = w32_rgba(
+                    (int)((w32_ms_colorization >> 16) & 0xFF),
+                    (int)((w32_ms_colorization >> 8) & 0xFF),
+                    (int)(w32_ms_colorization & 0xFF), a / 2);
+                w32_fill_rect(c, x0, y0, fw, W32_CAPTION, tint);
+                w32_fill_rect(c, x0, y0 + W32_CAPTION, W32_BORDER,
+                              fh - W32_CAPTION, tint);
+                w32_fill_rect(c, x0 + fw - W32_BORDER,
+                              y0 + W32_CAPTION, W32_BORDER,
+                              fh - W32_CAPTION, tint);
+                w32_fill_rect(c, x0, y0 + fh - W32_BORDER, fw,
+                              W32_BORDER, tint);
+            }
+        }
+        int state = active ? 1 : 2;
+        w32_ms_draw_class(c, "Window", 1, state, x0, y0, fw,
+                          W32_CAPTION);
+        w32_ms_draw_class(c, "Window", 7, state, x0,
+                          y0 + W32_CAPTION, W32_BORDER,
+                          fh - W32_CAPTION - W32_BORDER);
+        w32_ms_draw_class(c, "Window", 8, state,
+                          x0 + fw - W32_BORDER, y0 + W32_CAPTION,
+                          W32_BORDER,
+                          fh - W32_CAPTION - W32_BORDER);
+        w32_ms_draw_class(c, "Window", 9, state, x0,
+                          y0 + fh - W32_BORDER, fw, W32_BORDER);
     }
     // Outer border (near-black thin line) + inner highlight.
     // Reference outer edge is light grey, not near-black.
@@ -1838,12 +1893,18 @@ static void w32_draw_menu_bar(struct W32Canvas* c, int index) {
                   w32_rgb(214, 214, 214));
     // Items past the window edge are clipped, not painted over
     // whatever is beside the window.
+    // Clip rects live in canvas (surface) coordinates, so frame
+    // coordinates need the canvas origin added -- otherwise a
+    // window away from the frame origin clips its own controls.
     struct W32Canvas clipped = *c;
-    if (clipped.clip_x0 < x0) clipped.clip_x0 = x0;
-    if (clipped.clip_x1 > x0 + w) clipped.clip_x1 = x0 + w;
-    if (clipped.clip_y0 < y0) clipped.clip_y0 = y0;
-    if (clipped.clip_y1 > y0 + W32_MENUBAR_H)
-        clipped.clip_y1 = y0 + W32_MENUBAR_H;
+    if (clipped.clip_x0 < x0 + c->origin_x)
+        clipped.clip_x0 = x0 + c->origin_x;
+    if (clipped.clip_x1 > x0 + w + c->origin_x)
+        clipped.clip_x1 = x0 + w + c->origin_x;
+    if (clipped.clip_y0 < y0 + c->origin_y)
+        clipped.clip_y0 = y0 + c->origin_y;
+    if (clipped.clip_y1 > y0 + W32_MENUBAR_H + c->origin_y)
+        clipped.clip_y1 = y0 + W32_MENUBAR_H + c->origin_y;
     int count = w32_menu_item_count(menu);
     for (int i = 0; i < count; ++i) {
         int at = w32_menu_item_at(menu, i);
@@ -2098,6 +2159,19 @@ static void w32_draw_button(struct W32Canvas* c, struct W32Window* win,
     int hover = w32_hover_control == index;
     int pressed = w32_press_control == index || win->checked;
     int is_default = (win->style & 0xF) == 1; // BS_DEFPUSHBUTTON
+    // Loaded .msstyles: Button part 1 (BP_PUSHBUTTON), states
+    // normal/hot/pressed/disabled/defaulted.
+    int themed = 0;
+    if (w32_ms_loaded) {
+        int state = !win->enabled ? 4
+                    : pressed    ? 3
+                    : hover      ? 2
+                    : is_default ? 5
+                                 : 1;
+        themed = w32_ms_draw_class(c, "Button", 1, state, x, y, w,
+                                   h);
+    }
+    if (!themed) {
     w32_u32 border = !win->enabled ? w32_rgb(173, 178, 181)
                      : hover       ? w32_rgb(60, 127, 177)
                      : is_default  ? w32_rgb(51, 95, 140)
@@ -2126,6 +2200,7 @@ static void w32_draw_button(struct W32Canvas* c, struct W32Window* win,
         w32_rounded_border(c, x + 1, y + 1, w - 2, h - 2, 3,
                            w32_rgba(120, 190, 240, 160));
     }
+    }
     const char* label = win->title[0] ? win->title : win->text;
     int tw = w32_text_width_scaled(label, -1, 15);
     int tx = x + (w - tw) / 2 + (pressed ? 1 : 0);
@@ -2152,7 +2227,18 @@ static void w32_draw_checkbox(struct W32Canvas* c, struct W32Window* win,
                               int x, int y, int radio) {
     int box = 13;
     int by = y + (win->h - box) / 2;
-    if (radio) {
+    // Loaded .msstyles: Button part 2 (radio) / 3 (checkbox);
+    // unchecked states 1-4, checked 5-8.
+    int themed = 0;
+    if (w32_ms_loaded) {
+        int state = (win->checked ? 5 : 1) +
+                    (win->enabled ? 0 : 3);
+        themed = w32_ms_draw_class(c, "Button", radio ? 2 : 3,
+                                   state, x, by, box, box);
+    }
+    if (themed) {
+        // fall through to the label
+    } else if (radio) {
         w32_ellipse(c, x, by, box, box, w32_rgb(255, 255, 255),
                     w32_rgb(112, 112, 112), 1);
         if (win->checked)
@@ -2225,9 +2311,20 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
     }
     case W32_CTRL_EDIT: {
         w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(255, 255, 255));
-        w32_frame_rect(c, x, y, win->w, win->h,
-                       w32_focus_index == index ? w32_rgb(51, 95, 140)
-                                                : w32_rgb(171, 173, 179));
+        // Loaded .msstyles: Edit part 1 frame (focused state 5,
+        // disabled 4, normal 1) over the white interior.
+        int themed = 0;
+        if (w32_ms_loaded) {
+            int state = !win->enabled ? 4
+                        : w32_focus_index == index ? 5 : 1;
+            themed = w32_ms_draw_class(c, "Edit", 1, state, x, y,
+                                       win->w, win->h);
+        }
+        if (!themed)
+            w32_frame_rect(c, x, y, win->w, win->h,
+                           w32_focus_index == index
+                               ? w32_rgb(51, 95, 140)
+                               : w32_rgb(171, 173, 179));
         const char* shown = win->text;
         char masked[128];
         if (win->style & 0x0020u) { // ES_PASSWORD
@@ -2265,12 +2362,14 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
         // Clip text to the control interior so a large font or a
         // long line never paints over the frame or neighbours.
         struct W32Canvas inner = *c;
-        if (inner.clip_x0 < x + 1) inner.clip_x0 = x + 1;
-        if (inner.clip_y0 < y + 1) inner.clip_y0 = y + 1;
-        if (inner.clip_x1 > x + win->w - 1)
-            inner.clip_x1 = x + win->w - 1;
-        if (inner.clip_y1 > y + win->h - 1)
-            inner.clip_y1 = y + win->h - 1;
+        if (inner.clip_x0 < x + 1 + c->origin_x)
+            inner.clip_x0 = x + 1 + c->origin_x;
+        if (inner.clip_y0 < y + 1 + c->origin_y)
+            inner.clip_y0 = y + 1 + c->origin_y;
+        if (inner.clip_x1 > x + win->w - 1 + c->origin_x)
+            inner.clip_x1 = x + win->w - 1 + c->origin_x;
+        if (inner.clip_y1 > y + win->h - 1 + c->origin_y)
+            inner.clip_y1 = y + win->h - 1 + c->origin_y;
         if (win->style & 0x0004u) { // ES_MULTILINE: draw lines
             int ly = y + 3;
             const char* p = shown;
@@ -2705,12 +2804,19 @@ static void w32_render_background_for(int index) {
     int ox, oy, cw, ch;
     w32_client_origin_for(top, &ox, &oy);
     w32_client_size(top, &cw, &ch);
-    // Class background brush.
+    // Class background brush. A registered class with a NULL
+    // background brush is not erased by Windows: the surface
+    // stays transparent so composition (Aero glass behind the
+    // taskbar, for example) shows through the theme part's
+    // alpha. Filling white here made Explorer's themed taskbar
+    // band render as a white strip.
     w32_u32 bg = w32_colorref(w32_sys_color(5));
+    int erase_background = 1;
     for (int i = 0; i < W32_MAX_CLASSES; ++i) {
         if (w32_classes[i].used &&
             w32_streq_ci(w32_classes[i].name, top->class_name)) {
             w32_u64 brush = w32_classes[i].bg_brush;
+            if (brush == 0) erase_background = 0;
             if (brush >= 1 && brush <= 31) {
                 bg = w32_colorref(w32_sys_color((int)brush - 1));
             }
@@ -2721,7 +2827,8 @@ static void w32_render_background_for(int index) {
         // No frame: the class background covers the whole window
         // (the program's WM_PAINT draws over it), with the
         // one-pixel border its style asked for, if any.
-        w32_fill_rect(&c, top->x, top->y, top->w, top->h, bg);
+        if (erase_background)
+            w32_fill_rect(&c, top->x, top->y, top->w, top->h, bg);
         int left, top_inset, right, bottom;
         w32_frame_insets(top, &left, &top_inset, &right, &bottom);
         if (left || top_inset || right || bottom)
@@ -2729,7 +2836,7 @@ static void w32_render_background_for(int index) {
                            w32_rgba(120, 130, 145, 255));
         return;
     }
-    w32_fill_rect(&c, ox, oy, cw, ch, bg);
+    if (erase_background) w32_fill_rect(&c, ox, oy, cw, ch, bg);
     // Client edge.
     w32_frame_rect(&c, ox - 1, oy - 1, cw + 2, ch + 2,
                    w32_rgba(140, 165, 190, 220));
@@ -2769,10 +2876,14 @@ static void w32_render_controls_for(int index) {
     int cw, ch;
     w32_client_size(top, &cw, &ch);
     struct W32Canvas client = c;
-    if (client.clip_x0 < ox) client.clip_x0 = ox;
-    if (client.clip_y0 < oy) client.clip_y0 = oy;
-    if (client.clip_x1 > ox + cw) client.clip_x1 = ox + cw;
-    if (client.clip_y1 > oy + ch) client.clip_y1 = oy + ch;
+    if (client.clip_x0 < ox + c.origin_x)
+        client.clip_x0 = ox + c.origin_x;
+    if (client.clip_y0 < oy + c.origin_y)
+        client.clip_y0 = oy + c.origin_y;
+    if (client.clip_x1 > ox + cw + c.origin_x)
+        client.clip_x1 = ox + cw + c.origin_x;
+    if (client.clip_y1 > oy + ch + c.origin_y)
+        client.clip_y1 = oy + ch + c.origin_y;
     w32_render_children(&client, index, ox, oy);
     w32_draw_menu_bar(&c, index);
     // Application caret (CreateCaret/ShowCaret), in the client
@@ -2841,21 +2952,44 @@ static void w32_draw_taskbar(void) {
     int top = w32_taskbar_top();
     int fw = (int)w32_frame.width;
     // Win7 taskbar glass: dark blue-grey with a light top edge.
-    w32_gradient_v(&c, 0, top, fw, W32_TASKBAR_H,
-                   w32_rgba(74, 96, 122, 255), w32_rgba(38, 54, 76, 255));
-    w32_fill_rect(&c, 0, top, fw, 1, w32_rgba(190, 210, 232, 255));
+    // With a loaded .msstyles the TaskBar background part (1)
+    // and TaskBand2 button part (6) draw instead; Explorer's
+    // own taskbar gets the same parts through DrawThemeBackground.
+    int themed_bar = 0;
+    if (w32_ms_loaded) {
+        w32_gradient_v(&c, 0, top, fw, W32_TASKBAR_H,
+                       w32_rgba(74, 96, 122, 255),
+                       w32_rgba(38, 54, 76, 255));
+        themed_bar = w32_ms_draw_class(&c, "TaskBar", 1, 1, 0,
+                                       top, fw, W32_TASKBAR_H);
+    }
+    if (!themed_bar) {
+        w32_gradient_v(&c, 0, top, fw, W32_TASKBAR_H,
+                       w32_rgba(74, 96, 122, 255),
+                       w32_rgba(38, 54, 76, 255));
+        w32_fill_rect(&c, 0, top, fw, 1,
+                      w32_rgba(190, 210, 232, 255));
+    }
     for (int i = 0; i < count; ++i) {
         struct W32Window* win = w32_win(list[i]);
         int x, y, w, h;
         w32_taskbar_button_rect(i, count, &x, &y, &w, &h);
         int hover = w32_hover_taskbar == list[i];
         int pressed = w32_press_taskbar == list[i];
-        w32_rounded_fill(&c, x, y, w, h, 4,
-                         pressed ? w32_rgba(30, 44, 64, 255)
-                         : hover ? w32_rgba(110, 140, 175, 255)
-                                 : w32_rgba(86, 112, 144, 255));
-        w32_rounded_border(&c, x, y, w, h, 4,
-                           w32_rgba(20, 32, 48, 255));
+        int themed_btn = 0;
+        if (w32_ms_loaded) {
+            int state = pressed ? 3 : hover ? 2 : 1;
+            themed_btn = w32_ms_draw_class(&c, "TaskBand2", 6,
+                                           state, x, y, w, h);
+        }
+        if (!themed_btn) {
+            w32_rounded_fill(&c, x, y, w, h, 4,
+                             pressed ? w32_rgba(30, 44, 64, 255)
+                             : hover ? w32_rgba(110, 140, 175, 255)
+                                     : w32_rgba(86, 112, 144, 255));
+            w32_rounded_border(&c, x, y, w, h, 4,
+                               w32_rgba(20, 32, 48, 255));
+        }
         int len = w32_strlen(win->title);
         while (len > 0 &&
                w32_text_width_scaled(win->title, len, 15) > w - 16) {

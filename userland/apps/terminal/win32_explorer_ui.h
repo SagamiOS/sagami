@@ -5,8 +5,10 @@
 // Same rule as the other explorer batches: real behaviour within
 // the model, or the Windows error code, never a fake success.
 // Known model limits are noted at each function (single 96-DPI
-// display, no compositor alpha/thumbnail surface, flat theme
-// rendering instead of .msstyles bitmaps).
+// display, no compositor alpha/thumbnail surface). UxTheme
+// draws real .msstyles parts when a theme is loaded (the
+// `theme` shell command); without one it falls back to the
+// flat Aero palette, part by part.
 
 #define W32_E_INVALIDARG ((w32_hresult)0x80070057u)
 #define W32_E_OUTOFMEMORY ((w32_hresult)0x8007000Eu)
@@ -1960,13 +1962,15 @@ static W32_API w32_u32 w32_GetOutlineTextMetricsW(
 }
 
 // ---- UxTheme ---------------------------------------------------------
-// Flat rendering in the runtime's Aero palette instead of
-// .msstyles bitmaps: parts fill/frame with the same colours the
-// built-in controls use, text uses the theme text colour.
+// With a loaded .msstyles (win32_msstyles.h) parts draw their
+// real theme images and properties answer from the records;
+// parts the theme does not define fall back to flat rendering
+// in the runtime's Aero palette.
 #define W32_MAX_THEMES 128 // shell keeps many themes open
 struct W32Theme {
     int used;
     char class_name[64];
+    int class_id; // CMAP index in the loaded theme, or -1
 };
 static struct W32Theme w32_themes[W32_MAX_THEMES];
 static struct W32Theme* w32_ui_theme_of(void* handle) {
@@ -1989,6 +1993,7 @@ static void* w32_ui_open_theme(const unsigned short* class_list) {
         w32_themes[i].used = 1;
         w32_copy_str(w32_themes[i].class_name,
                      sizeof(w32_themes[i].class_name), narrow);
+        w32_themes[i].class_id = w32_ms_class_id(narrow);
         return (void*)(unsigned long)(0x30001 + i);
     }
     w32_last_error = 8;
@@ -2047,10 +2052,23 @@ static W32_API w32_hresult w32_GetCurrentThemeName(
     unsigned short* theme_file, int theme_chars,
     unsigned short* color, int color_chars, unsigned short* size,
     int size_chars) {
-    (void)theme_file; (void)theme_chars; (void)color;
-    (void)color_chars; (void)size; (void)size_chars;
-    // There is no .msstyles file behind the flat rendering.
-    return W32_E_NOTIMPL;
+    if (!w32_ms_loaded) {
+        // No .msstyles file behind the flat rendering.
+        return W32_E_NOTIMPL;
+    }
+    if (theme_file && theme_chars > 0)
+        w32_copy_to_wstr(theme_file, theme_chars,
+                         w32_ms_msstyles_path);
+    if (color && color_chars > 0)
+        w32_copy_to_wstr(color, color_chars,
+                         w32_ms_color_style[0]
+                             ? w32_ms_color_style
+                             : "NormalColor");
+    if (size && size_chars > 0)
+        w32_copy_to_wstr(size, size_chars,
+                         w32_ms_size_name[0] ? w32_ms_size_name
+                                             : "NormalSize");
+    return W32_S_OK;
 }
 static int w32_ui_theme_is(const struct W32Theme* theme,
                            const char* class_name) {
@@ -2066,6 +2084,10 @@ static int w32_ui_theme_is(const struct W32Theme* theme,
 }
 static w32_u32 w32_ui_theme_fill_color(const struct W32Theme* theme,
                                        int part, int state) {
+    int value;
+    if (w32_ms_get_property(theme->class_id, part, state, 3802,
+                            &value))
+        return (w32_u32)value; // TMT_FILLCOLOR from the theme
     (void)part;
     if (w32_ui_theme_is(theme, "Edit") ||
         w32_ui_theme_is(theme, "ListView") ||
@@ -2086,6 +2108,10 @@ static w32_u32 w32_ui_theme_fill_color(const struct W32Theme* theme,
 }
 static w32_u32 w32_ui_theme_text_color(const struct W32Theme* theme,
                                        int part, int state) {
+    int value;
+    if (w32_ms_get_property(theme->class_id, part, state, 3803,
+                            &value))
+        return (w32_u32)value; // TMT_TEXTCOLOR from the theme
     (void)part;
     if (state == 4) return w32_sys_color(17); // COLOR_GRAYTEXT
     if (w32_ui_theme_is(theme, "Window"))
@@ -2106,6 +2132,13 @@ static W32_API w32_hresult w32_GetThemeColor(void* theme, int part,
                                              w32_u32* color) {
     struct W32Theme* t = w32_ui_theme_of(theme);
     if (!t || !color) return W32_E_INVALIDARG;
+    int record_value;
+    if (property >= 3801 && property <= 3821 &&
+        w32_ms_get_property(t->class_id, part, state, property,
+                            &record_value)) {
+        *color = (w32_u32)record_value;
+        return W32_S_OK;
+    }
     switch (property) {
     case 3801: *color = 0x00A0A0A0; return W32_S_OK; // BORDERCOLOR
     case 3802: // FILLCOLOR
@@ -2131,8 +2164,11 @@ static W32_API w32_hresult w32_GetThemeColor(void* theme, int part,
 static W32_API w32_hresult w32_GetThemeInt(void* theme, int part,
                                            int state, int property,
                                            int* value) {
-    (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !value) return W32_E_INVALIDARG;
+    if (w32_ms_get_property(t->class_id, part, state, property,
+                            value))
+        return W32_S_OK;
     switch (property) {
     case 2401: *value = 1; return W32_S_OK;   // TMT_IMAGECOUNT
     case 2402: *value = 255; return W32_S_OK; // TMT_ALPHALEVEL
@@ -2144,8 +2180,13 @@ static W32_API w32_hresult w32_GetThemeInt(void* theme, int part,
 static W32_API w32_hresult w32_GetThemeBool(void* theme, int part,
                                             int state, int property,
                                             int* value) {
-    (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !value) return W32_E_INVALIDARG;
+    if (w32_ms_get_property(t->class_id, part, state, property,
+                            value)) {
+        *value = *value != 0;
+        return W32_S_OK;
+    }
     switch (property) {
     case 2204: *value = 1; return W32_S_OK; // TMT_COMPOSITED
     case 2201: case 2202: case 2203: case 2205: case 2206: case 2207:
@@ -2160,8 +2201,11 @@ static W32_API w32_hresult w32_GetThemeBool(void* theme, int part,
 static W32_API w32_hresult w32_GetThemeEnumValue(void* theme, int part,
                                                  int state, int property,
                                                  int* value) {
-    (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !value) return W32_E_INVALIDARG;
+    if (w32_ms_get_property(t->class_id, part, state, property,
+                            value))
+        return W32_S_OK;
     switch (property) {
     case 4001: *value = 1; return W32_S_OK; // TMT_BGTYPE: BT_BORDERFILL
     case 4002: *value = 0; return W32_S_OK; // TMT_BORDERTYPE
@@ -2185,8 +2229,18 @@ struct W32Margins {
 static W32_API w32_hresult w32_GetThemeMargins(
     void* theme, void* hdc, int part, int state, int property,
     const struct W32Rect* rect, struct W32Margins* margins) {
-    (void)hdc; (void)part; (void)state; (void)rect;
-    if (!w32_ui_theme_of(theme) || !margins) return W32_E_INVALIDARG;
+    (void)hdc; (void)rect;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !margins) return W32_E_INVALIDARG;
+    struct W32MsMargins ms_margins;
+    if (w32_ms_get_margins(t->class_id, part, state, property,
+                           &ms_margins)) {
+        margins->left_width = ms_margins.left;
+        margins->right_width = ms_margins.right;
+        margins->top_height = ms_margins.top;
+        margins->bottom_height = ms_margins.bottom;
+        return W32_S_OK;
+    }
     switch (property) {
     case 3601: case 3602: case 3603: // sizing/content/caption
         margins->left_width = 2;
@@ -2201,8 +2255,12 @@ static W32_API w32_hresult w32_GetThemeMargins(
 static W32_API w32_hresult w32_GetThemeMetric(void* theme, void* hdc,
                                               int part, int state,
                                               int property, int* value) {
-    (void)hdc; (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
+    (void)hdc;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !value) return W32_E_INVALIDARG;
+    if (w32_ms_get_property(t->class_id, part, state, property,
+                            value))
+        return W32_S_OK;
     switch (property) {
     case 2416: *value = 16; return W32_S_OK; // TMT_WIDTH
     case 2417: *value = 16; return W32_S_OK; // TMT_HEIGHT
@@ -2216,9 +2274,12 @@ static W32_API w32_hresult w32_GetThemeMetric(void* theme, void* hdc,
 static W32_API w32_hresult w32_GetThemePartSize(
     void* theme, void* hdc, int part, int state,
     const struct W32Rect* rect, int size_type, struct W32Size* size) {
-    (void)hdc; (void)part; (void)state; (void)rect; (void)size_type;
+    (void)hdc; (void)rect; (void)size_type;
     struct W32Theme* t = w32_ui_theme_of(theme);
     if (!t || !size) return W32_E_INVALIDARG;
+    if (w32_ms_part_size(t->class_id, part, state, &size->cx,
+                         &size->cy))
+        return W32_S_OK; // true frame size from the theme
     if (w32_ui_theme_is(t, "ScrollBar")) {
         size->cx = 17;
         size->cy = 17;
@@ -2252,18 +2313,26 @@ static W32_API w32_hresult w32_GetThemeFont(void* theme, void* hdc,
     font->height = -15;
     font->weight = 400;
     font->charset = 1; // DEFAULT_CHARSET
-    w32_copy_to_wstr(font->face_name, 32, "System");
+    w32_copy_to_wstr(font->face_name, 32,
+                     w32_ms_font_name[0] ? w32_ms_font_name
+                                         : "System");
     return W32_S_OK;
 }
 static W32_API int w32_IsThemePartDefined(void* theme, int part,
                                           int state) {
-    (void)part; (void)state;
-    return w32_ui_theme_of(theme) != (struct W32Theme*)0;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t) return 0;
+    if (w32_ms_loaded && t->class_id >= 0)
+        return w32_ms_part_defined(t->class_id, part, state);
+    return 1; // flat fallback defines every part it is asked for
 }
 static W32_API int w32_IsThemeBackgroundPartiallyTransparent(
     void* theme, int part, int state) {
-    (void)part; (void)state;
-    return w32_ui_theme_of(theme) ? 0 : 0; // flat fills are opaque
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t) return 0;
+    if (w32_ms_loaded)
+        return w32_ms_part_transparent(t->class_id, part, state);
+    return 0; // flat fills are opaque
 }
 static W32_API w32_hresult w32_DrawThemeBackground(
     void* theme, void* hdc, int part, int state,
@@ -2319,7 +2388,13 @@ static W32_API w32_hresult w32_DrawThemeBackground(
         W32_PAINT_TRACE("DrawThemeClip", clip->left, clip->top,
                         clip->right - clip->left,
                         clip->bottom - clip->top, 0);
-    if (w32_ui_theme_is(t, "TaskbarPearl")) {
+    if (w32_ms_loaded &&
+        w32_ms_draw_part(&c, t->class_id, part, state, rect->left,
+                         rect->top, w, h, 0)) {
+        // Real .msstyles part (Explorer taskbar/start parts
+        // included). Undefined parts fall through to the flat
+        // drawing below.
+    } else if (w32_ui_theme_is(t, "TaskbarPearl")) {
         // The Start pearl: a four-pane window glyph on a
         // transparent ground (the taskbar shows through), white
         // at rest and brighter on the accent when hot/pressed.
@@ -2386,27 +2461,33 @@ static W32_API w32_hresult w32_DrawThemeBackgroundEx(
 static W32_API w32_hresult w32_GetThemeBackgroundContentRect(
     void* theme, void* hdc, int part, int state,
     const struct W32Rect* rect, struct W32Rect* content) {
-    (void)hdc; (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !rect || !content)
-        return W32_E_INVALIDARG;
+    (void)hdc;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !rect || !content) return W32_E_INVALIDARG;
+    struct W32MsMargins m;
+    int have = w32_ms_get_margins(t->class_id, part, state, 3602,
+                                  &m); // TMT_CONTENTMARGINS
     *content = *rect;
-    content->left += 2;
-    content->top += 2;
-    content->right -= 2;
-    content->bottom -= 2;
+    content->left += have ? m.left : 2;
+    content->top += have ? m.top : 2;
+    content->right -= have ? m.right : 2;
+    content->bottom -= have ? m.bottom : 2;
     return W32_S_OK;
 }
 static W32_API w32_hresult w32_GetThemeBackgroundExtent(
     void* theme, void* hdc, int part, int state,
     const struct W32Rect* content, struct W32Rect* extent) {
-    (void)hdc; (void)part; (void)state;
-    if (!w32_ui_theme_of(theme) || !content || !extent)
-        return W32_E_INVALIDARG;
+    (void)hdc;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !content || !extent) return W32_E_INVALIDARG;
+    struct W32MsMargins m;
+    int have = w32_ms_get_margins(t->class_id, part, state, 3602,
+                                  &m);
     *extent = *content;
-    extent->left -= 2;
-    extent->top -= 2;
-    extent->right += 2;
-    extent->bottom += 2;
+    extent->left -= have ? m.left : 2;
+    extent->top -= have ? m.top : 2;
+    extent->right += have ? m.right : 2;
+    extent->bottom += have ? m.bottom : 2;
     return W32_S_OK;
 }
 static W32_API w32_hresult w32_DrawThemeEdge(
@@ -2609,7 +2690,7 @@ static W32_API w32_hresult w32_GetThemeTransitionDuration(
     int property, w32_u32* duration) {
     (void)part; (void)state_from; (void)state_to; (void)property;
     if (!w32_ui_theme_of(theme) || !duration) return W32_E_INVALIDARG;
-    *duration = 0; // flat rendering: state changes are instant
+    *duration = 0; // state changes are instant in this runtime
     return W32_S_OK;
 }
 
@@ -2629,11 +2710,37 @@ static W32_API w32_hresult w32_GetThemeBitmap(void* theme, int part,
                                               int state, int property,
                                               w32_u32 flags,
                                               void** bitmap) {
-    (void)part; (void)state; (void)property; (void)flags;
-    if (!w32_ui_theme_of(theme) || !bitmap) return W32_E_INVALIDARG;
+    (void)flags;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !bitmap) return W32_E_INVALIDARG;
     *bitmap = (void*)0;
-    // No .msstyles image files behind the flat rendering.
-    return W32_E_PROP_ID_UNSUPPORTED;
+    // Real part bitmap from the loaded theme, one state frame.
+    int image_id = 0;
+    int prop = property == 3002 ? 3002 : 3001;
+    if (!w32_ms_get_property(t->class_id, part, state, prop,
+                             &image_id))
+        return W32_E_PROP_ID_UNSUPPORTED;
+    struct W32MsImage* img = w32_ms_image(image_id);
+    if (!img) return W32_E_PROP_ID_UNSUPPORTED;
+    int count = 1;
+    w32_ms_get_property(t->class_id, part, state, 2401, &count);
+    int fw, fh, vertical;
+    count = w32_ms_frame_size(img, count, &fw, &fh, &vertical);
+    int frame = state > 0 ? state - 1 : 0;
+    if (frame >= count) frame = count - 1;
+    void* bmp = w32_CreateBitmap(fw, fh, 1, 32, (const void*)0);
+    if (!bmp) return W32_E_OUTOFMEMORY;
+    int index = w32_gdi_index(bmp, W32_GDI_BITMAP);
+    if (index >= 0 && w32_gdi[index].pixels) {
+        int x0 = vertical ? 0 : frame * fw;
+        int y0 = vertical ? frame * fh : 0;
+        for (int j = 0; j < fh; ++j)
+            for (int i = 0; i < fw; ++i)
+                w32_gdi[index].pixels[j * fw + i] =
+                    img->pixels[(y0 + j) * img->width + x0 + i];
+    }
+    *bitmap = bmp;
+    return W32_S_OK;
 }
 static W32_API w32_hresult w32_GetThemeString(void* theme, int part,
                                               int state, int property,
@@ -2998,8 +3105,12 @@ static W32_API w32_hresult w32_DwmExtendFrameIntoClientArea(
 static W32_API w32_hresult w32_DwmGetColorizationColor(
     w32_u32* color, int* opaque_blend) {
     if (!color) return W32_E_INVALIDARG;
-    *color = 0xFF3D6E9Eu; // the frame's Aero blue, ARGB
-    if (opaque_blend) *opaque_blend = 0;
+    // .theme ColorizationColor when a theme is loaded, else
+    // the frame's Aero blue (ARGB either way).
+    *color = w32_ms_colorization ? w32_ms_colorization
+                                 : 0xFF3D6E9Eu;
+    if (opaque_blend)
+        *opaque_blend = w32_ms_transparency ? 0 : 1;
     return W32_S_OK;
 }
 static W32_API w32_hresult w32_DwmRegisterThumbnail(void* destination,

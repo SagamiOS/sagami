@@ -1,0 +1,16 @@
+LIBRARY uxtheme
+EXPORTS
+    OpenThemeData
+    CloseThemeData
+    DrawThemeBackground
+    DrawThemeText
+    GetThemeColor
+    GetThemeMargins
+    GetThemePartSize
+    GetThemeInt
+    GetThemeEnumValue
+    GetCurrentThemeName
+    IsThemeActive
+    IsThemePartDefined
+    IsThemeBackgroundPartiallyTransparent
+    SetWindowTheme
