@@ -5340,6 +5340,50 @@ W32_SHELL_HELPER void w32_reg_seed(void) {
                         "C:\\Users\\Public\\Documents");
         w32_reg_seed_sz(common, "Common AppData", "C:\\ProgramData");
     }
+    // User locale formats (ja-JP, matching GetLocaleInfo): the
+    // tray clock sizes itself from sShortTime; without these the
+    // format strings read back empty and the clock stays 0 wide.
+    int intl = w32_reg_ensure_path(hkcu, "Control Panel\\International");
+    if (intl >= 0) {
+        w32_reg_seed_sz(intl, "Locale", "00000411");
+        w32_reg_seed_sz(intl, "LocaleName", "ja-JP");
+        w32_reg_seed_sz(intl, "sLanguage", "JPN");
+        w32_reg_seed_sz(intl, "sCountry", "Japan");
+        w32_reg_seed_sz(intl, "iTime", "1");
+        w32_reg_seed_sz(intl, "iDate", "2");
+        w32_reg_seed_sz(intl, "iFirstDayOfWeek", "6");
+        w32_reg_seed_sz(intl, "s1159", "AM");
+        w32_reg_seed_sz(intl, "s2359", "PM");
+        w32_reg_seed_sz(intl, "sShortTime", "H:mm");
+        w32_reg_seed_sz(intl, "sTimeFormat", "H:mm:ss");
+        w32_reg_seed_sz(intl, "sShortDate", "yyyy/MM/dd");
+        w32_reg_seed_sz(intl, "sLongDate", "yyyy/MM/dd");
+        w32_reg_seed_sz(intl, "sDate", "/");
+        w32_reg_seed_sz(intl, "sTime", ":");
+    }
+    // Explorer shell defaults: clock shown, taskbar buttons
+    // combined with labels off (icons only is the Win10 default
+    // grouping), search box shown.
+    int advanced = w32_reg_ensure_path(
+        hkcu,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+        "Advanced");
+    if (advanced >= 0) {
+        w32_u32 zero = 0, one = 1, two = 2;
+        w32_reg_set_value_raw(advanced, "HideClock", 4, &zero, 4);
+        w32_reg_set_value_raw(advanced, "TaskbarGlomLevel", 4, &zero, 4);
+        w32_reg_set_value_raw(advanced, "TaskbarSizeMove", 4, &one, 4);
+        w32_reg_set_value_raw(advanced, "ShowTaskViewButton", 4, &one, 4);
+        w32_reg_set_value_raw(advanced, "TaskbarAnimations", 4, &one, 4);
+        (void)two;
+    }
+    int search = w32_reg_ensure_path(
+        hkcu,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Search");
+    if (search >= 0) {
+        w32_u32 two = 2; // 2 = search box (0 hidden, 1 icon)
+        w32_reg_set_value_raw(search, "SearchboxTaskbarMode", 4, &two, 4);
+    }
     // No file associations are seeded: there is no associated
     // program to honour them yet, and a fake association would make
     // ShellExecute look more capable than it is.
@@ -5500,6 +5544,9 @@ W32_SHELL_API int w32_RegQueryValueExW(void* key,
     name[0] = '\0';
     if (value_name) w32_copy_wstr(name, sizeof(name), value_name);
     struct W32RegValue* value = w32_reg_find_value(index, name);
+    { static int n; if (n++ < 120) {
+        print("win32 trace: RegQueryValue name="); print(name);
+        print(value ? " found\n" : " missing\n"); } }
     if (!value) return 2;
     if (type) *type = value->type;
     if (!data) {
@@ -6937,6 +6984,31 @@ W32_SHELL_API int w32_SetShellWindow(void* hwnd) {
     w32_trace_int(index + 1);
     print("\n");
     return 1;
+}
+static W32_API w32_u32 w32_RegisterWindowMessageA(const char* name);
+// Post an HSHELL_* notification to every registered shell-hook
+// window, as the SHELLHOOK registered message with the subject
+// window in lParam. This is what lets a taskbar learn about
+// windows being created, activated, retitled and destroyed;
+// registration alone (the previous state) delivered nothing.
+static void w32_shell_hook_notify(int code, int index) {
+    static w32_u32 shellhook_msg;
+    int any = 0;
+    for (int i = 0; i < 8; ++i)
+        if (w32_shell_hook_windows[i] >= 0 &&
+            w32_win(w32_shell_hook_windows[i]))
+            any = 1;
+    if (!any) return;
+    if (!shellhook_msg)
+        shellhook_msg = w32_RegisterWindowMessageA("SHELLHOOK");
+    if (!shellhook_msg) return;
+    for (int i = 0; i < 8; ++i) {
+        int target = w32_shell_hook_windows[i];
+        if (target < 0 || target == index || !w32_win(target))
+            continue;
+        w32_post(target, shellhook_msg, (w32_u64)(w32_u32)code,
+                 (w32_i64)(unsigned long)w32_hwnd_of(index));
+    }
 }
 W32_SHELL_API int w32_RegisterShellHookWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
