@@ -1885,3 +1885,56 @@ manager are not created yet; the band alone is not claimed as
 desktop or file-manager completion. A cooperative thread
 sleeping 60s also blocks the shell message loop in this
 runtime, which is the next stopping point to remove.
+
+Cooperative threads now have real stacks: CreateThread and
+SHCreateThread queue the procedure and return before it runs,
+and contexts switch at blocking points (GetMessage/WaitMessage/
+MsgWait with no message, Sleep, waits), each with its own stack,
+thread id and TEB stack bounds. The 60-second shell Sleep no
+longer freezes the other loops, and TrayNotify/clock layout
+completed in the captured frame (clock paints time, weekday and
+date). coop_thread_test covers queueing, suspended/resume,
+ExitThread and SHCreateThread callback order and passes in QEMU.
+
+Still not reached, honestly: with both the main loop and the
+tray thread taking turns, the real Windows 7 Explorer still
+does not register Progman/WorkerW or CabinetWClass in the
+captured runs, so the desktop background/icons and the file
+manager are not claimed. The ordinals called during shell
+startup are now identified by their published names and
+implemented (SHELL32 #89 SHCloneSpecialIDList, #60
+ExitWindowsDialog -- no dialog exists, so it reports
+cancelled, #181 RegisterShellHook, #753 CheckStagingArea --
+no staging area, so S_FALSE; SHLWAPI #212 IStream_Write,
+#631 SHRegSetValue). EXPLORERFRAME #110/#111 remain
+unidentified in published lists (Wine lists them as unnamed
+stubs) and are not guessed. The CoCreateInstance failures
+logged before Shell_TrayWnd creation are the next stopping
+points to separate.
+
+File-manager path, measured: launching the real Windows 7
+Explorer with `/n,C:\` first crashed on the unimplemented
+CharPrevW (now implemented, with CharPrevA), then stopped on
+SHELL32 #190 ILCreateFromPathW (now registered by ordinal,
+with #189 ILCreateFromPathA). It then exits with code 1 after
+CoCreateInstance of CLSID_ExplorerManager
+({1F849CCE-2546-4B9F-B03E-4004781BDC40}, the ExplorerFrame
+class that creates Cabinet windows) fails with
+REGDB_E_CLASSNOTREG. So the CabinetWClass file manager is
+created by ExplorerFrame, not by explorer.exe itself, and is
+not reached until that class exists with its real interface;
+it is not faked here. In shell mode the same binary still
+creates Shell_TrayWnd and paints the themed taskbar band and
+clock in QEMU; Progman/WorkerW are still not registered.
+
+Two rendering bugs found through the themed taskbar:
+wsprintfW read %s as a narrow string, so Explorer's theme
+class "TaskBar2Composited::TaskBar" became "T::T" and no
+taskbar part matched (now %s/%ls are wide, %S/%hs narrow,
+'*' widths folded); and control/menu/edit clipping used
+frame coordinates against surface-coordinate clip rects, so
+built-in controls vanished on windows away from the frame
+origin (now origin-adjusted). The composited taskbar part
+itself is translucent black/grey over glass; over the
+current opaque background it still renders light, which is
+recorded as a limitation, not hidden.
