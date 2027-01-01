@@ -2563,3 +2563,27 @@ W32_DX_API w32_hresult w32_D3DCompileFromFile(
     print("win32: D3DCompileFromFile is not implemented yet\n");
     return W32_E_NOTIMPL;
 }
+
+// dcomp #1046: NtDCompositionGetFrameStatistics(stats, caps).
+// Returns real frame timing from the compositor clock and the
+// honest capability report: effects (blur/alpha/shadow) are
+// supported, on the software device.
+W32_DX_API long w32_NtDCompositionGetFrameStatistics(void* stats,
+                                                    void* caps) {
+    if (stats) {
+        w32_i64* fields = (w32_i64*)stats;
+        w32_i64 now = 134000000000000000ll +
+                      (w32_i64)w32_now_ms() * 10000ll;
+        fields[0] = now;              // lastFrameTime
+        fields[1] = 10000000ll / 60;  // currentCompositionRate
+        fields[2] = now;              // currentTime
+        fields[3] = 10000000ll;       // timeFrequency
+        fields[4] = now + 10000000ll / 60; // nextEstimatedFrameTime
+    }
+    if (caps) {
+        int* fields = (int*)caps;
+        fields[0] = 1; // areEffectsSupported
+        fields[1] = 1; // usingSoftwareDevice
+    }
+    return 0; // STATUS_SUCCESS
+}

@@ -794,6 +794,7 @@ static W32_API int w32_GetDIBits(void* hdc, void* bitmap, w32_u32 start,
                                  w32_u32 usage) {
     (void)hdc;
     (void)usage;
+    W32_PAINT_TRACE("GetDIBits", (int)start, (int)lines, 0, 0, 0);
     int index = w32_gdi_index(bitmap, W32_GDI_BITMAP);
     if (index < 0 || !info) return 0;
     struct W32GdiObject* bmp = &w32_gdi[index];
@@ -1713,4 +1714,19 @@ static void w32_explorer_user_reset(void) {
     for (int i = 0; i < 16; ++i) w32_hooks[i].used = 0;
     for (int i = 0; i < 4; ++i) w32_defer_positions[i].used = 0;
     w32_message_extra_info = 0;
+}
+
+// USER32 #2005: NtUserSetChildWindowNoActivate(hwnd). Marks the
+// child window so clicking it does not activate its parent --
+// the tray buttons rely on this. Modelled as WS_EX_NOACTIVATE
+// on the window, which the activation path honours.
+static W32_API int w32_NtUserSetChildWindowNoActivate(void* hwnd) {
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    win->ex_style |= 0x08000000u; // WS_EX_NOACTIVATE
+    print("win32 trace: NtUserSetChildWindowNoActivate class=");
+    print(win->class_name);
+    print("\n");
+    return 1;
 }

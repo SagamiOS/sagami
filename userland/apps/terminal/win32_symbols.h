@@ -2263,6 +2263,8 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("d3d11", "D3D11CreateDevice", w32_D3D11CreateDevice),
     W32_SYM("d3d11", "D3D11CreateDeviceAndSwapChain", w32_D3D11CreateDeviceAndSwapChain),
     W32_SYM("dcomp", "DCompositionCreateDevice", w32_DCompositionCreateDevice),
+    W32_SYM("dcomp", "#1046", w32_NtDCompositionGetFrameStatistics),
+    W32_SYM("user32", "#2005", w32_NtUserSetChildWindowNoActivate),
     W32_SYM("dcomp", "DCompositionCreateDevice2", w32_DCompositionCreateDevice),
     W32_SYM("dcomp", "DCompositionCreateDevice3", w32_DCompositionCreateDevice),
     W32_SYM("dwrite", "DWriteCreateFactory", w32_DWriteCreateFactory),
