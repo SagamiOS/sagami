@@ -576,6 +576,7 @@ static void w32_composite(int paint_all) {
             w32_trace_int(lit); print("\n");
         } }
         if (w32_dx_composite_hook) w32_dx_composite_hook();
+        if (w32_winui_composite_hook) w32_winui_composite_hook();
         w32_draw_taskbar();
         w32_draw_menu_popups();
         {

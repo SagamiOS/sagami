@@ -19,11 +19,17 @@
 static char w32_winui_logged_classes[16][96];
 static int w32_winui_logged_count;
 
+struct W32WinuiObject;
 static void w32_winui_clear_objects(void);
+static void w32_comp_reset(void);
+static int w32_comp_qi(struct W32WinuiObject* object,
+                       const unsigned char* iid, void** out,
+                       w32_hresult* hr);
 static __attribute__((used)) void w32_winui_reset(void) {
     for (int i = 0; i < 16; ++i) w32_winui_logged_classes[i][0] = 0;
     w32_winui_logged_count = 0;
     w32_winui_clear_objects();
+    w32_comp_reset();
 }
 W32_WINUI_HELPER void w32_winui_log_class(void* class_id) {
     w32_u32 length = 0;
@@ -57,6 +63,7 @@ W32_WINUI_HELPER void w32_winui_log_class(void* class_id) {
 // IUnknown/IInspectable and logs (then accepts) other IIDs, since
 // the specific interface IID is not verified here; that is a
 // documented difference, not a claim of full interface support.
+struct W32CompState;
 struct W32WinuiObject {
     void** vtable;
     int ref_count;
@@ -67,8 +74,11 @@ struct W32WinuiObject {
     char path[256]; // StorageFolder path / async result path
     char entry_keys[16][48];
     char entry_values[16][96];
+    // Windows.UI.Composition view of this object (see below).
+    struct W32CompState* comp_state;
+    int comp_iface;
 };
-static struct W32WinuiObject w32_winui_objects[64];
+static struct W32WinuiObject w32_winui_objects[256];
 static void* w32_winui_vtable[40];
 static void* w32_winui_factory_vtable[40];
 static void* w32_winui_create_object(const char*, int);
@@ -76,8 +86,6 @@ static void* w32_winui_interop_vtable[8];
 static void* w32_winui_desktop_interop_vtable[8];
 static const char* w32_winui_compositor_name =
     "Windows.UI.Composition.Compositor";
-static const char* w32_winui_target_name =
-    "Windows.UI.Composition.DesktopWindowTarget";
 
 W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
                                           void** out) {
@@ -174,6 +182,10 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
         if (!value) return W32_E_OUTOFMEMORY;
         *out = value;
         return W32_S_OK;
+    }
+    {
+        w32_hresult comp_hr;
+        if (w32_comp_qi(object, g, out, &comp_hr)) return comp_hr;
     }
     ++object->ref_count;
     *out = self;
@@ -322,6 +334,755 @@ W32_WINUI_HELPER void* w32_winui_make_qualifier_map(void) {
     return map;
 }
 
+// ---- Windows.UI.Composition state -----------------------------------
+// Real visual-tree state, following the public IDL slot order
+// (IInspectable 0-5, then declaration order). Each interface
+// pointer is its own wrapper object (iface below) sharing one
+// W32CompState, because callers hold IVisual and ISpriteVisual
+// pointers to the same visual at once and their slots overlap.
+// Rendering composites SpriteVisual colour/surface brushes over
+// the DesktopWindowTarget's window during w32_composite, after
+// GDI painting, clipped to that window. Animations/easing are
+// stored as objects but not evaluated yet; unsupported slots
+// return E_NOTIMPL instead of discarding arguments with S_OK.
+enum {
+    W32_COMP_NONE = 0, W32_COMP_COMPOSITOR, W32_COMP_TARGET,
+    W32_COMP_CONTAINER, W32_COMP_SPRITE, W32_COMP_COLOR_BRUSH,
+    W32_COMP_SURFACE_BRUSH, W32_COMP_GRAPHICS_DEVICE,
+    W32_COMP_DRAWING_SURFACE, W32_COMP_EASING,
+    W32_COMP_PROPERTY_SET, W32_COMP_ANIMATION,
+    W32_COMP_COLLECTION
+};
+enum {
+    W32_IFACE_DEFAULT = 0, W32_IFACE_COMPOSITOR, W32_IFACE_VISUAL,
+    W32_IFACE_CONTAINER, W32_IFACE_SPRITE, W32_IFACE_COLLECTION,
+    W32_IFACE_TARGET, W32_IFACE_SURFACE_BRUSH,
+    W32_IFACE_COLOR_BRUSH, W32_IFACE_GRAPHICS_DEVICE,
+    W32_IFACE_DRAWING_SURFACE, W32_IFACE_COMPOSITION_OBJECT,
+    W32_IFACE_SURFACE, W32_IFACE_BRUSH
+};
+#define W32_COMP_MAX_STATES 128
+#define W32_COMP_MAX_CHILDREN 16
+#define W32_COMP_SURFACES 6
+#define W32_COMP_SURFACE_MAX 256
+struct W32CompState {
+    int used;
+    int kind;
+    int hwnd_index; // target window, -1 otherwise
+    struct W32CompState* root;
+    struct W32CompState* parent;
+    struct W32CompState* brush;
+    struct W32CompState* surface;
+    struct W32CompState* children[W32_COMP_MAX_CHILDREN];
+    int child_count;
+    float offset_x, offset_y;
+    float size_x, size_y;
+    float opacity;
+    int visible;
+    w32_u32 color; // AARRGGBB
+    int stretch;   // CompositionStretch: 0 None 1 Fill 2 Uniform 3 UniformToFill
+    int surf_w, surf_h;
+    int surf_slot; // index into w32_comp_surface_pixels or -1
+    w32_u32 pixel_format;
+    w32_u32 alpha_mode;
+};
+static struct W32CompState w32_comp_states[W32_COMP_MAX_STATES];
+static w32_u32 w32_comp_surface_pixels[W32_COMP_SURFACES]
+    [W32_COMP_SURFACE_MAX * W32_COMP_SURFACE_MAX];
+static int w32_comp_surface_used[W32_COMP_SURFACES];
+
+W32_WINUI_HELPER float w32_comp_float_bits(w32_u32 bits) {
+    union { w32_u32 u; float f; } v;
+    v.u = bits;
+    return v.f;
+}
+W32_WINUI_HELPER w32_u32 w32_comp_bits_float(float f) {
+    union { w32_u32 u; float f; } v;
+    v.f = f;
+    return v.u;
+}
+W32_WINUI_HELPER struct W32CompState* w32_comp_state_new(int kind) {
+    for (int i = 0; i < W32_COMP_MAX_STATES; ++i) {
+        if (w32_comp_states[i].used) continue;
+        struct W32CompState* st = &w32_comp_states[i];
+        for (int j = 0; j < (int)sizeof(*st); ++j)
+            ((unsigned char*)st)[j] = 0;
+        st->used = 1;
+        st->kind = kind;
+        st->hwnd_index = -1;
+        st->opacity = 1.0f;
+        st->visible = 1;
+        st->stretch = 1; // Fill, the CompositionStretch default
+        st->surf_slot = -1;
+        return st;
+    }
+    return (struct W32CompState*)0;
+}
+W32_WINUI_HELPER const char* w32_comp_class_name(int kind) {
+    switch (kind) {
+    case W32_COMP_COMPOSITOR: return w32_winui_compositor;
+    case W32_COMP_TARGET: return w32_winui_composition_target;
+    case W32_COMP_CONTAINER: return w32_winui_visual;
+    case W32_COMP_SPRITE:
+        return "Windows.UI.Composition.SpriteVisual";
+    case W32_COMP_COLOR_BRUSH:
+        return "Windows.UI.Composition.CompositionColorBrush";
+    case W32_COMP_SURFACE_BRUSH:
+        return "Windows.UI.Composition.CompositionSurfaceBrush";
+    case W32_COMP_GRAPHICS_DEVICE: return w32_winui_graphics_device;
+    case W32_COMP_DRAWING_SURFACE: return w32_winui_surface;
+    case W32_COMP_COLLECTION:
+        return "Windows.UI.Composition.VisualCollection";
+    case W32_COMP_PROPERTY_SET:
+        return "Windows.UI.Composition.CompositionPropertySet";
+    default: return "Windows.UI.Composition.CompositionObject";
+    }
+}
+W32_WINUI_HELPER void* w32_comp_wrap(struct W32CompState* st,
+                                     int iface) {
+    if (!st) return (void*)0;
+    struct W32WinuiObject* object = (struct W32WinuiObject*)
+        w32_winui_create_object(w32_comp_class_name(st->kind), 0);
+    if (!object) return (void*)0;
+    object->comp_state = st;
+    object->comp_iface = iface;
+    return object;
+}
+W32_WINUI_HELPER w32_hresult w32_comp_out(void** out,
+                                          struct W32CompState* st,
+                                          int iface) {
+    if (!out) return W32_E_POINTER;
+    *out = w32_comp_wrap(st, iface);
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_HELPER struct W32CompState* w32_comp_of(void* pointer) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)pointer;
+    if (!object || object < w32_winui_objects ||
+        object >= w32_winui_objects + 256)
+        return (struct W32CompState*)0;
+    return object->comp_state;
+}
+W32_WINUI_HELPER void w32_comp_log(const char* what,
+                                   struct W32CompState* st) {
+    static int n;
+    if (n++ >= 80) return;
+    print("win32 trace: Composition ");
+    print(what);
+    if (st) {
+        print(" kind="); print_uint((unsigned int)st->kind);
+        print(" hwnd="); print_uint((unsigned int)(st->hwnd_index + 1));
+        print(" size="); print_uint((unsigned int)st->size_x);
+        print("x"); print_uint((unsigned int)st->size_y);
+        print(" offset="); print_uint((unsigned int)st->offset_x);
+        print(","); print_uint((unsigned int)st->offset_y);
+        print(" color="); print_uint(st->color);
+        print(" visible="); print_uint((unsigned int)st->visible);
+        print(" children="); print_uint((unsigned int)st->child_count);
+    }
+    print("\n");
+}
+W32_WINUI_HELPER int w32_comp_child_index(struct W32CompState* parent,
+                                          struct W32CompState* child) {
+    for (int i = 0; i < parent->child_count; ++i)
+        if (parent->children[i] == child) return i;
+    return -1;
+}
+W32_WINUI_HELPER void w32_comp_detach(struct W32CompState* child) {
+    struct W32CompState* parent = child->parent;
+    if (!parent) return;
+    int at = w32_comp_child_index(parent, child);
+    if (at >= 0) {
+        for (int i = at + 1; i < parent->child_count; ++i)
+            parent->children[i - 1] = parent->children[i];
+        --parent->child_count;
+    }
+    child->parent = (struct W32CompState*)0;
+}
+W32_WINUI_HELPER w32_hresult w32_comp_insert(
+    struct W32CompState* parent, struct W32CompState* child,
+    struct W32CompState* sibling, int above) {
+    if (!parent || !child) return W32_E_INVALIDARG;
+    if (parent->child_count >= W32_COMP_MAX_CHILDREN)
+        return W32_E_OUTOFMEMORY;
+    w32_comp_detach(child);
+    int at = parent->child_count;
+    if (sibling) {
+        int s = w32_comp_child_index(parent, sibling);
+        if (s < 0) return W32_E_INVALIDARG;
+        at = above ? s + 1 : s;
+    } else if (!above) {
+        at = 0; // InsertAtBottom
+    }
+    for (int i = parent->child_count; i > at; --i)
+        parent->children[i] = parent->children[i - 1];
+    parent->children[at] = child;
+    ++parent->child_count;
+    child->parent = parent;
+    w32_comp_log("Insert", parent);
+    return W32_S_OK;
+}
+
+// Slot dispatch for composition objects. Returns 1 when handled
+// (result in *hr), 0 when the object is not composition.
+W32_WINUI_HELPER int w32_comp_slot(int slot, void* self, void* a,
+                                   void* b, void* c, void* d,
+                                   w32_hresult* hr) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    struct W32CompState* st = object ? object->comp_state
+                                     : (struct W32CompState*)0;
+    if (!st) return 0;
+    int iface = object->comp_iface;
+    *hr = W32_E_NOTIMPL;
+    // ICompositor factory slots (IDL declaration order).
+    if (st->kind == W32_COMP_COMPOSITOR) {
+        struct W32CompState* made = (struct W32CompState*)0;
+        int made_iface = W32_IFACE_DEFAULT;
+        void** out = (void**)a;
+        switch (slot) {
+        case 6: // CreateColorKeyFrameAnimation
+        case 13: case 14: // CreateExpressionAnimation[WithExpression]
+        case 19: case 20: case 26: case 27: case 28:
+            made = w32_comp_state_new(W32_COMP_ANIMATION);
+            break;
+        case 7: // CreateColorBrush
+            made = w32_comp_state_new(W32_COMP_COLOR_BRUSH);
+            made_iface = W32_IFACE_COLOR_BRUSH;
+            if (made) made->color = 0;
+            break;
+        case 8: { // CreateColorBrushWithColor(Color, out)
+            made = w32_comp_state_new(W32_COMP_COLOR_BRUSH);
+            made_iface = W32_IFACE_COLOR_BRUSH;
+            out = (void**)b;
+            // Windows.UI.Color is {A,R,G,B} bytes, passed by value.
+            w32_u32 raw = (w32_u32)(unsigned long)a;
+            if (made)
+                made->color = ((raw & 0xFFu) << 24) |
+                              (((raw >> 8) & 0xFFu) << 16) |
+                              (((raw >> 16) & 0xFFu) << 8) |
+                              ((raw >> 24) & 0xFFu);
+            w32_comp_log("CreateColorBrushWithColor", made);
+            break;
+        }
+        case 9: // CreateContainerVisual
+            made = w32_comp_state_new(W32_COMP_CONTAINER);
+            made_iface = W32_IFACE_CONTAINER;
+            break;
+        case 10: // CreateCubicBezierEasingFunction(Vector2, Vector2, out)
+            made = w32_comp_state_new(W32_COMP_EASING);
+            out = (void**)c;
+            break;
+        case 15: case 16: // CreateInsetClip[WithInsets]
+            made = w32_comp_state_new(W32_COMP_ANIMATION);
+            out = (void**)(slot == 15 ? a : b);
+            break;
+        case 17: // CreateLinearEasingFunction
+            made = w32_comp_state_new(W32_COMP_EASING);
+            break;
+        case 18: // CreatePropertySet
+            made = w32_comp_state_new(W32_COMP_PROPERTY_SET);
+            break;
+        case 21: // CreateScopedBatch(enum, out)
+            made = w32_comp_state_new(W32_COMP_ANIMATION);
+            out = (void**)b;
+            break;
+        case 22: // CreateSpriteVisual
+            made = w32_comp_state_new(W32_COMP_SPRITE);
+            made_iface = W32_IFACE_SPRITE;
+            break;
+        case 23: // CreateSurfaceBrush
+            made = w32_comp_state_new(W32_COMP_SURFACE_BRUSH);
+            made_iface = W32_IFACE_SURFACE_BRUSH;
+            break;
+        case 24: // CreateSurfaceBrushWithSurface(surface, out)
+            made = w32_comp_state_new(W32_COMP_SURFACE_BRUSH);
+            made_iface = W32_IFACE_SURFACE_BRUSH;
+            if (made) made->surface = w32_comp_of(a);
+            out = (void**)b;
+            break;
+        case 29: // GetCommitBatch
+            made = w32_comp_state_new(W32_COMP_ANIMATION);
+            break;
+        default:
+            return 1; // E_NOTIMPL, logged by caller
+        }
+        if (!made) { *hr = W32_E_OUTOFMEMORY; return 1; }
+        *hr = w32_comp_out(out, made, made_iface);
+        return 1;
+    }
+    // ICompositionTarget
+    if (iface == W32_IFACE_TARGET || st->kind == W32_COMP_TARGET) {
+        if (slot == 6) {
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(void**)a = st->root
+                ? w32_comp_wrap(st->root, W32_IFACE_CONTAINER)
+                : (void*)0;
+            *hr = W32_S_OK;
+            return 1;
+        }
+        if (slot == 7) {
+            st->root = w32_comp_of(a);
+            w32_comp_log("put_Root", st);
+            *hr = st->root || !a ? W32_S_OK : W32_E_INVALIDARG;
+            return 1;
+        }
+        return 1;
+    }
+    // IVisualCollection (wrapper shares the owner's state)
+    if (iface == W32_IFACE_COLLECTION) {
+        switch (slot) {
+        case 6:
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(int*)a = st->child_count;
+            *hr = W32_S_OK;
+            return 1;
+        case 7: // InsertAbove(child, sibling)
+            *hr = w32_comp_insert(st, w32_comp_of(a),
+                                  w32_comp_of(b), 1);
+            return 1;
+        case 8: // InsertAtBottom(child)
+            *hr = w32_comp_insert(st, w32_comp_of(a),
+                                  (struct W32CompState*)0, 0);
+            return 1;
+        case 9: // InsertAtTop(child)
+            *hr = w32_comp_insert(st, w32_comp_of(a),
+                                  (struct W32CompState*)0, 1);
+            return 1;
+        case 10: // InsertBelow(child, sibling)
+            *hr = w32_comp_insert(st, w32_comp_of(a),
+                                  w32_comp_of(b), 0);
+            return 1;
+        case 11: { // Remove(child)
+            struct W32CompState* child = w32_comp_of(a);
+            if (child && child->parent == st) w32_comp_detach(child);
+            *hr = W32_S_OK;
+            return 1;
+        }
+        case 12: // RemoveAll
+            while (st->child_count > 0)
+                w32_comp_detach(st->children[0]);
+            *hr = W32_S_OK;
+            return 1;
+        default:
+            return 1;
+        }
+    }
+    // ISpriteVisual
+    if (iface == W32_IFACE_SPRITE) {
+        if (slot == 6) {
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(void**)a = st->brush
+                ? w32_comp_wrap(st->brush, W32_IFACE_BRUSH)
+                : (void*)0;
+            *hr = W32_S_OK;
+            return 1;
+        }
+        if (slot == 7) {
+            st->brush = w32_comp_of(a);
+            w32_comp_log("put_Brush", st->brush);
+            *hr = st->brush || !a ? W32_S_OK : W32_E_INVALIDARG;
+            return 1;
+        }
+        return 1;
+    }
+    // IContainerVisual
+    if (iface == W32_IFACE_CONTAINER && slot == 6) {
+        *hr = w32_comp_out((void**)a, st, W32_IFACE_COLLECTION);
+        return 1;
+    }
+    // ICompositionColorBrush
+    if (iface == W32_IFACE_COLOR_BRUSH ||
+        st->kind == W32_COMP_COLOR_BRUSH) {
+        if (slot == 6) {
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            w32_u32 argb = st->color;
+            *(w32_u32*)a = ((argb >> 24) & 0xFFu) |
+                           (((argb >> 16) & 0xFFu) << 8) |
+                           (((argb >> 8) & 0xFFu) << 16) |
+                           ((argb & 0xFFu) << 24);
+            *hr = W32_S_OK;
+            return 1;
+        }
+        if (slot == 7) {
+            w32_u32 raw = (w32_u32)(unsigned long)a;
+            st->color = ((raw & 0xFFu) << 24) |
+                        (((raw >> 8) & 0xFFu) << 16) |
+                        (((raw >> 16) & 0xFFu) << 8) |
+                        ((raw >> 24) & 0xFFu);
+            w32_comp_log("put_Color", st);
+            *hr = W32_S_OK;
+            return 1;
+        }
+        return 1;
+    }
+    // ICompositionSurfaceBrush
+    if (iface == W32_IFACE_SURFACE_BRUSH ||
+        st->kind == W32_COMP_SURFACE_BRUSH) {
+        switch (slot) {
+        case 6: case 8: case 10: case 14:
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            if (slot == 10) *(int*)a = st->stretch;
+            else if (slot == 6) *(int*)a = 0;
+            else *(float*)a = 0.5f;
+            *hr = W32_S_OK;
+            return 1;
+        case 7: case 9: case 15:
+            // BitmapInterpolationMode / alignment ratios: stored
+            // defaults are used; float arguments arrive in XMM
+            // and cannot be read through this generic signature.
+            *hr = W32_S_OK;
+            return 1;
+        case 11:
+            st->stretch = (int)(unsigned long)a;
+            *hr = W32_S_OK;
+            return 1;
+        case 12:
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(void**)a = st->surface
+                ? w32_comp_wrap(st->surface, W32_IFACE_SURFACE)
+                : (void*)0;
+            *hr = W32_S_OK;
+            return 1;
+        case 13:
+            st->surface = w32_comp_of(a);
+            *hr = st->surface || !a ? W32_S_OK : W32_E_INVALIDARG;
+            return 1;
+        default:
+            return 1;
+        }
+    }
+    // ICompositionGraphicsDevice
+    if (st->kind == W32_COMP_GRAPHICS_DEVICE) {
+        if (slot == 6) {
+            // CreateDrawingSurface(Size, format, alphaMode, out)
+            struct W32CompState* surf =
+                w32_comp_state_new(W32_COMP_DRAWING_SURFACE);
+            if (!surf) { *hr = W32_E_OUTOFMEMORY; return 1; }
+            unsigned long packed = (unsigned long)a;
+            surf->surf_w = (int)w32_comp_float_bits(
+                (w32_u32)(packed & 0xFFFFFFFFu));
+            surf->surf_h = (int)w32_comp_float_bits(
+                (w32_u32)(packed >> 32));
+            surf->pixel_format = (w32_u32)(unsigned long)b;
+            surf->alpha_mode = (w32_u32)(unsigned long)c;
+            for (int i = 0; i < W32_COMP_SURFACES; ++i) {
+                if (w32_comp_surface_used[i]) continue;
+                w32_comp_surface_used[i] = 1;
+                surf->surf_slot = i;
+                for (int j = 0;
+                     j < W32_COMP_SURFACE_MAX *
+                             W32_COMP_SURFACE_MAX;
+                     ++j)
+                    w32_comp_surface_pixels[i][j] = 0;
+                break;
+            }
+            w32_comp_log("CreateDrawingSurface", surf);
+            *hr = w32_comp_out((void**)d, surf,
+                               W32_IFACE_DRAWING_SURFACE);
+            return 1;
+        }
+        if (slot == 7) { // add_RenderingDeviceReplaced
+            if (b) *(w32_i64*)b = 1;
+            *hr = W32_S_OK;
+            return 1;
+        }
+        if (slot == 8) { *hr = W32_S_OK; return 1; }
+        return 1;
+    }
+    // ICompositionDrawingSurface
+    if (st->kind == W32_COMP_DRAWING_SURFACE) {
+        if (!a) { *hr = W32_E_POINTER; return 1; }
+        if (slot == 6) *(w32_u32*)a = st->alpha_mode;
+        else if (slot == 7) *(w32_u32*)a = st->pixel_format;
+        else if (slot == 8) {
+            ((float*)a)[0] = (float)st->surf_w;
+            ((float*)a)[1] = (float)st->surf_h;
+        } else return 1;
+        *hr = W32_S_OK;
+        return 1;
+    }
+    // ICompositionObject
+    if (iface == W32_IFACE_COMPOSITION_OBJECT) {
+        if (slot == 6) { // get_Compositor
+            struct W32CompState* comp =
+                w32_comp_state_new(W32_COMP_COMPOSITOR);
+            *hr = comp ? w32_comp_out((void**)a, comp,
+                                      W32_IFACE_COMPOSITOR)
+                       : W32_E_OUTOFMEMORY;
+            return 1;
+        }
+        if (slot == 7) { // get_Dispatcher: none in this runtime
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(void**)a = (void*)0;
+            *hr = W32_S_OK;
+            return 1;
+        }
+        if (slot == 8) { // get_Properties
+            struct W32CompState* props =
+                w32_comp_state_new(W32_COMP_PROPERTY_SET);
+            *hr = props ? w32_comp_out((void**)a, props,
+                                       W32_IFACE_DEFAULT)
+                        : W32_E_OUTOFMEMORY;
+            return 1;
+        }
+        if (slot == 9 || slot == 10) {
+            // StartAnimation / StopAnimation: accepted and stored
+            // nowhere; animation evaluation is not implemented.
+            *hr = W32_S_OK;
+            return 1;
+        }
+        return 1;
+    }
+    // IVisual (also the default view of container/sprite states)
+    if (st->kind == W32_COMP_CONTAINER ||
+        st->kind == W32_COMP_SPRITE) {
+        switch (slot) {
+        case 6: case 8: case 10: case 12: case 14: case 16:
+        case 24: case 27: case 29: case 31: case 33: case 37:
+            // AnchorPoint/Backface/Border/CenterPoint/Clip/
+            // CompositeMode/Orientation/Rotation/Scale/Transform
+            // getters: zero/default values, honestly reported.
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            for (int i = 0; i < 16; ++i)
+                ((unsigned char*)a)[i] = 0;
+            if (slot == 33) { // Scale defaults to (1,1,1)
+                ((float*)a)[0] = 1.0f;
+                ((float*)a)[1] = 1.0f;
+                ((float*)a)[2] = 1.0f;
+            }
+            *hr = W32_S_OK;
+            return 1;
+        case 7: case 9: case 11: case 13: case 15: case 17:
+        case 25: case 28: case 30: case 32: case 34: case 38:
+            // Matching setters: accepted, not applied to the
+            // rasteriser yet (documented partial).
+            *hr = W32_S_OK;
+            return 1;
+        case 18: // get_IsVisible
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(unsigned char*)a = (unsigned char)st->visible;
+            *hr = W32_S_OK;
+            return 1;
+        case 19: // put_IsVisible
+            st->visible = (int)(unsigned long)a & 0xFF;
+            w32_comp_log("put_IsVisible", st);
+            *hr = W32_S_OK;
+            return 1;
+        case 20: // get_Offset (Vector3*)
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            ((float*)a)[0] = st->offset_x;
+            ((float*)a)[1] = st->offset_y;
+            ((float*)a)[2] = 0.0f;
+            *hr = W32_S_OK;
+            return 1;
+        case 21: // put_Offset (Vector3 by reference)
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            st->offset_x = ((float*)a)[0];
+            st->offset_y = ((float*)a)[1];
+            w32_comp_log("put_Offset", st);
+            *hr = W32_S_OK;
+            return 1;
+        case 22: // get_Opacity
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(float*)a = st->opacity;
+            *hr = W32_S_OK;
+            return 1;
+        case 23: // put_Opacity: float arrives in XMM, unreadable
+                 // through the generic slot signature; the stored
+                 // opacity therefore stays at its current value.
+            *hr = W32_S_OK;
+            return 1;
+        case 26: // get_Parent
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            *(void**)a = st->parent
+                ? w32_comp_wrap(st->parent, W32_IFACE_CONTAINER)
+                : (void*)0;
+            *hr = W32_S_OK;
+            return 1;
+        case 35: // get_Size (Vector2*)
+            if (!a) { *hr = W32_E_POINTER; return 1; }
+            ((float*)a)[0] = st->size_x;
+            ((float*)a)[1] = st->size_y;
+            *hr = W32_S_OK;
+            return 1;
+        case 36: { // put_Size (Vector2 packed by value)
+            unsigned long packed = (unsigned long)a;
+            st->size_x = w32_comp_float_bits(
+                (w32_u32)(packed & 0xFFFFFFFFu));
+            st->size_y = w32_comp_float_bits(
+                (w32_u32)(packed >> 32));
+            w32_comp_log("put_Size", st);
+            *hr = W32_S_OK;
+            return 1;
+        }
+        default:
+            return 1;
+        }
+    }
+    // Easing / property set / animation objects: no evaluated
+    // behaviour yet.
+    return 1;
+}
+
+// Composite one visual subtree. (ox, oy) is the accumulated
+// offset in frame coordinates; the clip is the target window.
+W32_WINUI_HELPER void w32_comp_render_visual(
+    struct W32CompState* st, int ox, int oy, int clip_x0,
+    int clip_y0, int clip_x1, int clip_y1, int depth) {
+    if (!st || !st->visible || depth > 16) return;
+    int x = ox + (int)st->offset_x;
+    int y = oy + (int)st->offset_y;
+    if (st->kind == W32_COMP_SPRITE && st->brush) {
+        int w = (int)st->size_x, h = (int)st->size_y;
+        int constant_alpha = (int)(st->opacity * 255.0f);
+        if (constant_alpha < 0) constant_alpha = 0;
+        if (constant_alpha > 255) constant_alpha = 255;
+        struct W32CompState* brush = st->brush;
+        for (int py = 0; py < h; ++py) {
+            int fy = y + py;
+            if (fy < clip_y0 || fy >= clip_y1 || fy < 0 ||
+                fy >= (int)w32_frame.height)
+                continue;
+            for (int px = 0; px < w; ++px) {
+                int fx = x + px;
+                if (fx < clip_x0 || fx >= clip_x1 || fx < 0 ||
+                    fx >= (int)w32_frame.width)
+                    continue;
+                w32_u32 src = 0;
+                if (brush->kind == W32_COMP_COLOR_BRUSH) {
+                    src = brush->color;
+                } else if (brush->kind ==
+                               W32_COMP_SURFACE_BRUSH &&
+                           brush->surface &&
+                           brush->surface->surf_slot >= 0 &&
+                           brush->surface->surf_w > 0 &&
+                           brush->surface->surf_h > 0) {
+                    struct W32CompState* surf = brush->surface;
+                    int sx = px, sy = py;
+                    if (brush->stretch != 0 && w > 0 && h > 0) {
+                        sx = px * surf->surf_w / w;
+                        sy = py * surf->surf_h / h;
+                    }
+                    if (sx < 0 || sy < 0 || sx >= surf->surf_w ||
+                        sy >= surf->surf_h ||
+                        sx >= W32_COMP_SURFACE_MAX ||
+                        sy >= W32_COMP_SURFACE_MAX)
+                        continue;
+                    src = w32_comp_surface_pixels[surf->surf_slot]
+                                                 [sy * W32_COMP_SURFACE_MAX + sx];
+                    // Drawing surfaces are premultiplied BGRA;
+                    // convert to straight alpha for the blender.
+                    int sa = (int)(src >> 24);
+                    if (sa > 0 && sa < 255) {
+                        int r = (int)((src >> 16) & 0xFF) * 255 / sa;
+                        int g = (int)((src >> 8) & 0xFF) * 255 / sa;
+                        int bch = (int)(src & 0xFF) * 255 / sa;
+                        if (r > 255) r = 255;
+                        if (g > 255) g = 255;
+                        if (bch > 255) bch = 255;
+                        src = w32_rgba(r, g, bch, sa);
+                    }
+                } else {
+                    continue;
+                }
+                if (!(src >> 24)) continue;
+                w32_u32* dst = &w32_frame.pixels
+                    [fy * (int)w32_frame.width + fx];
+                *dst = w32_compositor_blend_pixel(src, *dst,
+                                                  constant_alpha);
+            }
+        }
+    }
+    for (int i = 0; i < st->child_count; ++i)
+        w32_comp_render_visual(st->children[i], x, y, clip_x0,
+                               clip_y0, clip_x1, clip_y1,
+                               depth + 1);
+}
+W32_WINUI_HELPER void w32_comp_composite(void) {
+    if (!w32_frame_open) return;
+    for (int i = 0; i < W32_COMP_MAX_STATES; ++i) {
+        struct W32CompState* st = &w32_comp_states[i];
+        if (!st->used || st->kind != W32_COMP_TARGET || !st->root)
+            continue;
+        struct W32Window* win = w32_win(st->hwnd_index);
+        if (!win || !win->visible) continue;
+        int top = w32_top_ancestor(st->hwnd_index);
+        struct W32Window* top_win = w32_win(top);
+        if (!top_win || !w32_window_shown(top_win)) continue;
+        int ox, oy;
+        w32_window_client_origin(st->hwnd_index, &ox, &oy);
+        w32_comp_render_visual(st->root, ox, oy, ox, oy,
+                               ox + win->w, oy + win->h, 0);
+    }
+}
+W32_WINUI_HELPER void w32_comp_reset(void) {
+    for (int i = 0; i < W32_COMP_MAX_STATES; ++i)
+        w32_comp_states[i].used = 0;
+    for (int i = 0; i < W32_COMP_SURFACES; ++i)
+        w32_comp_surface_used[i] = 0;
+    w32_winui_composite_hook = w32_comp_composite;
+}
+
+W32_WINUI_HELPER int w32_comp_qi(struct W32WinuiObject* object,
+                                 const unsigned char* iid,
+                                 void** out, w32_hresult* hr) {
+    if (!object->comp_state) return 0;
+    // IID bytes in memory order (first three fields little-endian).
+    static const struct { unsigned char iid[16]; int iface; }
+    table[] = {
+        {{0x50,0xCA,0x03,0xB4,0x8C,0x7F,0x83,0x4E,
+          0x98,0x5F,0xCC,0x45,0x06,0x00,0x36,0xD8},
+         W32_IFACE_COMPOSITOR},
+        {{0x2D,0x20,0x7E,0x11,0x59,0xA8,0x89,0x4C,
+          0x87,0x3B,0xC2,0xAA,0x56,0x67,0x88,0xE3},
+         W32_IFACE_VISUAL},
+        {{0x74,0xBC,0xF6,0x02,0x20,0xED,0x73,0x47,
+          0xAF,0xE6,0xD4,0x9B,0x4A,0x93,0xDB,0x32},
+         W32_IFACE_CONTAINER},
+        {{0x81,0x55,0xE0,0x08,0x1D,0x1A,0x97,0x4F,
+          0x97,0x57,0x40,0x2D,0x76,0xE4,0x23,0x3B},
+         W32_IFACE_SPRITE},
+        {{0x05,0x45,0x74,0x8B,0x5E,0xFD,0xA9,0x4E,
+          0xA8,0xE9,0x49,0x46,0x8C,0x6B,0xCB,0x5B},
+         W32_IFACE_COLLECTION},
+        {{0xBA,0xA8,0xBE,0xA1,0x26,0xD7,0x63,0x46,
+          0x81,0x29,0x6B,0x5E,0x79,0x27,0xFF,0xA6},
+         W32_IFACE_TARGET},
+        {{0x79,0x6D,0x01,0xAD,0x1E,0x4C,0x4C,0x0D,
+          0x9C,0x29,0x83,0x33,0x8C,0x87,0xC1,0x62},
+         W32_IFACE_SURFACE_BRUSH},
+        {{0x5E,0x4C,0x26,0x2B,0x35,0xBF,0x31,0x48,
+          0x86,0x42,0xCF,0x70,0xC2,0x0F,0xFF,0x2F},
+         W32_IFACE_COLOR_BRUSH},
+        {{0xE1,0xC6,0x22,0xFB,0x2A,0x80,0x66,0x46,
+          0x99,0x36,0xDB,0xEA,0xF6,0xEE,0xFE,0x95},
+         W32_IFACE_GRAPHICS_DEVICE},
+        {{0x00,0xC3,0x66,0xA1,0xD0,0xFA,0x11,0x4D,
+          0x9E,0x67,0xE4,0x33,0x16,0x2F,0xF4,0x9E},
+         W32_IFACE_DRAWING_SURFACE},
+        {{0x45,0xAD,0xB4,0xBC,0x09,0x76,0x50,0x45,
+          0x95,0x57,0x16,0x00,0x2A,0x68,0xFD,0xED},
+         W32_IFACE_COMPOSITION_OBJECT},
+        {{0x0D,0x54,0x27,0x15,0x2C,0x42,0xA6,0x4A,
+          0xA4,0x08,0x66,0x8F,0x79,0xA9,0x0D,0xB8},
+         W32_IFACE_SURFACE},
+        {{0x08,0x76,0x0D,0xAB,0xC0,0x30,0xE9,0x40,
+          0xB5,0x68,0xB6,0x0A,0x6B,0xD1,0xFB,0x46},
+         W32_IFACE_BRUSH},
+    };
+    for (int k = 0; k < (int)(sizeof(table) / sizeof(table[0]));
+         ++k) {
+        int match = 1;
+        for (int i = 0; i < 16; ++i)
+            if (iid[i] != table[k].iid[i]) match = 0;
+        if (!match) continue;
+        *out = w32_comp_wrap(object->comp_state, table[k].iface);
+        *hr = *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+        return 1;
+    }
+    return 0;
+}
+
+
 // IResourceManager slot 6/7: get_MainResourceMap /
 // get_DefaultContext (declaration order). Both return a real
 // IInspectable child object; their own interface methods still
@@ -387,6 +1148,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
     (void)b; (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 6 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(6, self, a, b, c, d, &comp_hr)) return comp_hr; }
     void** out = (void**)a;
     // A factory object's slot 6 is ActivateInstance, whatever
     // class it creates; checking the class name first would
@@ -423,7 +1185,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
             w32_winui_create_object(w32_winui_async_string, 0);
         if (!op) return W32_E_OUTOFMEMORY;
         if (file >= w32_winui_objects &&
-            file < w32_winui_objects + 64)
+            file < w32_winui_objects + 256)
             w32_copy_str(op->path, sizeof(op->path), file->path);
         print("win32 trace: FileIO::ReadTextAsync path=");
         print(op->path); print("\n");
@@ -487,7 +1249,14 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_6_impl(void* self, void* a,
     if (object->is_factory) {
         // IActivationFactory::ActivateInstance(instance)
         if (!out) return W32_E_POINTER;
-        *out = w32_winui_create_object(object->class_name, 0);
+        if (w32_winui_is(object, w32_winui_compositor)) {
+            struct W32CompState* st =
+                w32_comp_state_new(W32_COMP_COMPOSITOR);
+            *out = st ? w32_comp_wrap(st, W32_IFACE_COMPOSITOR)
+                      : (void*)0;
+        } else {
+            *out = w32_winui_create_object(object->class_name, 0);
+        }
         return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
     if (w32_winui_is(object, w32_winui_resource_manager)) {
@@ -665,6 +1434,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_7_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 7 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(7, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(7, a, b);
     void** out = (void**)a;
@@ -774,6 +1544,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_8_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 8 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(8, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(8, a, b);
     if (w32_winui_is(object, w32_winui_async_info)) {
@@ -892,6 +1663,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_9_impl(void* self, void* a,
                                                  void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 9 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(9, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(9, a, b);
     if (w32_winui_is(object, w32_winui_json_value)) {
@@ -966,6 +1738,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_10_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 10 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(10, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(10, a, b);
     if (w32_winui_is(object, w32_winui_json_object)) {
@@ -1036,6 +1809,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_11_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 11 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(11, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(11, a, b);
     if (w32_winui_is(object, w32_winui_json_object)) {
@@ -1083,6 +1857,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_12_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 12 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(12, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(12, a, b);
     if (w32_winui_is(object, w32_winui_storage_folder))
@@ -1116,6 +1891,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_13_impl(void* self, void* a,
     (void)c;
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 13 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(13, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(13, a, b);
     if (w32_winui_is_composition(object) ||
@@ -1149,6 +1925,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
                                                   void* b, void* c) {
     struct W32WinuiObject* object = (struct W32WinuiObject*)self;
     print("win32: WinRT slot 14 class="); print(object->class_name); print("\n");
+    { w32_hresult comp_hr; if (w32_comp_slot(14, self, a, b, c, (void*)0, &comp_hr)) return comp_hr; }
     if (w32_winui_is(object, w32_winui_ui_settings))
         return w32_winui_ui_settings_slot(14, a, b);
     if (w32_winui_is_composition(object) ||
@@ -1178,6 +1955,9 @@ W32_WINUI_VTBL w32_hresult w32_winui_slot_14_impl(void* self, void* a,
         print("win32: WinRT slot " #n " class=");                    \
         print(object ? object->class_name : "(null)");               \
         print("\n");                                                \
+        { w32_hresult comp_hr;                                       \
+          if (w32_comp_slot(n, self, a, b, c, (void*)0, &comp_hr))   \
+              return comp_hr; }                                      \
         if (object &&                                                \
             streq(object->class_name, w32_winui_ui_settings))        \
             return w32_winui_ui_settings_slot(n, a, b);              \
@@ -1213,23 +1993,32 @@ W32_WINUI_VTBL w32_hresult w32_winui_interop_create_target(
     *target = (void*)0;
     if (!hwnd) return W32_E_INVALIDARG;
     print("win32 trace: ICompositorInterop::CreateDesktopWindowTarget\n");
-    *target = w32_winui_create_object(w32_winui_target_name, 0);
+    struct W32CompState* st = w32_comp_state_new(W32_COMP_TARGET);
+    if (!st) return W32_E_OUTOFMEMORY;
+    st->hwnd_index = w32_index_of(hwnd);
+    w32_comp_log("CreateDesktopWindowTarget", st);
+    *target = w32_comp_wrap(st, W32_IFACE_TARGET);
     return *target ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 W32_WINUI_VTBL w32_hresult w32_winui_interop_create_device(
     void* self, void* device, void** graphics_device) {
     (void)self; (void)device;
     if (!graphics_device) return W32_E_POINTER;
-    *graphics_device = w32_winui_create_object(
-        "Windows.UI.Composition.CompositionGraphicsDevice", 0);
+    struct W32CompState* st =
+        w32_comp_state_new(W32_COMP_GRAPHICS_DEVICE);
+    *graphics_device = st
+        ? w32_comp_wrap(st, W32_IFACE_GRAPHICS_DEVICE)
+        : (void*)0;
     return *graphics_device ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 W32_WINUI_VTBL w32_hresult w32_winui_interop_create_surface(
     void* self, void* handle, void** surface) {
     (void)self; (void)handle;
     if (!surface) return W32_E_POINTER;
-    *surface = w32_winui_create_object(
-        "Windows.UI.Composition.CompositionDrawingSurface", 0);
+    struct W32CompState* st =
+        w32_comp_state_new(W32_COMP_DRAWING_SURFACE);
+    *surface = st ? w32_comp_wrap(st, W32_IFACE_DRAWING_SURFACE)
+                  : (void*)0;
     return *surface ? W32_S_OK : W32_E_OUTOFMEMORY;
 }
 W32_WINUI_VTBL w32_hresult w32_winui_interop_slot5(void* self) {
@@ -1237,7 +2026,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_interop_slot5(void* self) {
     return W32_S_OK;
 }
 static void w32_winui_clear_objects(void) {
-    for (int i = 0; i < 64; ++i) w32_winui_objects[i].ref_count = 0;
+    for (int i = 0; i < 256; ++i) w32_winui_objects[i].ref_count = 0;
 }
 W32_WINUI_HELPER void w32_winui_init_vtables(void) {
     if (w32_winui_vtable[0]) return;
@@ -1294,7 +2083,7 @@ W32_WINUI_HELPER void w32_winui_init_vtables(void) {
 W32_WINUI_HELPER void* w32_winui_create_object(const char* class_name,
                                                int is_factory) {
     w32_winui_init_vtables();
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < 256; ++i) {
         if (w32_winui_objects[i].ref_count > 0) continue;
         struct W32WinuiObject* object = &w32_winui_objects[i];
         object->vtable = is_factory ? w32_winui_factory_vtable
@@ -1303,6 +2092,8 @@ W32_WINUI_HELPER void* w32_winui_create_object(const char* class_name,
         object->is_factory = is_factory;
         object->entry_count = 0;
         object->path[0] = 0;
+        object->comp_state = (struct W32CompState*)0;
+        object->comp_iface = 0;
         w32_copy_str(object->class_name, 96, class_name);
         return object;
     }
@@ -1358,7 +2149,14 @@ W32_WINUI_API w32_hresult w32_winui_RoActivateInstance(void* class_id,
                                             w32_winui_speech_preferences)
                                         ? w32_winui_speech_preferences
                                         : w32_winui_resource_context;
-        *out = w32_winui_create_object(name, 0);
+        if (streq(name, w32_winui_compositor)) {
+            struct W32CompState* st =
+                w32_comp_state_new(W32_COMP_COMPOSITOR);
+            *out = st ? w32_comp_wrap(st, W32_IFACE_COMPOSITOR)
+                      : (void*)0;
+        } else {
+            *out = w32_winui_create_object(name, 0);
+        }
         return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
     }
     w32_winui_log_class(class_id);
