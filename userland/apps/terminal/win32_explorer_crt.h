@@ -276,6 +276,9 @@ static W32_API double w32_crt_o_pow(double base, double exponent) {
 static W32_API int w32_crt_o_iswspace(int ch) {
     return w32_ecrt_is_space(ch);
 }
+static W32_API int w32_crt_iswalpha(int ch) {
+    return w32_ecrt_is_alpha(ch);
+}
 static W32_API int w32_crt_o_iswalnum(int ch) {
     return w32_ecrt_is_alpha(ch) || w32_ecrt_is_digit(ch);
 }

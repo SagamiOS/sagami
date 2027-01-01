@@ -113,6 +113,15 @@ static const W32Guid w32_clsid_wic_factory2 __attribute__((used)) = {
 static const W32Guid w32_iid_wic_factory __attribute__((used)) = {
     0xEC5EC8A9u, 0xC395, 0x4314,
     {0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70}};
+// CLSID_GlobalOptions / IGlobalOptions (ole32): the shell sets
+// COMGLB_EXCEPTION_HANDLING at startup. Properties are real
+// stored state below; unknown properties fail honestly.
+static const W32Guid w32_clsid_global_options __attribute__((used)) = {
+    0x0000034Bu, 0x0000, 0x0000,
+    {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const W32Guid w32_iid_global_options __attribute__((used)) = {
+    0x0000015Bu, 0x0000, 0x0000,
+    {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 // CLSID_ShellRebarBandSite / IBandSite: the tray creates the
 // band site inside Shell_TrayWnd WM_CREATE and adds the task
 // band to it; without the class, WM_CREATE returns -1 and the
@@ -2243,6 +2252,75 @@ static W32_API __attribute__((used)) w32_u32 w32_SHRestricted(
     return 0;
 }
 
+// IGlobalOptions object: Set/Query over stored COMGLB_* values.
+// COMGLB_EXCEPTION_HANDLING=1, COMGLB_APPID=2,
+// COMGLB_RPC_THREADPOOL_SETTING=3, COMGLB_RO_SETTINGS=4,
+// COMGLB_UNMARSHALING_POLICY=5 (documented property IDs).
+struct W32GlobalOptions {
+    void** vtbl;
+    int ref_count;
+};
+static void* w32_global_options_vtbl[5] __attribute__((used));
+static unsigned long w32_comglb_values[8] __attribute__((used));
+static W32_API __attribute__((used)) w32_hresult
+w32_global_options_qi(void* self, const W32Guid* iid, void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = (void*)0;
+    if (!iid) return W32_E_POINTER;
+    if (!w32_guid_equal(iid, &w32_iid_unknown) &&
+        !w32_guid_equal(iid, &w32_iid_global_options))
+        return W32_E_NOINTERFACE;
+    ++((struct W32GlobalOptions*)self)->ref_count;
+    *out = self;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_global_options_add_ref(void* self) {
+    return (w32_u32)++((struct W32GlobalOptions*)self)->ref_count;
+}
+static W32_API __attribute__((used)) w32_u32
+w32_global_options_release(void* self) {
+    int refs = --((struct W32GlobalOptions*)self)->ref_count;
+    return refs > 0 ? (w32_u32)refs : 0;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_global_options_set(void* self, w32_u32 property,
+                       unsigned long value) {
+    (void)self;
+    if (property < 1 || property > 5) return W32_E_INVALIDARG;
+    w32_comglb_values[property] = value;
+    return W32_S_OK;
+}
+static W32_API __attribute__((used)) w32_hresult
+w32_global_options_query(void* self, w32_u32 property,
+                         unsigned long* value) {
+    (void)self;
+    if (!value) return W32_E_POINTER;
+    if (property < 1 || property > 5) return W32_E_INVALIDARG;
+    *value = w32_comglb_values[property];
+    return W32_S_OK;
+}
+W32_SHELL_HELPER w32_hresult w32_global_options_create(
+    const W32Guid* iid, void** out) {
+    if (!w32_guid_equal(iid, &w32_iid_unknown) &&
+        !w32_guid_equal(iid, &w32_iid_global_options))
+        return W32_E_NOINTERFACE;
+    if (!w32_global_options_vtbl[0]) {
+        w32_global_options_vtbl[0] = (void*)w32_global_options_qi;
+        w32_global_options_vtbl[1] = (void*)w32_global_options_add_ref;
+        w32_global_options_vtbl[2] = (void*)w32_global_options_release;
+        w32_global_options_vtbl[3] = (void*)w32_global_options_set;
+        w32_global_options_vtbl[4] = (void*)w32_global_options_query;
+    }
+    struct W32GlobalOptions* options =
+        (struct W32GlobalOptions*)w32_alloc((int)sizeof(*options), 1);
+    if (!options) return W32_E_OUTOFMEMORY;
+    options->vtbl = w32_global_options_vtbl;
+    options->ref_count = 1;
+    *out = options;
+    return W32_S_OK;
+}
+
 // ---- class factories and CoCreateInstance -----------------------------
 // Built-in registered classes: CLSID_ShellDesktop and
 // CLSID_TaskbandPin.
@@ -3788,6 +3866,9 @@ W32_SHELL_HELPER w32_hresult w32_shell_create_instance(
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) {
         return w32_taskband_pin_create(iid, out);
     }
+    if (w32_guid_equal(clsid, &w32_clsid_global_options)) {
+        return w32_global_options_create(iid, out);
+    }
     if (w32_guid_equal(clsid, &w32_clsid_app_resolver)) {
         return w32_app_resolver_create(iid, out);
     }
@@ -3863,6 +3944,7 @@ static void w32_class_factory_init_vtbl(void) {
 W32_SHELL_HELPER int w32_shell_class_registered(const W32Guid* clsid) {
     if (w32_guid_equal(clsid, &w32_clsid_shell_desktop)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_taskband_pin)) return 1;
+    if (w32_guid_equal(clsid, &w32_clsid_global_options)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_app_resolver)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_acc_prop_services)) return 1;
     if (w32_guid_equal(clsid, &w32_clsid_rebar_band_site)) return 1;

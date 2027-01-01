@@ -1912,6 +1912,62 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shcore", "SHCreateStreamOnFileEx", w32_SHCreateStreamOnFileEx),
     W32_SYM("shlwapi", "SHCreateStreamOnFileW", w32_SHCreateStreamOnFileW),
     W32_SYM("shlwapi", "SHCreateThread", w32_SHCreateThread),
+    // Ordinal-only forms used by the Windows 7 shell (published
+    // ordinal lists): #16 SHCreateThread, #154 StrCmpNICW,
+    // #460 SHExpandEnvironmentStringsW, #618 SHWindowsPolicy.
+    W32_SYM("shlwapi", "#16", w32_SHCreateThread),
+    W32_SYM("shlwapi", "#154", w32_StrCmpNICW),
+    W32_SYM("shlwapi", "#460", w32_SHExpandEnvironmentStringsW),
+    W32_SYM("shlwapi", "#618", w32_SHWindowsPolicy),
+    W32_SYM("shlwapi", "SHWindowsPolicy", w32_SHWindowsPolicy),
+    // shell32 #660 FileIconInit, #176 SHSetInstanceExplorer
+    // (process reference, same state as SetProcessReference).
+    W32_SYM("shell32", "#660", w32_FileIconInit),
+    W32_SYM("shell32", "FileIconInit", w32_FileIconInit),
+    W32_SYM("shell32", "#176", w32_SHSetInstanceExplorer),
+    W32_SYM("shell32", "SHSetInstanceExplorer", w32_SHSetInstanceExplorer),
+    W32_SYM("shell32", "SHGetInstanceExplorer", w32_SHGetInstanceExplorer),
+    // Ordinal forms the Windows 7 shell imports (published lists):
+    // shlwapi #219 QISearch, #24 SHStringFromGUIDW, #184/#213
+    // IStream_Read/Reset, #630 SHRegGetBoolValueFromHKCUHKLM;
+    // shell32 #165 SHCreateDirectory, #155 ILFree.
+    W32_SYM("shlwapi", "#219", w32_QISearch),
+    W32_SYM("shlwapi", "QISearch", w32_QISearch),
+    W32_SYM("shlwapi", "#24", w32_StringFromGUID2),
+    W32_SYM("shlwapi", "SHStringFromGUIDW", w32_StringFromGUID2),
+    W32_SYM("shlwapi", "#184", w32_IStream_Read),
+    W32_SYM("shlwapi", "#213", w32_IStream_Reset),
+    W32_SYM("shlwapi", "#630", w32_SHRegGetBoolValueFromHKCUHKLM),
+    W32_SYM("shell32", "#165", w32_SHCreateDirectory),
+    W32_SYM("shell32", "#155", w32_ILFree),
+    W32_SYM("msvcrt", "iswalpha", w32_crt_iswalpha),
+    W32_SYM("powrprof", "PowerDeterminePlatformRole",
+            w32_PowerDeterminePlatformRole),
+    W32_SYM("dui70", "InitProcessPriv", w32_DuiInitProcessPriv),
+    W32_SYM("dui70", "InitThread", w32_DuiInitThread),
+    // More ordinal forms (published lists): shlwapi #172/#174/
+    // #199 IUnknown_GetWindow/SetSite/Set, #158 StrCmpICW,
+    // #629 SHRegGetValueFromHKCUHKLM, #635/#491 SHGetShellKey(Ex);
+    // shell32 #17 ILRemoveLastID, #723 SHCreateSessionKey,
+    // #727 SHGetImageList.
+    W32_SYM("shlwapi", "#172", w32_IUnknown_GetWindow),
+    W32_SYM("shlwapi", "IUnknown_GetWindow", w32_IUnknown_GetWindow),
+    W32_SYM("shlwapi", "#174", w32_IUnknown_SetSite),
+    W32_SYM("shlwapi", "IUnknown_SetSite", w32_IUnknown_SetSite),
+    W32_SYM("shlwapi", "#199", w32_IUnknown_Set),
+    W32_SYM("shlwapi", "IUnknown_Set", w32_IUnknown_Set),
+    W32_SYM("shlwapi", "#158", w32_StrCmpICW),
+    W32_SYM("shlwapi", "#629", w32_SHRegGetValueFromHKCUHKLM),
+    W32_SYM("shlwapi", "SHRegGetValueFromHKCUHKLM",
+            w32_SHRegGetValueFromHKCUHKLM),
+    W32_SYM("shlwapi", "#635", w32_SHGetShellKeyEx),
+    W32_SYM("shlwapi", "SHGetShellKeyEx", w32_SHGetShellKeyEx),
+    W32_SYM("shlwapi", "#491", w32_SHGetShellKey),
+    W32_SYM("shlwapi", "SHGetShellKey", w32_SHGetShellKey),
+    W32_SYM("shell32", "#17", w32_ILRemoveLastID),
+    W32_SYM("shell32", "#723", w32_SHCreateSessionKey),
+    W32_SYM("shell32", "SHCreateSessionKey", w32_SHCreateSessionKey),
+    W32_SYM("shell32", "#727", w32_SHGetImageList),
     W32_SYM("shlwapi", "SHCreateThreadRef", w32_SHCreateThreadRef),
     W32_SYM("shell32", "SHDefExtractIconA", w32_SHDefExtractIconA),
     W32_SYM("shell32", "SHDefExtractIconW", w32_SHDefExtractIconW),

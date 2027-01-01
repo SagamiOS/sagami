@@ -980,6 +980,75 @@ W32_M2_API int w32_RegDeleteKeyValueW(void* key,
     }
     return w32_RegDeleteValueW(opened, value);
 }
+// SHCreateSessionKey (shell32 #723): per-session Explorer key
+// HKCU Explorer SessionInfo key (session 1 in this runtime).
+W32_M2_API w32_hresult w32_SHCreateSessionKey(w32_u32 access,
+                                              void** result) {
+    (void)access;
+    if (!result) return W32_E_POINTER;
+    static const unsigned short path[] = {
+        'S','o','f','t','w','a','r','e','\\','M','i','c','r','o','s',
+        'o','f','t','\\','W','i','n','d','o','w','s','\\','C','u',
+        'r','r','e','n','t','V','e','r','s','i','o','n','\\','E','x',
+        'p','l','o','r','e','r','\\','S','e','s','s','i','o','n',
+        'I','n','f','o','\\','1',0};
+    int status = w32_RegCreateKeyExW(W32_HKEY_CURRENT_USER, path, 0,
+                                     (void*)0, 0, 0, (void*)0, result,
+                                     (w32_u32*)0);
+    return status == 0 ? W32_S_OK : (w32_hresult)(0x80070000u | status);
+}
+// SHGetShellKeyEx (shlwapi #635) / SHGetShellKey (#491): shell
+// registry keys selected by bit masks (root 0xF: 1=HKCU, 2=HKLM;
+// key 0xFF0: 0=Explorer, 0x10=Shell, 0x20=ShellNoRoam,
+// 0x30=Classes; subkey 0xFF000: 0=none, 0x5000=MUICache,
+// 0x6000=FileExts). Unknown mask values fail honestly instead
+// of opening a guessed key.
+W32_M2_API void* w32_SHGetShellKeyEx(w32_u32 shell_key,
+                                      const unsigned short* sub_key,
+                                      int create, w32_u32 access) {
+    (void)access;
+    void* root = (shell_key & 0xFu) == 1 ? W32_HKEY_CURRENT_USER
+               : (shell_key & 0xFu) == 2 ? W32_HKEY_LOCAL_MACHINE
+                                         : (void*)0;
+    const char* key = (void*)0;
+    switch (shell_key & 0xFF0u) {
+        case 0x00: key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"; break;
+        case 0x10: key = "Software\\Microsoft\\Windows\\Shell"; break;
+        case 0x20: key = "Software\\Microsoft\\Windows\\ShellNoRoam"; break;
+        case 0x30: key = "Software\\Classes"; break;
+        default: break;
+    }
+    const char* named_sub = (void*)0;
+    switch (shell_key & 0xFF000u) {
+        case 0x0000: named_sub = ""; break;
+        case 0x5000: named_sub = "\\MUICache"; break;
+        case 0x6000: named_sub = "\\FileExts"; break;
+        default: break;
+    }
+    if (!root || !key || !named_sub) return (void*)0;
+    char narrow[512]; int n = 0;
+    for (const char* p = key; *p && n < 500; ++p) narrow[n++] = *p;
+    for (const char* p = named_sub; *p && n < 500; ++p) narrow[n++] = *p;
+    if (sub_key && sub_key[0] && n < 500) {
+        narrow[n++] = '\\';
+        char sub[256]; w32_copy_wstr(sub, sizeof(sub), sub_key);
+        for (const char* p = sub; *p && n < 500; ++p) narrow[n++] = *p;
+    }
+    narrow[n] = 0;
+    unsigned short wide[512];
+    for (int i = 0; i <= n; ++i) wide[i] = (unsigned char)narrow[i];
+    void* result = (void*)0;
+    int status = create
+        ? w32_RegCreateKeyExW(root, wide, 0, (void*)0, 0, 0, (void*)0,
+                              &result, (w32_u32*)0)
+        : w32_RegOpenKeyExW(root, wide, 0, 0, &result);
+    return status == 0 ? result : (void*)0;
+}
+W32_M2_API void* w32_SHGetShellKey(w32_u32 shell_key,
+                                   const unsigned short* sub_key,
+                                   int create) {
+    return w32_SHGetShellKeyEx(shell_key, sub_key, create, 0);
+}
 W32_M2_API int w32_SHRegGetValueFromHKCUHKLM(
     const unsigned short* sub_key, const unsigned short* value,
     w32_u32 flags, w32_u32* type, void* data, w32_u32* size) {
@@ -1957,12 +2026,59 @@ W32_M2_API w32_u32 w32_SHExpandEnvironmentStringsW(
     const unsigned short* src, unsigned short* dst, w32_u32 size) {
     return w32_ExpandEnvironmentStringsW(src, dst, size);
 }
-// Signatures of the next three are not documented well enough to
+// Task-pool signatures below are not documented well enough to
 // dereference their arguments; they fail / count honestly instead
 // of guessing at a task-pool ABI this runtime does not have.
+// Process reference (SetProcessReference / SHSetInstanceExplorer):
+// the shell hands over an IUnknown that keeps the process alive;
+// the runtime stores it with a real AddRef and hands it back
+// through SHGetInstanceExplorer / GetProcessReference.
+static void* w32_m2_process_reference __attribute__((used));
 W32_M2_API w32_hresult w32_SetProcessReference(void** reference) {
-    (void)reference;
-    return W32_E_NOTIMPL;
+    if (!reference) return W32_E_POINTER;
+    void* next = *reference;
+    if (next) {
+        void** vtbl = *(void***)next;
+        ((w32_u32 (*)(void*))vtbl[1])(next); // AddRef
+    }
+    void* old = w32_m2_process_reference;
+    w32_m2_process_reference = next;
+    if (old) {
+        void** vtbl = *(void***)old;
+        ((w32_u32 (*)(void*))vtbl[2])(old); // Release
+    }
+    return W32_S_OK;
+}
+W32_M2_API void w32_SHSetInstanceExplorer(void* unknown) {
+    void* reference = unknown;
+    w32_SetProcessReference(&reference);
+}
+W32_M2_API w32_hresult w32_SHGetInstanceExplorer(void** out) {
+    if (!out) return W32_E_POINTER;
+    *out = w32_m2_process_reference;
+    if (!*out) return W32_E_FAIL;
+    void** vtbl = *(void***)*out;
+    ((w32_u32 (*)(void*))vtbl[1])(*out); // AddRef
+    return W32_S_OK;
+}
+// SHWindowsPolicy (shlwapi #618): BOOL for a policy GUID. No
+// Windows policy store exists here, so no policy is in force;
+// the GUID is traced so the queried policy stays visible.
+W32_M2_API int w32_SHWindowsPolicy(const void* policy_id) {
+    print("win32 trace: SHWindowsPolicy id=");
+    if (policy_id) w32_print_guid((const W32Guid*)policy_id);
+    else print("(null)");
+    print(" -> FALSE (no policy store)\n");
+    return 0;
+}
+// FileIconInit (shell32 #660): initialises the shell icon
+// cache. Icons are extracted on demand in this runtime, so
+// initialisation is recording the restore flag and succeeding.
+static int w32_m2_file_icon_init __attribute__((used));
+W32_M2_API int w32_FileIconInit(int restore_cache) {
+    (void)restore_cache;
+    w32_m2_file_icon_init = 1;
+    return 1; // TRUE
 }
 W32_M2_API w32_u32 w32_SHTaskPoolGetUniqueContext(void) {
     return ++w32_m2_taskpool_context;
@@ -2165,6 +2281,23 @@ W32_M2_API void w32_RaiseFailFastException(void* exception_record,
     if (exception_record) code = *(w32_u32*)exception_record;
     print("win32: RaiseFailFastException, terminating\n");
     w32_ExitProcess(code);
+}
+W32_M2_API int w32_PowerDeterminePlatformRole(void) {
+    return 1; // PlatformRoleDesktop
+}
+// DUI70 DirectUI initialisation: no DirectUI element tree is
+// hosted here, but process/thread initialisation state is real
+// bookkeeping; element creation APIs still fail honestly.
+static int w32_m2_dui_process_init __attribute__((used));
+static int w32_m2_dui_thread_init __attribute__((used));
+W32_M2_API int w32_DuiInitProcessPriv(void) {
+    w32_m2_dui_process_init = 1;
+    return 1; // TRUE
+}
+W32_M2_API int w32_DuiInitThread(void) {
+    if (!w32_m2_dui_process_init) return 0;
+    w32_m2_dui_thread_init = 1;
+    return 1; // TRUE
 }
 W32_M2_API int w32_PowerDeterminePlatformRoleEx(w32_u32 version) {
     if (version != 1 && version != 2) return 0; // PlatformRoleUnspecified
