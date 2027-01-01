@@ -8,6 +8,16 @@ ImageList_Destroy
 ImageList_Draw
 ImageList_GetImageCount
 ImageList_Remove
+ImageList_DrawEx
+ImageList_GetIconSize
+ImageList_SetIconSize
+ImageList_SetBkColor
+ImageList_GetBkColor
+ImageList_Replace
+ImageList_SetImageCount
+ImageList_AddIcon
+ImageList_ReplaceIcon
+ImageList_GetIcon
 CreateStatusWindowW
 CreateStatusWindowA
 DefSubclassProc

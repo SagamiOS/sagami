@@ -2414,8 +2414,19 @@ W32_ES_API w32_hresult w32_Shell_NotifyIconGetRect(const void* identifier,
     if (!identifier || !rect) return W32_E_POINTER;
     w32_u32 size = *(const w32_u32*)identifier;
     if (size < 8) return W32_E_INVALIDARG;
-    // Shell_NotifyIcon cannot add icons (no notification area),
-    // so no icon rectangle exists to report.
+    // NOTIFYICONIDENTIFIER: cbSize, hWnd, uID, guidItem.
+    const unsigned char* id = (const unsigned char*)identifier;
+    void* hwnd = size >= 16 ? *(void* const*)(id + 8) : (void*)0;
+    w32_u32 uid = size >= 24 ? *(const w32_u32*)(id + 16) : 0;
+    int has_guid = size >= 40;
+    int window_index = hwnd ? w32_index_of(hwnd) : -1;
+    if (w32_notify_icon_rect(window_index, uid,
+                             has_guid ? id + 24 : (void*)0, has_guid,
+                             (int*)rect))
+        return W32_S_OK;
+    if (has_guid && w32_notify_icon_rect(window_index, uid,
+                                         (void*)0, 0, (int*)rect))
+        return W32_S_OK;
     return W32_ES_HR_WIN32(1168); // ERROR_NOT_FOUND
 }
 

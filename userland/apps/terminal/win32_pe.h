@@ -459,7 +459,18 @@ static void w32_apply_relocations(unsigned char* image,
 }
 
 static void w32_reset_runtime(void) {
-    for (int i = 0; i < W32_MAX_WINDOWS; ++i) w32_windows[i].used = 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        w32_windows[i].used = 0;
+        w32_toolbar_count[i] = 0;
+        w32_toolbar_button_w[i] = 0;
+        w32_toolbar_button_h[i] = 0;
+        w32_toolbar_bitmap_w[i] = 0;
+        w32_toolbar_bitmap_h[i] = 0;
+        w32_toolbar_struct_size[i] = 0;
+        w32_toolbar_image_list[i] = (void*)0;
+        w32_toolbar_hot_image_list[i] = (void*)0;
+        w32_toolbar_disabled_image_list[i] = (void*)0;
+    }
     for (int i = 0; i < W32_MAX_CLASSES; ++i) w32_classes[i].used = 0;
     for (int i = 0; i < W32_MAX_TIMERS; ++i) w32_timers[i].used = 0;
     for (int i = 0; i < W32_MAX_GDI; ++i) w32_gdi[i].used = 0;

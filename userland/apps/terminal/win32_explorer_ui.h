@@ -2320,8 +2320,11 @@ static W32_API w32_hresult w32_DrawThemeBackground(
         int right_w = w - gap - left_w;
         int top_h = (h - gap) * 46 / 100;
         int bottom_h = h - gap - top_h;
+        // Light taskbar at rest: the pearl is dark (white on
+        // the light strip was invisible); hot/pressed it sits
+        // on the dark/accent ground and turns white.
         w32_u32 glyph = state >= 2 ? w32_rgb(255, 255, 255)
-                                   : w32_rgb(242, 242, 242);
+                                   : w32_rgb(0, 0, 0);
         w32_fill_rect(&c, rect->left, rect->top, left_w, top_h, glyph);
         w32_fill_rect(&c, rect->left + left_w + gap, rect->top,
                       right_w, top_h, glyph);
@@ -3010,7 +3013,74 @@ static W32_API w32_hresult w32_DwmSetPresentParameters(
 }
 
 // ---- reset -------------------------------------------------------------
+static int w32_ui_draw_hicon(void* handle, struct W32Canvas* c,
+                             int x, int y, int w, int h) {
+    int stock_id;
+    struct W32Icon* icon = w32_ui_icon_of(handle, &stock_id);
+    if (!icon && stock_id < 0) return 0;
+    if (icon && icon->color_bitmap) {
+        int bi = w32_gdi_index(icon->color_bitmap, W32_GDI_BITMAP);
+        if (bi >= 0 && w32_gdi[bi].pixels) {
+            int sw = w32_gdi[bi].width, sh = w32_gdi[bi].height;
+            for (int j = 0; j < h; ++j)
+                for (int i = 0; i < w; ++i) {
+                    w32_u32 pixel =
+                        w32_gdi[bi].pixels[(j * sh / h) * sw +
+                                           i * sw / w];
+                    if ((pixel >> 24) == 0 && pixel != 0) {
+                        // 24bpp-style pixel: opaque.
+                        pixel |= 0xFF000000u;
+                    }
+                    if (pixel == 0) continue;
+                    w32_canvas_put(c, x + i, y + j, pixel);
+                }
+            return 1;
+        }
+    }
+    w32_ui_draw_generic_icon(c, x, y, w, h);
+    return 1;
+}
+// ImageList icon entry points (the image-list table lives in
+// win32_explorer_user.h; icons live here).
+static W32_API int w32_ImageList_AddIcon(void* list, void* icon) {
+    struct W32ImageList* il = w32_image_list_of(list);
+    if (!il) return -1;
+    void* color = (void*)0;
+    struct W32IconInfo info;
+    if (w32_GetIconInfo(icon, &info)) color = info.color_bitmap;
+    int at = w32_ImageList_Add(list, color,
+                               info.mask_bitmap);
+    if (info.color_bitmap) w32_DeleteObject(info.color_bitmap);
+    if (info.mask_bitmap) w32_DeleteObject(info.mask_bitmap);
+    return at;
+}
+static W32_API int w32_ImageList_ReplaceIcon(void* list, int index,
+                                             void* icon) {
+    struct W32ImageList* il = w32_image_list_of(list);
+    if (!il || index < 0 || index >= il->count) return -1;
+    struct W32IconInfo info;
+    if (!w32_GetIconInfo(icon, &info)) return -1;
+    int ok = w32_ImageList_Replace(list, index, info.color_bitmap,
+                                   info.mask_bitmap);
+    if (info.color_bitmap) w32_DeleteObject(info.color_bitmap);
+    if (info.mask_bitmap) w32_DeleteObject(info.mask_bitmap);
+    return ok ? index : -1;
+}
+static W32_API void* w32_ImageList_GetIcon(void* list, int index,
+                                           w32_u32 flags) {
+    (void)flags;
+    struct W32ImageList* il = w32_image_list_of(list);
+    if (!il || index < 0 || index >= il->count) return (void*)0;
+    struct W32IconInfo info;
+    info.is_icon = 1;
+    info.hotspot_x = 0;
+    info.hotspot_y = 0;
+    info.mask_bitmap = il->masks[index];
+    info.color_bitmap = il->images[index];
+    return w32_CreateIconIndirect(&info);
+}
 static void w32_explorer_ui_reset(void) {
+    w32_toolbar_hicon_hook = w32_ui_draw_hicon;
     w32_compositor_reset();
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
         w32_display_affinity[i] = 0;

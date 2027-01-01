@@ -1333,7 +1333,10 @@ struct W32ImageList {
     int used;
     int width, height;
     int count;
+    w32_u32 flags;
+    w32_u32 bk_color; // COLORREF, CLR_NONE = transparent
     void* images[W32_MAX_IMAGES];
+    void* masks[W32_MAX_IMAGES];
 };
 static struct W32ImageList w32_image_lists[W32_MAX_IMAGE_LISTS];
 static struct W32ImageList* w32_image_list_of(void* handle) {
@@ -1343,13 +1346,65 @@ static struct W32ImageList* w32_image_list_of(void* handle) {
     struct W32ImageList* list = &w32_image_lists[v - 0x5300];
     return list->used ? list : (struct W32ImageList*)0;
 }
+static int w32_image_list_draw_scaled(void* handle, int index,
+                                      struct W32Canvas* canvas, int x,
+                                      int y, int w, int h) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list || !canvas || index < 0 || index >= list->count ||
+        w <= 0 || h <= 0)
+        return 0;
+    int bmp = w32_gdi_index(list->images[index], W32_GDI_BITMAP);
+    if (bmp < 0 || !w32_gdi[bmp].pixels) return 0;
+    struct W32GdiObject* image = &w32_gdi[bmp];
+    int mask_bmp = list->masks[index]
+        ? w32_gdi_index(list->masks[index], W32_GDI_BITMAP) : -1;
+    struct W32GdiObject* mask =
+        mask_bmp >= 0 ? &w32_gdi[mask_bmp] : (struct W32GdiObject*)0;
+    // Source cell: a strip bitmap holds count cells side by side
+    // (ImageList_Add of one wide bitmap is how toolbars load a
+    // whole strip); a single-image bitmap is used whole.
+    int cell_w = list->width;
+    int cell_h = list->height;
+    int cell_x = 0;
+    if (image->width >= cell_w * (index + 1) &&
+        image->width > cell_w && list->count > 1)
+        cell_x = index * cell_w;
+    else if (image->width < cell_w)
+        cell_w = image->width;
+    if (image->height < cell_h) cell_h = image->height;
+    if (cell_w <= 0 || cell_h <= 0) return 0;
+    for (int row = 0; row < h; ++row) {
+        int sy = row * cell_h / h;
+        for (int col = 0; col < w; ++col) {
+            int sx = col * cell_w / w;
+            w32_u32 pixel = image->pixels[sy * image->width +
+                                          cell_x + sx];
+            // GDI bitmap storage is frame pixels (AARRGGBB).
+            // A zero alpha with non-zero colour is a legacy
+            // 24bpp-style bitmap: treat as opaque. A fully zero
+            // pixel is transparent.
+            if ((pixel >> 24) == 0) {
+                if (!(pixel & 0x00FFFFFFu)) continue;
+                pixel |= 0xFF000000u;
+            }
+            if (mask && mask->pixels && sx < mask->width &&
+                sy < mask->height) {
+                w32_u32 m = mask->pixels[sy * mask->width + sx];
+                // Mask convention: white = transparent.
+                if ((m & 0x00FFFFFFu) == 0x00FFFFFFu) continue;
+            }
+            w32_canvas_put(canvas, x + col, y + row, pixel);
+        }
+    }
+    return 1;
+}
 static W32_API void* w32_ImageList_Create(int width, int height,
                                           w32_u32 flags, int initial,
                                           int grow) {
-    (void)flags;
     (void)initial;
     (void)grow;
     if (width <= 0 || height <= 0) return (void*)0;
+    w32_toolbar_icon_hook = w32_image_list_draw_scaled;
     for (int i = 0; i < W32_MAX_IMAGE_LISTS; ++i) {
         if (w32_image_lists[i].used) continue;
         struct W32ImageList* list = &w32_image_lists[i];
@@ -1357,17 +1412,24 @@ static W32_API void* w32_ImageList_Create(int width, int height,
         list->width = width;
         list->height = height;
         list->count = 0;
+        list->flags = flags;
+        list->bk_color = 0xFFFFFFFFu; // CLR_NONE
+        for (int j = 0; j < W32_MAX_IMAGES; ++j) {
+            list->images[j] = (void*)0;
+            list->masks[j] = (void*)0;
+        }
         return (void*)(unsigned long)(0x5300 + i);
     }
     return (void*)0;
 }
 static W32_API int w32_ImageList_Add(void* handle, void* bitmap,
                                      void* mask) {
-    (void)mask; // transparency masks are not composited yet
     struct W32ImageList* list = w32_image_list_of(handle);
     if (!list || w32_gdi_index(bitmap, W32_GDI_BITMAP) < 0) return -1;
     if (list->count >= W32_MAX_IMAGES) return -1;
     list->images[list->count] = bitmap;
+    list->masks[list->count] =
+        w32_gdi_index(mask, W32_GDI_BITMAP) >= 0 ? mask : (void*)0;
     return list->count++;
 }
 static W32_API int w32_ImageList_GetImageCount(void* handle) {
@@ -1382,8 +1444,10 @@ static W32_API int w32_ImageList_Remove(void* handle, int index) {
         return 1;
     }
     if (index >= list->count) return 0;
-    for (int i = index + 1; i < list->count; ++i)
+    for (int i = index + 1; i < list->count; ++i) {
         list->images[i - 1] = list->images[i];
+        list->masks[i - 1] = list->masks[i];
+    }
     --list->count;
     return 1;
 }
@@ -1399,20 +1463,71 @@ static W32_API int w32_ImageList_Draw(void* handle, int index, void* hdc,
     (void)style;
     struct W32ImageList* list = w32_image_list_of(handle);
     struct W32DC* dc = w32_dc_of(hdc);
-    if (!list || !dc || index < 0 || index >= list->count) return 0;
-    int bmp = w32_gdi_index(list->images[index], W32_GDI_BITMAP);
-    if (bmp < 0) return 0;
+    if (!list || !dc) return 0;
     struct W32Canvas canvas;
     if (!w32_dc_canvas(dc, &canvas)) return 0;
-    struct W32GdiObject* image = &w32_gdi[bmp];
-    for (int row = 0; row < list->height && row < image->height; ++row) {
-        for (int col = 0; col < list->width && col < image->width;
-             ++col) {
-            w32_canvas_put(&canvas, x + col, y + row,
-                           w32_colorref(
-                               image->pixels[row * image->width + col]));
-        }
-    }
+    return w32_image_list_draw_scaled(handle, index, &canvas, x, y,
+                                      list->width, list->height);
+}
+static W32_API int w32_ImageList_DrawEx(void* handle, int index,
+                                        void* hdc, int x, int y, int dx,
+                                        int dy, w32_u32 bk, w32_u32 fg,
+                                        w32_u32 style) {
+    (void)bk; (void)fg; (void)style;
+    struct W32ImageList* list = w32_image_list_of(handle);
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!list || !dc) return 0;
+    struct W32Canvas canvas;
+    if (!w32_dc_canvas(dc, &canvas)) return 0;
+    return w32_image_list_draw_scaled(
+        handle, index, &canvas, x, y, dx > 0 ? dx : list->width,
+        dy > 0 ? dy : list->height);
+}
+static W32_API int w32_ImageList_GetIconSize(void* handle, int* cx,
+                                             int* cy) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list) return 0;
+    if (cx) *cx = list->width;
+    if (cy) *cy = list->height;
+    return 1;
+}
+static W32_API int w32_ImageList_SetIconSize(void* handle, int cx,
+                                             int cy) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list || cx <= 0 || cy <= 0) return 0;
+    list->width = cx;
+    list->height = cy;
+    list->count = 0; // Windows removes all images on resize
+    return 1;
+}
+static W32_API w32_u32 w32_ImageList_SetBkColor(void* handle,
+                                                w32_u32 color) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list) return 0xFFFFFFFFu;
+    w32_u32 old = list->bk_color;
+    list->bk_color = color;
+    return old;
+}
+static W32_API w32_u32 w32_ImageList_GetBkColor(void* handle) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    return list ? list->bk_color : 0xFFFFFFFFu;
+}
+static W32_API int w32_ImageList_Replace(void* handle, int index,
+                                         void* bitmap, void* mask) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list || index < 0 || index >= list->count ||
+        w32_gdi_index(bitmap, W32_GDI_BITMAP) < 0)
+        return 0;
+    list->images[index] = bitmap;
+    list->masks[index] =
+        w32_gdi_index(mask, W32_GDI_BITMAP) >= 0 ? mask : (void*)0;
+    return 1;
+}
+static W32_API int w32_ImageList_SetImageCount(void* handle,
+                                               w32_u32 count) {
+    struct W32ImageList* list = w32_image_list_of(handle);
+    if (!list || count > W32_MAX_IMAGES) return 0;
+    if ((int)count < list->count) list->count = (int)count;
     return 1;
 }
 

@@ -1497,6 +1497,19 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
     if (win->parent < 0 && !win->message_only && !win->is_desktop)
         w32_shell_hook_notify(W32_HSHELL_WINDOWDESTROYED, index);
     w32_compositor_clear_window(index);
+    if (index >= 0 && index < W32_MAX_WINDOWS) {
+        w32_toolbar_count[index] = 0;
+        w32_toolbar_button_w[index] = 0;
+        w32_toolbar_button_h[index] = 0;
+        w32_toolbar_bitmap_w[index] = 0;
+        w32_toolbar_bitmap_h[index] = 0;
+        w32_toolbar_struct_size[index] = 0;
+        w32_toolbar_image_list[index] = (void*)0;
+        w32_toolbar_hot_image_list[index] = (void*)0;
+        w32_toolbar_disabled_image_list[index] = (void*)0;
+        w32_toolbar_pressed_image_list[index] = (void*)0;
+        w32_toolbar_hot_item[index] = -1;
+    }
     win->used = 0;
     w32_shell_window_destroyed(index);
     if (w32_focus_index >= 0 && !w32_win(w32_focus_index))
@@ -2986,32 +2999,518 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
             if (message == 0x408) { win->scroll_max = (int)lparam; return 0; }
         }
         if (win->control_kind == W32_CTRL_TOOLBAR) {
-            if (message == 0x418) return win->list_count; // BUTTONCOUNT
-            if (message == 0x421) return 0; // AUTOSIZE
-            if (message == 0x430) return 0; // SETIMAGELIST old
-            if ((message == 0x41C || message == 0x44C) && item) {
-                // ADDSTRING: NUL-separated, double-NUL terminated.
+            // Toolbar state is real button state (render.h), not
+            // the string table: TB_ADDSTRING only fills list_items,
+            // TB_ADDBUTTONS/INSERTBUTTON create buttons.
+            if (message == 0x418) // TB_BUTTONCOUNT
+                return w32_toolbar_count[index];
+            if (message == 0x421) return 0; // TB_AUTOSIZE
+            if (message == 0x41E) { // TB_BUTTONSTRUCTSIZE
+                w32_toolbar_struct_size[index] = (int)wparam;
+                return 0;
+            }
+            if (message == 0x41F) { // TB_SETBUTTONSIZE
+                w32_toolbar_button_w[index] =
+                    (short)(lparam & 0xFFFF);
+                w32_toolbar_button_h[index] =
+                    (short)((lparam >> 16) & 0xFFFF);
+                w32_invalidate_all_tops();
+                return 1;
+            }
+            if (message == 0x420) { // TB_SETBITMAPSIZE
+                w32_toolbar_bitmap_w[index] =
+                    (short)(lparam & 0xFFFF);
+                w32_toolbar_bitmap_h[index] =
+                    (short)((lparam >> 16) & 0xFFFF);
+                w32_invalidate_all_tops();
+                return 1;
+            }
+            if (message == 0x43A) { // TB_GETBUTTONSIZE
+                int bw = w32_toolbar_button_w[index];
+                int bh = w32_toolbar_button_h[index];
+                if (bw <= 0) bw = 24;
+                if (bh <= 0) bh = win->h > 6 ? win->h - 6 : win->h;
+                return (w32_i64)(((w32_u32)bh << 16) |
+                                 ((w32_u32)bw & 0xFFFFu));
+            }
+            if (message == 0x43B) { // TB_SETBUTTONWIDTH
+                // cxMin/cxMax are bounds for autosized buttons,
+                // not a fixed width.
+                w32_toolbar_min_width[index] =
+                    (short)(lparam & 0xFFFF);
+                w32_toolbar_max_width[index] =
+                    (short)((lparam >> 16) & 0xFFFF);
+                return 1;
+            }
+            if (message == 0x430 || message == 0x434 ||
+                message == 0x436) { // SET[HOT|DISABLED]IMAGELIST
+                void** slot = message == 0x430
+                    ? &w32_toolbar_image_list[index]
+                    : message == 0x434
+                        ? &w32_toolbar_hot_image_list[index]
+                        : &w32_toolbar_disabled_image_list[index];
+                void* old = *slot;
+                *slot = (void*)(unsigned long)lparam;
+                w32_invalidate_all_tops();
+                return (w32_i64)(unsigned long)old;
+            }
+            if (message == 0x431 || message == 0x435 ||
+                message == 0x437) { // GET[HOT|DISABLED]IMAGELIST
+                void* list = message == 0x431
+                    ? w32_toolbar_image_list[index]
+                    : message == 0x435
+                        ? w32_toolbar_hot_image_list[index]
+                        : w32_toolbar_disabled_image_list[index];
+                return (w32_i64)(unsigned long)list;
+            }
+            if ((message == 0x41C || message == 0x44D) && item) {
+                // TB_ADDSTRINGA/W: NUL-separated, double-NUL
+                // terminated. Returns the first string index.
+                if ((unsigned long)item < 0x10000) return -1;
+                int first = win->list_count;
                 int added = 0;
-                if (message == 0x44C) {
-                    const unsigned short* p = (const unsigned short*)item;
-                    while (*p && win->list_count < 24) {
+                if (message == 0x44D) {
+                    const unsigned short* q =
+                        (const unsigned short*)item;
+                    while (*q && win->list_count < 24) {
                         w32_copy_wstr(win->list_items[win->list_count],
-                                      64, p);
+                                      64, q);
                         ++win->list_count; ++added;
-                        while (*p) ++p;
-                        ++p;
+                        while (*q) ++q;
+                        ++q;
                     }
                 } else {
-                    const char* p = (const char*)item;
-                    while (*p && win->list_count < 24) {
+                    const char* q = (const char*)item;
+                    while (*q && win->list_count < 24) {
                         w32_copy_str(win->list_items[win->list_count],
-                                     64, p);
+                                     64, q);
                         ++win->list_count; ++added;
-                        while (*p) ++p;
-                        ++p;
+                        while (*q) ++q;
+                        ++q;
                     }
                 }
-                w32_invalidate_all_tops(); return added;
+                w32_invalidate_all_tops();
+                return added ? first : -1;
+            }
+            if ((message == 0x414 || message == 0x444 ||
+                 message == 0x415 || message == 0x443) && item) {
+                // TB_ADDBUTTONSA/W (wparam=count) /
+                // TB_INSERTBUTTONA/W (wparam=index).
+                // TBBUTTON (x64): iBitmap +0, idCommand +4,
+                // fsState +8, fsStyle +9, dwData +16, iString +24.
+                int wide = message == 0x444 || message == 0x443;
+                int insert = message == 0x415 || message == 0x443;
+                int count = insert ? 1 : (int)wparam;
+                int at = insert ? (int)wparam
+                                : w32_toolbar_count[index];
+                if (count < 0 || at < 0 ||
+                    at > w32_toolbar_count[index] ||
+                    w32_toolbar_count[index] + count >
+                        W32_TB_MAX_BUTTONS)
+                    return 0;
+                for (int i = w32_toolbar_count[index] - 1;
+                     i >= at; --i)
+                    w32_toolbar_buttons[index][i + count] =
+                        w32_toolbar_buttons[index][i];
+                for (int i = 0; i < count; ++i) {
+                    const unsigned char* b = item + i * 32;
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][at + i];
+                    btn->image = *(const int*)(b + 0);
+                    btn->id = *(const int*)(b + 4);
+                    btn->state = b[8];
+                    btn->style = b[9];
+                    btn->data =
+                        (unsigned long)*(const w32_u64*)(b + 16);
+                    btn->string_value =
+                        (long)*(const w32_i64*)(b + 24);
+                    btn->icon = (void*)0;
+                    btn->text[0] = 0;
+                    if (btn->string_value > 0xFFFF) {
+                        if (wide)
+                            w32_copy_wstr(
+                                btn->text, 64,
+                                (const unsigned short*)(unsigned long)
+                                    btn->string_value);
+                        else
+                            w32_copy_str(
+                                btn->text, 64,
+                                (const char*)(unsigned long)
+                                    btn->string_value);
+                    } else if (btn->string_value >= 0 &&
+                               btn->string_value < win->list_count) {
+                        w32_copy_str(
+                            btn->text, 64,
+                            win->list_items[btn->string_value]);
+                    }
+                }
+                w32_toolbar_count[index] += count;
+                w32_invalidate_all_tops();
+                return 1;
+            }
+            if (message == 0x416) { // TB_DELETEBUTTON
+                int at = (int)wparam;
+                if (at < 0 || at >= w32_toolbar_count[index])
+                    return 0;
+                for (int i = at + 1;
+                     i < w32_toolbar_count[index]; ++i)
+                    w32_toolbar_buttons[index][i - 1] =
+                        w32_toolbar_buttons[index][i];
+                --w32_toolbar_count[index];
+                w32_invalidate_all_tops();
+                return 1;
+            }
+            if (message == 0x417 && item) { // TB_GETBUTTON
+                int at = (int)wparam;
+                if (at < 0 || at >= w32_toolbar_count[index])
+                    return 0;
+                struct W32ToolbarButton* btn =
+                    &w32_toolbar_buttons[index][at];
+                unsigned char* b = (unsigned char*)item;
+                for (int i = 0; i < 32; ++i) b[i] = 0;
+                *(int*)(b + 0) = btn->image;
+                *(int*)(b + 4) = btn->id;
+                b[8] = btn->state;
+                b[9] = btn->style;
+                *(w32_u64*)(b + 16) = btn->data;
+                *(w32_i64*)(b + 24) = btn->string_value;
+                return 1;
+            }
+            if (message == 0x419) { // TB_COMMANDTOINDEX
+                for (int i = 0; i < w32_toolbar_count[index]; ++i)
+                    if (w32_toolbar_buttons[index][i].id ==
+                        (int)wparam)
+                        return i;
+                return -1;
+            }
+            if (message == 0x41D && item) { // TB_GETITEMRECT
+                int at = (int)wparam;
+                if (at < 0 || at >= w32_toolbar_count[index])
+                    return 0;
+                int tx = 4;
+                int tw = 0;
+                for (int i = 0; i <= at; ++i) {
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][i];
+                    tw = (btn->style & 0x01)
+                        ? 8 : w32_toolbar_button_w[index];
+                    if (tw <= 0) {
+                        tw = w32_text_width_scaled(btn->text, -1,
+                                                   15) + 16;
+                        if (btn->image >= 0 && tw < 28) tw = 28;
+                        if (tw < 24) tw = 24;
+                    }
+                    if (i < at) tx += tw + 3;
+                }
+                int th = w32_toolbar_button_h[index];
+                if (th <= 0 || th > win->h - 4) th = win->h - 6;
+                if (th < 1) th = win->h;
+                int ty = (win->h - th) / 2;
+                int* rect = (int*)item;
+                rect[0] = tx; rect[1] = ty;
+                rect[2] = tx + tw; rect[3] = ty + th;
+                return 1;
+            }
+            if (message >= 0x401 && message <= 0x412) {
+                // State queries/toggles address buttons by id.
+                int at = -1;
+                for (int i = 0; i < w32_toolbar_count[index]; ++i)
+                    if (w32_toolbar_buttons[index][i].id ==
+                        (int)wparam)
+                        at = i;
+                if (message == 0x412) // TB_GETSTATE
+                    return at < 0 ? -1
+                        : w32_toolbar_buttons[index][at].state;
+                if (at < 0) return 0;
+                struct W32ToolbarButton* btn =
+                    &w32_toolbar_buttons[index][at];
+                int bit = 0;
+                if (message == 0x401 || message == 0x409)
+                    bit = 0x04; // ENABLED
+                else if (message == 0x402 || message == 0x40A)
+                    bit = 0x01; // CHECKED
+                else if (message == 0x403 || message == 0x40B)
+                    bit = 0x02; // PRESSED
+                else if (message == 0x404 || message == 0x40C)
+                    bit = 0x08; // HIDDEN
+                else if (message == 0x405 || message == 0x40D)
+                    bit = 0x10; // INDETERMINATE
+                else if (message == 0x406 || message == 0x40E)
+                    bit = 0x80; // MARKED
+                if (message >= 0x409 && message <= 0x40E)
+                    return (btn->state & bit) != 0;
+                if (message == 0x411) // TB_SETSTATE
+                    btn->state = (unsigned char)lparam;
+                else if (bit) {
+                    if (lparam) btn->state |= (unsigned char)bit;
+                    else btn->state &= (unsigned char)~bit;
+                } else return 0;
+                w32_invalidate_all_tops();
+                return 1;
+            }
+            if (message == 0x42A) { // TB_SETCMDID
+                int at = (int)wparam;
+                if (at < 0 || at >= w32_toolbar_count[index])
+                    return 0;
+                w32_toolbar_buttons[index][at].id = (int)lparam;
+                return 1;
+            }
+            if (message == 0x42B) { // TB_CHANGEBITMAP
+                for (int i = 0; i < w32_toolbar_count[index]; ++i) {
+                    if (w32_toolbar_buttons[index][i].id !=
+                        (int)wparam)
+                        continue;
+                    w32_toolbar_buttons[index][i].image =
+                        (short)(lparam & 0xFFFF);
+                    w32_invalidate_all_tops();
+                    return 1;
+                }
+                return 0;
+            }
+            if (message == 0x42C) { // TB_GETBITMAP
+                for (int i = 0; i < w32_toolbar_count[index]; ++i)
+                    if (w32_toolbar_buttons[index][i].id ==
+                        (int)wparam)
+                        return w32_toolbar_buttons[index][i].image;
+                return -1;
+            }
+            if ((message == 0x42D || message == 0x44B) && item) {
+                // TB_GETBUTTONTEXTA/W (wparam=id, lparam=buffer)
+                for (int i = 0; i < w32_toolbar_count[index]; ++i) {
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][i];
+                    if (btn->id != (int)wparam) continue;
+                    if (message == 0x44B)
+                        return w32_copy_to_wstr(
+                            (unsigned short*)item, 64, btn->text);
+                    w32_copy_str((char*)item, 64, btn->text);
+                    int len = 0;
+                    while (btn->text[len]) ++len;
+                    return len;
+                }
+                return -1;
+            }
+            if ((message == 0x43F || message == 0x440 ||
+                 message == 0x441 || message == 0x442) && item) {
+                // TB_[GET|SET]BUTTONINFO[W|A]. TBBUTTONINFO
+                // (x64): cbSize +0, dwMask +4, idCommand +8,
+                // iImage +12, fsState +16, fsStyle +17, cx +18,
+                // lParam +24, pszText +32, cchText +40.
+                int get = message == 0x43F || message == 0x441;
+                int wide = message == 0x43F || message == 0x440;
+                unsigned char* info = (unsigned char*)item;
+                w32_u32 mask = *(const w32_u32*)(info + 4);
+                int at = -1;
+                if (mask & 0x80000000u) { // TBIF_BYINDEX
+                    at = (int)wparam;
+                    if (at < 0 || at >= w32_toolbar_count[index])
+                        at = -1;
+                } else {
+                    for (int i = 0;
+                         i < w32_toolbar_count[index]; ++i)
+                        if (w32_toolbar_buttons[index][i].id ==
+                            (int)wparam)
+                            at = i;
+                }
+                if (at < 0) return -1;
+                struct W32ToolbarButton* btn =
+                    &w32_toolbar_buttons[index][at];
+                if (get) {
+                    if (mask & 0x01) // TBIF_IMAGE
+                        *(int*)(info + 12) = btn->image;
+                    if (mask & 0x04) info[16] = btn->state;
+                    if (mask & 0x08) info[17] = btn->style;
+                    if (mask & 0x10)
+                        *(w32_u64*)(info + 24) = btn->data;
+                    if (mask & 0x20)
+                        *(int*)(info + 8) = btn->id;
+                    if (mask & 0x40) {
+                        int tw = w32_toolbar_button_w[index];
+                        *(unsigned short*)(info + 18) =
+                            (unsigned short)(tw > 0 ? tw : 24);
+                    }
+                    if ((mask & 0x02) &&
+                        *(void* const*)(info + 32)) {
+                        int cap = *(const int*)(info + 40);
+                        if (cap > 0) {
+                            if (wide)
+                                w32_copy_to_wstr(
+                                    *(unsigned short**)(info + 32),
+                                    cap, btn->text);
+                            else
+                                w32_copy_str(
+                                    *(char**)(info + 32), cap,
+                                    btn->text);
+                        }
+                    }
+                } else {
+                    if (mask & 0x01)
+                        btn->image = *(const int*)(info + 12);
+                    if (mask & 0x04) btn->state = info[16];
+                    if (mask & 0x08) btn->style = info[17];
+                    if (mask & 0x10)
+                        btn->data =
+                            (unsigned long)*(const w32_u64*)(info + 24);
+                    if (mask & 0x20)
+                        btn->id = *(const int*)(info + 8);
+                    if ((mask & 0x02) &&
+                        *(void* const*)(info + 32)) {
+                        if (wide)
+                            w32_copy_wstr(
+                                btn->text, 64,
+                                *(const unsigned short* const*)
+                                    (info + 32));
+                        else
+                            w32_copy_str(
+                                btn->text, 64,
+                                *(const char* const*)(info + 32));
+                    }
+                    w32_invalidate_all_tops();
+                }
+                return at;
+            }
+            if (message == 0x423) // TB_GETTOOLTIPS
+                return (w32_i64)(unsigned long)
+                    w32_toolbar_tooltips[index];
+            if (message == 0x424) { // TB_SETTOOLTIPS
+                w32_toolbar_tooltips[index] =
+                    (void*)(unsigned long)wparam;
+                return 0;
+            }
+            if (message == 0x425) { // TB_SETPARENT
+                void* old = w32_toolbar_parent[index];
+                w32_toolbar_parent[index] =
+                    (void*)(unsigned long)wparam;
+                return (w32_i64)(unsigned long)old;
+            }
+            if (message == 0x427) { // TB_SETROWS
+                w32_toolbar_rows[index] = (short)(wparam & 0xFFFF);
+                return 0;
+            }
+            if (message == 0x428) // TB_GETROWS
+                return w32_toolbar_rows[index] > 0
+                    ? w32_toolbar_rows[index] : 1;
+            if (message == 0x429) // TB_GETBITMAPFLAGS
+                return w32_toolbar_bitmap_w[index] > 16 ? 1 : 0;
+            if (message == 0x42F) { // TB_SETINDENT
+                w32_toolbar_indent[index] = (int)wparam;
+                return 1;
+            }
+            if (message == 0x43C) { // TB_SETMAXTEXTROWS
+                w32_toolbar_max_text_rows[index] = (int)wparam;
+                return 1;
+            }
+            if (message == 0x43D) // TB_GETTEXTROWS
+                return w32_toolbar_max_text_rows[index];
+            if (message == 0x445) { // TB_HITTEST (POINT* in lparam)
+                if (!item) return -1;
+                int px = *(const int*)item;
+                int py = *(const int*)(item + 4);
+                int tx = 4;
+                for (int i = 0; i < w32_toolbar_count[index];
+                     ++i) {
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][i];
+                    int tw = (btn->style & 0x01)
+                        ? 8 : w32_toolbar_button_w[index];
+                    if (tw <= 0) {
+                        tw = w32_text_width_scaled(btn->text, -1,
+                                                   15) + 16;
+                        if (tw < 24) tw = 24;
+                    }
+                    if (px >= tx && px < tx + tw && py >= 0 &&
+                        py < win->h)
+                        return i;
+                    tx += tw + 3;
+                }
+                return -1;
+            }
+            if (message == 0x447) // TB_GETHOTITEM
+                return w32_toolbar_hot_item[index];
+            if (message == 0x448) { // TB_SETHOTITEM
+                int old = w32_toolbar_hot_item[index];
+                w32_toolbar_hot_item[index] = (int)wparam;
+                return old;
+            }
+            if (message == 0x454) { // TB_SETEXTENDEDSTYLE
+                int old = w32_toolbar_extended_style[index];
+                w32_toolbar_extended_style[index] =
+                    (old & ~(int)wparam) | ((int)lparam & (int)wparam);
+                return old;
+            }
+            if (message == 0x455) // TB_GETEXTENDEDSTYLE
+                return w32_toolbar_extended_style[index];
+            if (message == 0x456) // TB_GETPADDING
+                return (w32_i64)(((w32_u32)w32_toolbar_pad_y[index]
+                                  << 16) |
+                                 ((w32_u32)w32_toolbar_pad_x[index] &
+                                  0xFFFFu));
+            if (message == 0x457) { // TB_SETPADDING
+                int old = (w32_toolbar_pad_y[index] << 16) |
+                          (w32_toolbar_pad_x[index] & 0xFFFF);
+                w32_toolbar_pad_x[index] =
+                    (short)(lparam & 0xFFFF);
+                w32_toolbar_pad_y[index] =
+                    (short)((lparam >> 16) & 0xFFFF);
+                return old;
+            }
+            if (message == 0x460) { // TB_SETLISTGAP
+                w32_toolbar_list_gap[index] = (int)wparam;
+                return 0;
+            }
+            if (message == 0x462) // TB_GETIMAGELISTCOUNT
+                return w32_toolbar_image_list[index] ? 1 : 0;
+            if (message == 0x463 && item) { // TB_GETIDEALSIZE
+                int total = 4;
+                for (int i = 0; i < w32_toolbar_count[index];
+                     ++i) {
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][i];
+                    int tw = (btn->style & 0x01)
+                        ? 8 : w32_toolbar_button_w[index];
+                    if (tw <= 0) {
+                        tw = w32_text_width_scaled(btn->text, -1,
+                                                   15) + 16;
+                        if (btn->image >= 0 && tw < 28) tw = 28;
+                        if (tw < 24) tw = 24;
+                    }
+                    total += tw + 3;
+                }
+                int* size = (int*)item;
+                if (wparam) { // fHeight: width is the constraint
+                    size[1] = win->h;
+                } else {
+                    size[0] = total;
+                    size[1] = win->h;
+                }
+                return 1;
+            }
+            if (message == 0x468 || message == 0x469) {
+                // TB_SETPRESSEDIMAGELIST / GET
+                void* old = w32_toolbar_pressed_image_list[index];
+                if (message == 0x468)
+                    w32_toolbar_pressed_image_list[index] =
+                        (void*)(unsigned long)lparam;
+                return (w32_i64)(unsigned long)old;
+            }
+            if (message == 0x453 && item) { // TB_GETMAXSIZE
+                int total = 4;
+                for (int i = 0; i < w32_toolbar_count[index]; ++i) {
+                    struct W32ToolbarButton* btn =
+                        &w32_toolbar_buttons[index][i];
+                    int tw = (btn->style & 0x01)
+                        ? 8 : w32_toolbar_button_w[index];
+                    if (tw <= 0) {
+                        tw = w32_text_width_scaled(btn->text, -1,
+                                                   15) + 16;
+                        if (tw < 24) tw = 24;
+                    }
+                    total += tw + 3;
+                }
+                int* size = (int*)item;
+                size[0] = total;
+                size[1] = win->h;
+                return 1;
             }
         }
         if (win->control_kind == W32_CTRL_REBAR) {
@@ -3954,6 +4453,39 @@ static void w32_activate_control(int index) {
                      (w32_u64)(win->id & 0xFFFF) |
                          ((w32_u64)0 << 16), // BN_CLICKED
                      (w32_i64)(unsigned long)w32_hwnd_of(index));
+        }
+    } else if (win->control_kind == W32_CTRL_TOOLBAR) {
+        int ox, oy;
+        w32_window_client_origin(index, &ox, &oy);
+        int px = w32_mouse_x - ox, py = w32_mouse_y - oy;
+        int tx = 4;
+        for (int i = 0; i < w32_toolbar_count[index]; ++i) {
+            struct W32ToolbarButton* btn =
+                &w32_toolbar_buttons[index][i];
+            int tw = (btn->style & 0x01)
+                ? 8 : w32_toolbar_button_w[index];
+            if (tw <= 0) {
+                tw = w32_text_width_scaled(btn->text, -1, 15) + 16;
+                if (btn->image >= 0 && tw < 28) tw = 28;
+                if (tw < 24) tw = 24;
+            }
+            if (px >= tx && px < tx + tw && py >= 0 &&
+                py < win->h) {
+                if (!(btn->style & 0x01) &&
+                    (btn->state & 0x04)) {
+                    if (w32_toolbar_notify_click_hook)
+                        w32_toolbar_notify_click_hook(
+                            index, i, WM_LBUTTONUP, w32_mouse_x,
+                            w32_mouse_y);
+                    if (win->parent >= 0)
+                        w32_post(win->parent, WM_COMMAND,
+                                 (w32_u64)(btn->id & 0xFFFF),
+                                 (w32_i64)(unsigned long)
+                                     w32_hwnd_of(index));
+                }
+                break;
+            }
+            tx += tw + 3;
         }
     } else if (win->control_kind == W32_CTRL_LISTBOX) {
         int item_h = 18;

@@ -4764,15 +4764,241 @@ W32_SHELL_API void* w32_SHBrowseForFolderW(void* browse_info) {
     w32_last_error = 120;
     return (void*)0;
 }
-W32_SHELL_API int w32_Shell_NotifyIconW(w32_u32 message, void* data) {
-    (void)message; (void)data;
-    w32_last_error = 120; // no notification area yet
+// Notification-area icons. The registry is the real state:
+// NIM_ADD/MODIFY/DELETE/SETVERSION maintain entries keyed by
+// (hWnd,uID) or GUID, and the entries are reflected into the
+// tray toolbar (a ToolbarWindow32 under TrayNotifyWnd) when the
+// shell has created one. Without a tray the icons are still
+// registered, exactly as Windows queues them for the shell, and
+// Shell_NotifyIconGetRect can answer once a tray exists.
+// Clicks on the reflected tray buttons deliver the registered
+// callback message (see w32_notify_click).
+#define W32_MAX_NOTIFY_ICONS 32
+struct W32NotifyIcon {
+    int used;
+    int window_index;
+    w32_u32 id;
+    w32_u32 flags;
+    w32_u32 callback_message;
+    void* icon;
+    w32_u32 state;
+    w32_u32 version;
+    unsigned char guid[16];
+    int has_guid;
+    char tip[128];
+};
+static struct W32NotifyIcon w32_notify_icons[W32_MAX_NOTIFY_ICONS];
+static int w32_notify_find(int window_index, w32_u32 id,
+                           const unsigned char* guid, int has_guid) {
+    for (int i = 0; i < W32_MAX_NOTIFY_ICONS; ++i) {
+        struct W32NotifyIcon* e = &w32_notify_icons[i];
+        if (!e->used) continue;
+        if (has_guid && e->has_guid) {
+            int same = 1;
+            for (int j = 0; j < 16; ++j)
+                if (e->guid[j] != guid[j]) same = 0;
+            if (same) return i;
+        } else if (!has_guid && e->window_index == window_index &&
+                   e->id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+// Reflect registered icons into the tray toolbar, if present.
+// Buttons are rebuilt from the registry; the image list is the
+// one the tray itself set (icons are added through the generic
+// toolbar button image index only when the tray owns a list --
+// otherwise the button carries the tooltip text so the entry is
+// visible and measurable rather than silently dropped).
+static void w32_notify_reflect(void) {
+    int tray_toolbar = -1;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (!win || win->control_kind != W32_CTRL_TOOLBAR) continue;
+        int parent = win->parent;
+        struct W32Window* pw = parent >= 0 ? w32_win(parent) : (void*)0;
+        if (pw && (w32_streq_ci(pw->class_name, "TrayNotifyWnd") ||
+                   w32_streq_ci(pw->class_name, "TrayNotify"))) {
+            tray_toolbar = i;
+            break;
+        }
+    }
+    if (tray_toolbar < 0) return;
+    int count = 0;
+    for (int i = 0; i < W32_MAX_NOTIFY_ICONS &&
+                    count < W32_TB_MAX_BUTTONS; ++i) {
+        struct W32NotifyIcon* e = &w32_notify_icons[i];
+        if (!e->used || (e->state & 0x01)) continue; // NIS_HIDDEN
+        struct W32ToolbarButton* btn =
+            &w32_toolbar_buttons[tray_toolbar][count];
+        btn->image = -1;
+        btn->icon = e->icon;
+        btn->id = (int)e->id;
+        btn->state = 0x04; // TBSTATE_ENABLED
+        btn->style = 0;
+        btn->data = (unsigned long)(i + 1);
+        btn->string_value = -1;
+        if (e->icon) btn->text[0] = 0;
+        else w32_copy_str(btn->text, 64, e->tip);
+        ++count;
+    }
+    w32_toolbar_count[tray_toolbar] = count;
+    w32_invalidate_all_tops();
+}
+// Deliver a tray-button click to the icon's owner window:
+// WM_<callback> with wParam = uID (or, for version 4 icons,
+// the packed mouse position) and lParam = the mouse message.
+static int w32_notify_click(int tray_toolbar, int button_index,
+                            w32_u32 mouse_message, int x, int y) {
+    if (tray_toolbar < 0 || button_index < 0 ||
+        button_index >= w32_toolbar_count[tray_toolbar])
+        return 0;
+    unsigned long tag =
+        w32_toolbar_buttons[tray_toolbar][button_index].data;
+    if (tag == 0 || tag > W32_MAX_NOTIFY_ICONS) return 0;
+    struct W32NotifyIcon* e = &w32_notify_icons[tag - 1];
+    if (!e->used || !e->callback_message ||
+        e->window_index < 0)
+        return 0;
+    w32_u64 wparam = e->version >= 4
+        ? (w32_u64)(((w32_u32)(y & 0xFFFF) << 16) |
+                    (w32_u32)(x & 0xFFFF))
+        : (w32_u64)e->id;
+    w32_u64 lparam = e->version >= 4
+        ? (w32_u64)((mouse_message & 0xFFFF) |
+                    ((w32_u32)e->id << 16))
+        : (w32_u64)mouse_message;
+    w32_post(e->window_index, e->callback_message, wparam, lparam);
+    return 1;
+}
+// Screen rect of a registered icon's tray button, for
+// Shell_NotifyIconGetRect. Returns 0 when not shown.
+static int w32_notify_icon_rect(int window_index, w32_u32 id,
+                                const unsigned char* guid,
+                                int has_guid, int* rect) {
+    int at = w32_notify_find(window_index, id, guid, has_guid);
+    if (at < 0) return 0;
+    for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+        struct W32Window* win = w32_win(i);
+        if (!win || win->control_kind != W32_CTRL_TOOLBAR) continue;
+        for (int b = 0; b < w32_toolbar_count[i]; ++b) {
+            if (w32_toolbar_buttons[i][b].data !=
+                (unsigned long)(at + 1))
+                continue;
+            int tx = 4, tw = 0;
+            for (int k = 0; k <= b; ++k) {
+                struct W32ToolbarButton* btn =
+                    &w32_toolbar_buttons[i][k];
+                tw = (btn->style & 0x01)
+                    ? 8 : w32_toolbar_button_w[i];
+                if (tw <= 0) {
+                    tw = w32_text_width_scaled(btn->text, -1, 15) +
+                         16;
+                    if (tw < 24) tw = 24;
+                }
+                if (k < b) tx += tw + 3;
+            }
+            int ox = 0, oy = 0;
+            for (int p = i; p >= 0;) {
+                struct W32Window* pw = w32_win(p);
+                if (!pw) break;
+                ox += pw->x; oy += pw->y;
+                p = pw->parent;
+            }
+            rect[0] = ox + tx;
+            rect[1] = oy;
+            rect[2] = ox + tx + tw;
+            rect[3] = oy + win->h;
+            return 1;
+        }
+    }
     return 0;
 }
+static int w32_shell_notify_icon(w32_u32 message, void* data,
+                                 int wide) {
+    if (!data) { w32_last_error = 87; return 0; }
+    const unsigned char* d = (const unsigned char*)data;
+    w32_u32 cb = *(const w32_u32*)(d + 0);
+    if (cb < 32) { w32_last_error = 87; return 0; }
+    void* hwnd = *(void* const*)(d + 8);
+    int window_index = w32_index_of(hwnd);
+    w32_u32 id = *(const w32_u32*)(d + 16);
+    w32_u32 flags = cb >= 24 ? *(const w32_u32*)(d + 20) : 0;
+    // GUID offset differs A/W (see NOTIFYICONDATA layouts).
+    int guid_off = wide ? 952 : 504;
+    int has_guid = (flags & 0x20) && cb >= (w32_u32)(guid_off + 16);
+    const unsigned char* guid = has_guid ? d + guid_off : (void*)0;
+    int at = w32_notify_find(window_index, id, guid, has_guid);
+    print("win32 trace: Shell_NotifyIcon msg=");
+    print_uint(message);
+    print(" id="); print_uint(id);
+    print(" flags="); print_uint(flags);
+    print("\n");
+    if (message == 0) { // NIM_ADD
+        if (at >= 0) { w32_last_error = 183; return 0; }
+        for (int i = 0; i < W32_MAX_NOTIFY_ICONS; ++i)
+            if (!w32_notify_icons[i].used) { at = i; break; }
+        if (at < 0) { w32_last_error = 8; return 0; }
+        struct W32NotifyIcon* e = &w32_notify_icons[at];
+        e->used = 1;
+        e->window_index = window_index;
+        e->id = id;
+        e->flags = flags;
+        e->callback_message = 0;
+        e->icon = (void*)0;
+        e->state = 0;
+        e->version = 0;
+        e->has_guid = has_guid;
+        e->tip[0] = 0;
+        if (has_guid)
+            for (int j = 0; j < 16; ++j) e->guid[j] = guid[j];
+    } else if (message == 1 || message == 4) { // MODIFY/SETVERSION
+        if (at < 0) { w32_last_error = 1168; return 0; }
+    } else if (message == 2) { // NIM_DELETE
+        if (at < 0) { w32_last_error = 1168; return 0; }
+        w32_notify_icons[at].used = 0;
+        w32_notify_reflect();
+        return 1;
+    } else if (message == 3) { // NIM_SETFOCUS
+        return at >= 0;
+    } else {
+        w32_last_error = 87;
+        return 0;
+    }
+    struct W32NotifyIcon* e = &w32_notify_icons[at];
+    e->flags = flags;
+    if ((flags & 0x01) && cb >= 28) // NIF_MESSAGE
+        e->callback_message = *(const w32_u32*)(d + 24);
+    if ((flags & 0x02) && cb >= 40) // NIF_ICON
+        e->icon = *(void* const*)(d + 32);
+    if ((flags & 0x04) && cb >= 48) { // NIF_TIP
+        if (wide)
+            w32_copy_wstr(e->tip, sizeof(e->tip),
+                          (const unsigned short*)(d + 40));
+        else
+            w32_copy_str(e->tip, sizeof(e->tip),
+                         (const char*)(d + 40));
+    }
+    int state_off = wide ? 296 : 168;
+    if ((flags & 0x08) && cb >= (w32_u32)(state_off + 8)) {
+        w32_u32 state = *(const w32_u32*)(d + state_off);
+        w32_u32 mask = *(const w32_u32*)(d + state_off + 4);
+        e->state = (e->state & ~mask) | (state & mask);
+    }
+    if (message == 4) { // NIM_SETVERSION: uVersion shares uTimeout
+        int ver_off = wide ? 816 : 432;
+        if (cb >= (w32_u32)(ver_off + 4))
+            e->version = *(const w32_u32*)(d + ver_off);
+    }
+    w32_notify_reflect();
+    return 1;
+}
+W32_SHELL_API int w32_Shell_NotifyIconW(w32_u32 message, void* data) {
+    return w32_shell_notify_icon(message, data, 1);
+}
 W32_SHELL_API int w32_Shell_NotifyIconA(w32_u32 message, void* data) {
-    (void)message; (void)data;
-    w32_last_error = 120;
-    return 0;
+    return w32_shell_notify_icon(message, data, 0);
 }
 // ---- appbars and the shell window ---------------------------------
 // A program that wants to dock at a screen edge (a taskbar is
@@ -7203,6 +7429,9 @@ static __attribute__((used)) void w32_shell_reset(void) {
     for (int i = 0; i < W32_MAX_APPBARS; ++i) w32_appbars[i].used = 0;
     w32_shell_window_index = -1;
     for (int i = 0; i < 8; ++i) w32_shell_hook_windows[i] = -1;
+    for (int i = 0; i < W32_MAX_NOTIFY_ICONS; ++i)
+        w32_notify_icons[i].used = 0;
+    w32_toolbar_notify_click_hook = w32_notify_click;
 }
 
 // ---- connection points (for the parent agent) --------------------------

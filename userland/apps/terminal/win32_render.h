@@ -196,6 +196,45 @@ static int w32_cc_state[W32_MAX_WINDOWS][24];
 // ReBar bands: child window index and band width per band slot.
 static int w32_rebar_child[W32_MAX_WINDOWS][24];
 static int w32_rebar_cx[W32_MAX_WINDOWS][24];
+// Toolbar buttons (TBBUTTON state). Strings added with
+// TB_ADDSTRING stay in list_items; buttons keep their own copy
+// of the resolved label so rendering and TB_GETBUTTON do not
+// depend on string-table lifetime.
+#define W32_TB_MAX_BUTTONS 24
+struct W32ToolbarButton {
+    int image;
+    int id;
+    unsigned char state;
+    unsigned char style;
+    unsigned long data;
+    long string_value;
+    void* icon; // notification-area icon handle, if any
+    char text[64];
+};
+static struct W32ToolbarButton
+    w32_toolbar_buttons[W32_MAX_WINDOWS][W32_TB_MAX_BUTTONS];
+static int w32_toolbar_count[W32_MAX_WINDOWS];
+static int w32_toolbar_button_w[W32_MAX_WINDOWS];
+static int w32_toolbar_button_h[W32_MAX_WINDOWS];
+static int w32_toolbar_bitmap_w[W32_MAX_WINDOWS];
+static int w32_toolbar_bitmap_h[W32_MAX_WINDOWS];
+static int w32_toolbar_struct_size[W32_MAX_WINDOWS];
+static void* w32_toolbar_image_list[W32_MAX_WINDOWS];
+static void* w32_toolbar_hot_image_list[W32_MAX_WINDOWS];
+static void* w32_toolbar_disabled_image_list[W32_MAX_WINDOWS];
+static int w32_toolbar_pad_x[W32_MAX_WINDOWS];
+static int w32_toolbar_pad_y[W32_MAX_WINDOWS];
+static int w32_toolbar_extended_style[W32_MAX_WINDOWS];
+static int w32_toolbar_hot_item[W32_MAX_WINDOWS];
+static int w32_toolbar_rows[W32_MAX_WINDOWS];
+static int w32_toolbar_indent[W32_MAX_WINDOWS];
+static int w32_toolbar_max_text_rows[W32_MAX_WINDOWS];
+static int w32_toolbar_list_gap[W32_MAX_WINDOWS];
+static int w32_toolbar_min_width[W32_MAX_WINDOWS];
+static int w32_toolbar_max_width[W32_MAX_WINDOWS];
+static void* w32_toolbar_parent[W32_MAX_WINDOWS];
+static void* w32_toolbar_tooltips[W32_MAX_WINDOWS];
+static void* w32_toolbar_pressed_image_list[W32_MAX_WINDOWS];
 static struct W32Class w32_classes[W32_MAX_CLASSES];
 
 // Menus. HMENU values are 0x6000 + index + 1. Items keep a
@@ -727,6 +766,19 @@ static void w32_canvas_put(struct W32Canvas* c, int x, int y, w32_u32 color) {
     *dst = w32_rgba(r, g, b, out_a);
 }
 
+// Set by the comctl32 image-list layer (included later) so the
+// toolbar renderer can draw real image-list pixels with alpha.
+static int (*w32_toolbar_icon_hook)(void* image_list, int index,
+                                    struct W32Canvas* canvas, int x,
+                                    int y, int w, int h);
+// Set by the icon layer (win32_explorer_ui.h): draws an HICON.
+// Set by the shell layer: tray toolbar button click delivery.
+static int (*w32_toolbar_notify_click_hook)(int toolbar, int button,
+                                            w32_u32 mouse_message,
+                                            int x, int y);
+static int (*w32_toolbar_hicon_hook)(void* icon,
+                                     struct W32Canvas* canvas, int x,
+                                     int y, int w, int h);
 static void w32_fill_rect(struct W32Canvas* c, int x, int y, int w, int h,
                           w32_u32 color) {
     for (int j = 0; j < h; ++j)
@@ -2538,7 +2590,73 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
         w32_fill_rect(c, x, y, win->w, win->h, w32_rgb(240, 240, 240));
         w32_fill_rect(c, x, y + win->h - 1, win->w, 1,
                       w32_rgb(200, 200, 200));
+        int win_index = (int)(win - w32_windows);
         int tx = x + 4;
+        if (win->control_kind == W32_CTRL_TOOLBAR &&
+            win_index >= 0 && win_index < W32_MAX_WINDOWS &&
+            w32_toolbar_count[win_index] > 0) {
+            for (int i = 0; i < w32_toolbar_count[win_index]; ++i) {
+                struct W32ToolbarButton* btn =
+                    &w32_toolbar_buttons[win_index][i];
+                int separator = (btn->style & 0x01) != 0; // BTNS_SEP
+                int tw = separator ? 8 : w32_toolbar_button_w[win_index];
+                if (tw <= 0) {
+                    tw = w32_text_width_scaled(btn->text, -1, 15) + 16;
+                    if (btn->image >= 0 && tw < 28) tw = 28;
+                    if (tw < 24) tw = 24;
+                }
+                int th = w32_toolbar_button_h[win_index];
+                if (th <= 0 || th > win->h - 4) th = win->h - 6;
+                if (th < 1) th = win->h;
+                int ty = y + (win->h - th) / 2;
+                if (tx + tw > x + win->w - 2) break;
+                if (!separator) {
+                    if (btn->state & 0x01) // TBSTATE_CHECKED
+                        w32_fill_rect(c, tx, ty, tw, th,
+                                      w32_rgb(204, 232, 255));
+                    if (!(btn->state & 0x08)) // not TBSTATE_HIDDEN
+                        w32_frame_rect(c, tx, ty, tw, th,
+                                       w32_rgb(190, 190, 190));
+                    int icon_w = w32_toolbar_bitmap_w[win_index];
+                    int icon_h = w32_toolbar_bitmap_h[win_index];
+                    if (icon_w <= 0) icon_w = 16;
+                    if (icon_h <= 0) icon_h = 16;
+                    if (icon_w > tw - 4) icon_w = tw - 4;
+                    if (icon_h > th - 4) icon_h = th - 4;
+                    int drew_icon = 0;
+                    if (btn->icon && w32_toolbar_hicon_hook &&
+                        icon_w > 0 && icon_h > 0) {
+                        int ix = tx + (tw - icon_w) / 2;
+                        int iy = ty + (th - icon_h) / 2;
+                        drew_icon = w32_toolbar_hicon_hook(
+                            btn->icon, c, ix, iy, icon_w, icon_h);
+                    }
+                    if (!drew_icon && btn->image >= 0 &&
+                        w32_toolbar_icon_hook &&
+                        w32_toolbar_image_list[win_index] &&
+                        icon_w > 0 && icon_h > 0) {
+                        int ix = tx + (tw - icon_w) / 2;
+                        int iy = ty + (th - icon_h) / 2;
+                        if (btn->text[0]) iy = ty + 2;
+                        drew_icon = w32_toolbar_icon_hook(
+                            w32_toolbar_image_list[win_index],
+                            btn->image, c, ix, iy, icon_w, icon_h);
+                    }
+                    if (btn->text[0]) {
+                        int text_y = drew_icon
+                            ? ty + th - 16
+                            : y + (win->h - 15) / 2;
+                        w32_draw_text(c, tx + 8, text_y, btn->text, -1,
+                                      (btn->state & 0x04)
+                                          ? w32_rgb(0, 0, 0)
+                                          : w32_rgb(120, 120, 120),
+                                      15);
+                    }
+                }
+                tx += tw + 3;
+            }
+            break;
+        }
         for (int i = 0; i < win->list_count; ++i) {
             int tw = w32_text_width_scaled(win->list_items[i], -1, 15) + 16;
             if (tw < 28) tw = 28;
