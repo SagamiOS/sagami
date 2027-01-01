@@ -117,6 +117,29 @@ shell. The caption can be dragged to move the window.
   unimplemented COM vtable slots return `E_NOTIMPL` rather than
   fake success.
 
+- **Layered windows and Aero Glass** (`win32_compositor.h`):
+  `WS_EX_LAYERED` windows composite through a per-window
+  offscreen surface. `SetLayeredWindowAttributes` /
+  `GetLayeredWindowAttributes` apply constant alpha and colour
+  key for real; `UpdateLayeredWindow` /
+  `UpdateLayeredWindowIndirect` take a premultiplied BGRA
+  surface from a memory DC (per-pixel alpha with
+  `AC_SRC_ALPHA`, constant alpha, colour key, move/resize)
+  and composite it in place of `WM_PAINT`.
+  `DwmEnableBlurBehindWindow` blurs the backdrop behind the
+  glass frame (caption band, side/bottom margins, or a given
+  region) with a two-pass box blur, `DwmExtendFrameIntoClientArea`
+  margins widen that glass area, captioned windows cast a soft
+  drop shadow outside their rectangle, and the Aero caption
+  itself is translucent so the blurred backdrop shows through.
+  Ordinary opaque windows keep the direct painting path.
+  Composition is CPU software rendering; no GPU is
+  initialised, and the desktop does not yet do partial
+  presents, so dirty regions are tracked but the whole frame
+  is presented. The kernel-side foundation for the same
+  model (premultiplied surfaces, Source Over, blur, shadow,
+  backend selection) is described in `docs/compositor.md`.
+
 Unimplemented imports do not stop the program from loading: they
 get a stub that returns 0, the count is printed at load time, and
 each stub names itself on the terminal when first called, so the

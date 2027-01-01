@@ -85,7 +85,12 @@ the kernel.
   through `__C_specific_handler`), cooperative threads, COM
   activation for the built-in shell classes, and a DXGI/D3D11
   subset (device/context, swap chain, CPU rasteriser; DXBC
-  shaders are validated, not executed) are implemented. A real
+  shaders are validated, not executed) are implemented.
+  Layered windows (`SetLayeredWindowAttributes`,
+  `UpdateLayeredWindow` per-pixel alpha), DWM blur-behind,
+  translucent Aero captions and soft window shadows composite
+  on the CPU through per-window surfaces; see
+  `docs/compositor.md`. A real
   Windows Notepad.exe (your own licensed copy, never bundled)
   starts in QEMU with menu bar, text input, Ctrl+S/O, file
   dialogs, clipboard, multi-line scrolling, font scaling,
