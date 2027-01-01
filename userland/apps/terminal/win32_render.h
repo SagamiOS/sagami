@@ -1058,9 +1058,23 @@ static struct W32Canvas w32_frame_canvas(void) {
     // surface: the buffer stays allocated between frames, and
     // direct BeginPaint/GetDC drawing outside a composite must
     // land on the real frame, not in the stale surface.
-    c.pixels = (w32_surface_pixels && w32_surface_window >= 0)
-                   ? w32_surface_pixels
-                   : w32_compositor_frame_pixels();
+    if (w32_surface_pixels && w32_surface_window >= 0) {
+        // Independent window-sized surface: frame-coordinate
+        // drawing is shifted window-local by the origin, and
+        // clipped to the window rect (visible-region clipping).
+        c.pixels = w32_surface_pixels;
+        c.width = w32_surface_win_w;
+        c.height = w32_surface_win_h;
+        c.stride = w32_surface_win_w;
+        c.origin_x = -w32_surface_win_x;
+        c.origin_y = -w32_surface_win_y;
+        c.clip_x0 = 0;
+        c.clip_y0 = 0;
+        c.clip_x1 = c.width;
+        c.clip_y1 = c.height;
+        return c;
+    }
+    c.pixels = w32_compositor_frame_pixels();
     c.width = (int)w32_frame.width;
     c.height = (int)w32_frame.height;
     c.stride = (int)w32_frame.width;
@@ -1164,12 +1178,16 @@ static void w32_caption_button_rect(struct W32Window* win, int which,
 static w32_u32 w32_caption_button_row(int which, int hover, int pressed,
                                       int enabled, int j, int h) {
     // Stops as {position 0..255, r, g, b}.
+    // Measured from the Windows 7 Calculator reference: pale,
+    // desaturated blue-grey buttons with a darker waist, and a
+    // close button that is pale at the top and saturated red
+    // (about RGB 205,75,50) through its lower half.
     static const int normal_stops[5][4] = {
-        {0, 198, 214, 235}, {90, 178, 200, 228}, {140, 132, 160, 192},
-        {190, 160, 184, 214}, {255, 196, 214, 236}};
+        {0, 212, 224, 238}, {90, 198, 212, 230}, {140, 152, 177, 207},
+        {190, 177, 197, 222}, {255, 207, 222, 237}};
     static const int close_stops[5][4] = {
-        {0, 232, 164, 150}, {90, 222, 122, 102}, {140, 196, 64, 44},
-        {190, 206, 82, 60}, {255, 224, 138, 122}};
+        {0, 242, 192, 177}, {90, 234, 142, 117}, {140, 205, 75, 50},
+        {190, 216, 96, 71}, {255, 236, 162, 142}};
     const int (*stops)[4] = which == 2 ? close_stops : normal_stops;
     int t = h <= 1 ? 0 : j * 255 / (h - 1);
     int seg = 0;
@@ -1275,11 +1293,16 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
     // The caption is a pale blue that lightens towards the client
     // area; the side and bottom frame below it is paler still.
     // (An earlier, much more saturated blue did not match.)
+    // Measured from the Windows 7 Calculator reference over a
+    // white backdrop: the caption is near-white pale blue-grey
+    // (about RGB 245,246,251 in the middle), and the side frame
+    // band is a much greyer RGB 180,180,182 with a light outer
+    // edge. Saturated blue stops read as plastic, not glass.
     static const int caption_stops[4][4] = {
-        {0, 162, 184, 209}, {110, 168, 189, 215},
-        {190, 185, 203, 228}, {255, 201, 214, 230}};
+        {0, 190, 204, 222}, {110, 200, 214, 230},
+        {190, 214, 226, 239}, {255, 228, 237, 245}};
     static const int frame_stops[2][4] = {
-        {0, 206, 222, 239}, {255, 197, 208, 225}};
+        {0, 200, 212, 226}, {255, 190, 202, 216}};
     for (int j = 0; j < fh; ++j) {
         const int (*stops)[4];
         int count, t;
@@ -1311,11 +1334,39 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         // the frame interior afterwards.
         int glass_alpha = 255;
         if (w32_surface_window == index)
-            glass_alpha = j < W32_CAPTION ? (active ? 158 : 188) : 184;
-        w32_u32 col = w32_rgba(r, g, b, glass_alpha);
+            glass_alpha = j < W32_CAPTION ? (active ? 132 : 168) : 172;
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
-            w32_canvas_put(c, x0 + i, y0 + j, col);
+            int pr = r, pg = g, pb = b;
+            // Frame edge shading, as measured: a light outer
+            // edge, then the greyer side/bottom band, so the
+            // frame reads as thick glass rather than flat fill.
+            int edge = i;
+            if (fw - 1 - i < edge) edge = fw - 1 - i;
+            if (j < edge) edge = j;
+            if (fh - 1 - j < edge) edge = fh - 1 - j;
+            if (edge == 0) {
+                pr += (255 - pr) * 22 / 100;
+                pg += (255 - pg) * 22 / 100;
+                pb += (255 - pb) * 22 / 100;
+            } else if (edge == 1) {
+                pr += (255 - pr) * 10 / 100;
+                pg += (255 - pg) * 10 / 100;
+                pb += (255 - pb) * 10 / 100;
+            } else if (j >= W32_CAPTION &&
+                       (i < W32_BORDER || i >= fw - W32_BORDER ||
+                        j >= fh - W32_BORDER)) {
+                pr = (pr * 60 + 155 * 40) / 100;
+                pg = (pg * 60 + 168 * 40) / 100;
+                pb = (pb * 60 + 186 * 40) / 100;
+            }
+            if (j == W32_CAPTION - 1) { // caption/client boundary
+                pr = pr * 88 / 100;
+                pg = pg * 88 / 100;
+                pb = pb * 90 / 100;
+            }
+            w32_canvas_put(c, x0 + i, y0 + j,
+                           w32_rgba(pr, pg, pb, glass_alpha));
         }
     }
     if (w32_surface_window == index) {
@@ -1330,7 +1381,7 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
                 int a = 0;
                 if (d > -90 && d < 90) {
                     int t = 90 - (d < 0 ? -d : d);
-                    a = t * t * 34 / (90 * 90);
+                    a = t * t * 22 / (90 * 90);
                 }
                 if (j < 10) a += (10 - j) * (active ? 5 : 3);
                 if (i < 3) a += (3 - i) * 10;
@@ -1356,11 +1407,12 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         }
     }
     // Outer border (near-black thin line) + inner highlight.
+    // Reference outer edge is light grey, not near-black.
     w32_rounded_border(c, x0, y0, fw, fh, 6,
-                       active ? w32_rgba(32, 42, 54, 255)
-                              : w32_rgba(110, 125, 145, 255));
+                       active ? w32_rgba(96, 112, 132, 255)
+                              : w32_rgba(130, 142, 160, 255));
     w32_rounded_border(c, x0 + 1, y0 + 1, fw - 2, fh - 2, 5,
-                       w32_rgba(255, 255, 255, 90));
+                       w32_rgba(255, 255, 255, 120));
     // Icon placeholder: pale generic application icon, like the
     // reference (white page, grey border, small coloured panes).
     int ix = x0 + 10, iy = y0 + 11;
@@ -2509,10 +2561,10 @@ static void w32_draw_control(struct W32Canvas* c, int index, int ox, int oy) {
 // Canvas clipped to one top-level window's rect.
 static struct W32Canvas w32_window_canvas(struct W32Window* win) {
     struct W32Canvas c = w32_frame_canvas();
-    c.clip_x0 = win->x;
-    c.clip_y0 = win->y;
-    c.clip_x1 = win->x + win->w;
-    c.clip_y1 = win->y + win->h;
+    c.clip_x0 = win->x + c.origin_x;
+    c.clip_y0 = win->y + c.origin_y;
+    c.clip_x1 = win->x + win->w + c.origin_x;
+    c.clip_y1 = win->y + win->h + c.origin_y;
     return c;
 }
 
