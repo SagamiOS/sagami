@@ -1822,3 +1822,40 @@ for the rest state, and the image it StretchDIBits is all
 zero. Start clicks are delivered; the start menu remains
 a separate process. Desktop (Progman/WorkerW) and file
 manager (CabinetWClass) are still not created.
+
+## Start glyph and Windows 7 binaries (2027-01-01)
+
+The Start glyph now paints. Explorer renders the pearl into
+a 16x16 DIB, then recolours it by writing through the
+BITMAP.bmBits pointer returned by GetObject; this runtime
+returned only 24 bytes without bmBits, so the recolour
+failed and painting stopped before the AlphaBlend transfer.
+GetObject now reports bmBits (and the DIBSECTION header for
+larger buffers), and the QEMU framebuffer shows the black
+four-pane glyph at 16,7 in the 48x30 Start window, with the
+clock painting the system time next to it. The date/weekday
+second line is still not reached: the task band itself
+reports a 32px minimum height (GetBandInfo), so Explorer
+keeps the strip at 1024x32 and the clock at one line.
+MSTaskListWClass is sized but still has no buttons (no
+pinned items, no running-window notifications). Desktop
+and file manager are still not created, and the Windows 10
+start menu remains a separate process.
+
+Windows 7 binaries (tested locally, never bundled):
+the real Windows 7 Explorer now starts through CRT
+initialisation (msvcrt data imports _fmode/_commode/_wcmdln
+are real cells, __wgetmainargs/__getmainargs fill
+argc/argv/envp, _onexit registers) and waits in GetMessage
+after creating ExplorerIsShellMutex and the
+_fCanRegisterWithShellService event; Shell_TrayWnd is not
+created yet in that path. The real Windows 7 Notepad opens
+its window and menu and exits 0 under the verification
+harness. The real Windows 7 Regedit creates its main
+window with tree/list/status children and exits 0, but the
+children are laid out with zero height in the captured
+frame, so registry browsing is not verified yet. Registry
+enumeration now has the ANSI and legacy forms
+(RegEnumKeyExA/RegEnumValueA/RegQueryInfoKeyA/RegEnumKeyA/W,
+RegOpenKeyA/W); persistence is still same-boot only, not a
+Windows hive file, and reboot persistence is not claimed.
