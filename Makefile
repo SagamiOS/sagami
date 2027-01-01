@@ -79,7 +79,7 @@ CC ?= gcc
 AS := gcc
 OBJCOPY ?= objcopy
 
-CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Werror -MMD -MP -Ikernel/include -Ibuild/generated
+CXXFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Werror -MMD -MP -Ikernel/include -Ikernel -Ibuild/generated
 CFLAGS := -m64 -mcmodel=large -mno-red-zone -O3 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -nostdlib -Wall -Wextra -Werror -Iuserland/lib -Ibuild/generated
 ASFLAGS := -m64 -mcmodel=large -mno-red-zone -ffreestanding -fno-pic -fno-pie
 ASFLAGS += -DSAGAMI_BOOT_WIDTH=$(BOOT_WIDTH) -DSAGAMI_BOOT_HEIGHT=$(BOOT_HEIGHT)
@@ -147,6 +147,15 @@ KERNEL_CXX_SOURCES := \
 	kernel/src/BasicDisplay.cpp \
 	kernel/src/BasicRender.cpp \
 	kernel/src/SagamiVulkan.cpp \
+	kernel/SagamiCompositor/compositor/Status.cpp \
+	kernel/SagamiCompositor/compositor/Compositor.cpp \
+	kernel/SagamiCompositor/compositor/Glass.cpp \
+	kernel/SagamiCompositor/surface/Surface.cpp \
+	kernel/SagamiCompositor/surface/SurfacePool.cpp \
+	kernel/SagamiCompositor/blending/Blending.cpp \
+	kernel/SagamiCompositor/blur/Blur.cpp \
+	kernel/SagamiCompositor/shadow/Shadow.cpp \
+	kernel/SagamiCompositor/backend/Backend.cpp \
 	kernel/src/Gdt.cpp \
 	kernel/src/Hardware.cpp \
 	kernel/src/NvidiaGpu.cpp \
@@ -225,9 +234,9 @@ OBJS := \
 	$(INIT_ELF_OBJ)
 
 vpath %.S kernel/arch/x86
-vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video kernel/drivers/Usb kernel/drivers/Audio
+vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video kernel/drivers/Usb kernel/drivers/Audio kernel/SagamiCompositor/compositor kernel/SagamiCompositor/surface kernel/SagamiCompositor/blending kernel/SagamiCompositor/blur kernel/SagamiCompositor/shadow kernel/SagamiCompositor/backend
 
-.PHONY: all iso run-qemu run-qemu-uefi test-qemu test-host-gpu clean
+.PHONY: all iso run-qemu run-qemu-uefi test-qemu test-host-gpu test-host-compositor clean
 
 all: $(KERNEL)
 
@@ -267,6 +276,29 @@ test-host-gpu:
 		kernel/drivers/Video/IntelGpuInit.cpp \
 		-o build/tests/gpu_host_test
 	./build/tests/gpu_host_test
+
+# Host unit tests for the Sagami Compositor foundation
+# (premultiplied surfaces, pool, Source Over blending, Z-order,
+# dirty regions, box blur, shadows, glass helpers, backend
+# selection). Software compositing only; passing here proves
+# the logic, not GPU hardware (none is initialised).
+test-host-compositor:
+	mkdir -p build/tests
+	g++ -std=c++20 -O2 -Wall -Wextra -Werror -DSAGAMI_HOST_TEST \
+		-Ikernel/include -Ikernel \
+		kernel/SagamiCompositor/tests/compositor_host_test.cpp \
+		kernel/SagamiCompositor/compositor/Status.cpp \
+		kernel/SagamiCompositor/compositor/Compositor.cpp \
+		kernel/SagamiCompositor/compositor/Glass.cpp \
+		kernel/SagamiCompositor/surface/Surface.cpp \
+		kernel/SagamiCompositor/surface/SurfacePool.cpp \
+		kernel/SagamiCompositor/blending/Blending.cpp \
+		kernel/SagamiCompositor/blur/Blur.cpp \
+		kernel/SagamiCompositor/shadow/Shadow.cpp \
+		kernel/SagamiCompositor/backend/Backend.cpp \
+		kernel/src/DirtyRegion.cpp \
+		-o build/tests/compositor_host_test
+	./build/tests/compositor_host_test
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
