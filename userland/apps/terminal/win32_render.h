@@ -1334,7 +1334,11 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         // the frame interior afterwards.
         int glass_alpha = 255;
         if (w32_surface_window == index)
-            glass_alpha = j < W32_CAPTION ? (active ? 132 : 168) : 172;
+            // Translucent enough that the blurred backdrop
+            // pattern stays visible through the frame: at the
+            // old 132/172 the near-white stops stacked with the
+            // blur colourisation into a milky white overlay.
+            glass_alpha = j < W32_CAPTION ? (active ? 108 : 140) : 148;
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
             int pr = r, pg = g, pb = b;
@@ -1361,9 +1365,12 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
                 pb = (pb * 60 + 186 * 40) / 100;
             }
             if (j == W32_CAPTION - 1) { // caption/client boundary
-                pr = pr * 88 / 100;
-                pg = pg * 88 / 100;
-                pb = pb * 90 / 100;
+                // A whisper of shading, not a ruled line: the
+                // old 12% darkening drew a hard stripe across
+                // every glass window.
+                pr = pr * 96 / 100;
+                pg = pg * 96 / 100;
+                pb = pb * 97 / 100;
             }
             w32_canvas_put(c, x0 + i, y0 + j,
                            w32_rgba(pr, pg, pb, glass_alpha));
@@ -1381,12 +1388,12 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
                 int a = 0;
                 if (d > -90 && d < 90) {
                     int t = 90 - (d < 0 ? -d : d);
-                    a = t * t * 22 / (90 * 90);
+                    a = t * t * 16 / (90 * 90);
                 }
-                if (j < 10) a += (10 - j) * (active ? 5 : 3);
+                if (j < 10) a += (10 - j) * (active ? 4 : 2);
                 if (i < 3) a += (3 - i) * 10;
                 if (i >= fw - 3) a += (i - (fw - 4)) * 8;
-                if (a > 72) a = 72;
+                if (a > 52) a = 52;
                 if (a > 0)
                     w32_canvas_put(c, x0 + i, y0 + j,
                                    w32_rgba(255, 255, 255, a));
@@ -1409,10 +1416,10 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
     // Outer border (near-black thin line) + inner highlight.
     // Reference outer edge is light grey, not near-black.
     w32_rounded_border(c, x0, y0, fw, fh, 6,
-                       active ? w32_rgba(96, 112, 132, 255)
-                              : w32_rgba(130, 142, 160, 255));
+                       active ? w32_rgba(96, 112, 132, 220)
+                              : w32_rgba(130, 142, 160, 190));
     w32_rounded_border(c, x0 + 1, y0 + 1, fw - 2, fh - 2, 5,
-                       w32_rgba(255, 255, 255, 120));
+                       w32_rgba(255, 255, 255, 80));
     // Icon placeholder: pale generic application icon, like the
     // reference (white page, grey border, small coloured panes).
     int ix = x0 + 10, iy = y0 + 11;
