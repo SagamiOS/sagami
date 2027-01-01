@@ -122,7 +122,7 @@ struct W32GdiObject {
     int strikeout;
     int hatch;        // brush: -1 solid, else HS_* hatch style
 };
-#define W32_MAX_GDI 128
+#define W32_MAX_GDI 1024
 static struct W32GdiObject w32_gdi[W32_MAX_GDI];
 
 struct W32DC {
@@ -142,12 +142,14 @@ struct W32DC {
     w32_u32 bk_color;
     int bk_mode; // 1 transparent, 2 opaque
     int brush, pen, font, bitmap; // gdi indices or -1
+    int default_bitmap; // DC-owned 1x1, freed by DeleteDC
     int palette; // selected palette gdi index or -1
     int cur_x, cur_y;
     int clip_x0, clip_y0, clip_x1, clip_y1; // logical coords
     int saved_text_color_stack[4];
+    struct W32DC* saved_state[4]; // SaveDC snapshots (heap)
 };
-#define W32_MAX_DC 32
+#define W32_MAX_DC 64
 static struct W32DC w32_dcs[W32_MAX_DC];
 
 static void* w32_gdi_handle(int kind, int index) {
@@ -211,6 +213,7 @@ static struct W32DC* w32_dc_new(int window_index) {
             dc->pen = -1;
             dc->font = -1;
             dc->bitmap = -1;
+            dc->default_bitmap = -1;
             dc->palette = -1;
             dc->cur_x = 0;
             dc->cur_y = 0;
@@ -469,11 +472,22 @@ static W32_API void* w32_CreateCompatibleDC(void* hdc) {
     // Default 1x1 bitmap, like Windows.
     void* bmp = w32_CreateBitmap(1, 1, 1, 32, (const void*)0);
     dc->bitmap = w32_gdi_index(bmp, W32_GDI_BITMAP);
+    dc->default_bitmap = dc->bitmap;
     return w32_dc_handle(dc);
 }
 static W32_API int w32_DeleteDC(void* hdc) {
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0;
+    // The DC-owned default 1x1 bitmap: SelectObject replaces
+    // it and nobody else frees it, so every buffered paint
+    // leaked one pool slot (15 per taskbar paint cycle, the
+    // 128-slot pool was exhausted within seconds).
+    int def = dc->default_bitmap;
+    if (def >= 0 && def < W32_MAX_GDI && w32_gdi[def].used &&
+        w32_gdi[def].kind == W32_GDI_BITMAP && !w32_gdi[def].stock) {
+        w32_gdi[def].used = 0;
+        w32_gdi[def].pixels = (w32_u32*)0;
+    }
     dc->used = 0;
     return 1;
 }
@@ -893,7 +907,10 @@ static w32_u32 w32_rop_pixel(w32_u32 rop, w32_u32 src, w32_u32 dst) {
         // background and expects the background to show through
         // (painting it black made the tray area solid black).
         // GDI-painted opaque black carries alpha 0xFF here.
-        return src == 0 ? dst : src;
+        // Alpha 0 with colour is a GDI bitmap's reserved byte,
+        // not transparency: the Start pearl cache is exactly
+        // that shape, and discarding it made the glyph vanish.
+        return src == 0 ? dst : (src | 0xFF000000u);
     case 0x008800C6u: out = s & d; break;      // SRCAND
     case 0x00EE0086u: out = s | d; break;      // SRCPAINT
     case 0x00660046u: out = s ^ d; break;      // SRCINVERT
@@ -989,6 +1006,25 @@ static W32_API int w32_AlphaBlend(void* dst_dc, int dx, int dy,
     if (!w32_dc_canvas(src, &sc_canvas)) return 0;
     int constant_alpha = (int)((blend >> 16) & 0xFF);
     int per_pixel = (int)((blend >> 24) & 0xFF) == 1;
+    if (per_pixel) {
+        // A source whose alpha is uniformly 0 is a plain GDI
+        // surface (reserved byte), not a fully transparent
+        // premultiplied image; treat it as opaque.
+        int any_alpha = 0;
+        for (int j = 0; j < sh && !any_alpha; ++j)
+            for (int i = 0; i < sw; ++i) {
+                int px = sx + i + sc_canvas.origin_x;
+                int py = sy + j + sc_canvas.origin_y;
+                if (px < 0 || py < 0 || px >= sc_canvas.width ||
+                    py >= sc_canvas.height)
+                    continue;
+                w32_u32 v =
+                    sc_canvas.pixels[py * sc_canvas.stride + px];
+                if (v >> 24) { any_alpha = 1; break; }
+                if (v & 0x00FFFFFFu) any_alpha = 2;
+            }
+        if (any_alpha == 2) per_pixel = 0;
+    }
     for (int j = 0; j < dh; ++j) {
         for (int i = 0; i < dw; ++i) {
             int px = sx + i * sw / dw + sc_canvas.origin_x;
@@ -1253,6 +1289,39 @@ static W32_API int w32_StretchDIBits(void* hdc, int dx, int dy, int dw,
     // 8bpp palette follows the header (DIB_RGB_COLORS).
     const unsigned char* palette =
         (const unsigned char*)info + info->size;
+    int dib_alpha_opaque = 0;
+    if (bpp == 32) {
+        // BI_RGB 32bpp: the fourth byte is reserved. When the
+        // whole source rect has alpha 0 it is a plain GDI DIB
+        // (the Start pearl arrives this way) and must paint
+        // opaque; a premultiplied theme DIB has real alpha
+        // somewhere and keeps per-pixel blending.
+        dib_alpha_opaque = 1;
+        int dib_any_rgb = 0;
+        for (int j = 0; j < sh; ++j) {
+            int src_y = sy + j;
+            int row = top_down ? src_y : (src_h - 1 - src_y);
+            if (row < 0 || row >= src_h) continue;
+            for (int i = 0; i < sw; ++i) {
+                int src_x = sx + i;
+                if (src_x < 0 || src_x >= src_w) continue;
+                const unsigned char* px =
+                    src + row * row_bytes + src_x * 4;
+                if (px[3]) dib_alpha_opaque = 0;
+                if (px[0] || px[1] || px[2]) dib_any_rgb = 1;
+            }
+        }
+        if (!dib_any_rgb) dib_alpha_opaque = 0;
+        { static int n; if (n++ < 40) {
+            print("win32 trace: StretchDIBits alpha_opaque=");
+            print_uint((unsigned int)dib_alpha_opaque);
+            print(" any_rgb="); print_uint((unsigned int)dib_any_rgb);
+            print(" dstwin="); print_uint((unsigned int)dc->window_index);
+            print(" dstbmp="); print_uint((unsigned int)dc->bitmap);
+            print(" bits="); print_uint((unsigned int)(unsigned long)bits);
+            print(" compression="); print_uint(info->compression);
+            print("\n"); } }
+    }
     for (int j = 0; j < dh; ++j) {
         int src_y = sy + j * sh / dh;
         int row = top_down ? src_y : (src_h - 1 - src_y);
@@ -1265,7 +1334,7 @@ static W32_API int w32_StretchDIBits(void* hdc, int dx, int dy, int dw,
             int alpha = 255;
             if (bpp == 32) {
                 p += src_x * 4;
-                alpha = p[3];
+                alpha = dib_alpha_opaque ? 255 : p[3];
                 color = ((w32_u32)alpha << 24) |
                         w32_rgb(p[2], p[1], p[0]);
             } else if (bpp == 24) {
@@ -1384,14 +1453,44 @@ static W32_API int w32_GetObjectA(void* obj, int size, void* buffer) {
 static W32_API int w32_SaveDC(void* hdc) {
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0;
-    dc->saved_text_color_stack[0] = (int)dc->text_color;
-    return 1;
+    // Full state snapshot. Saving only the text colour left
+    // the selected bitmap/font/brush/clip/origins changed
+    // after RestoreDC, so the classic SaveDC -> select
+    // offscreen -> draw -> RestoreDC -> BitBlt sequence
+    // blitted the wrong surface (the Start glyph cache).
+    for (int i = 0; i < 4; ++i) {
+        if (dc->saved_state[i]) continue;
+        struct W32DC* snap =
+            (struct W32DC*)w32_alloc((int)sizeof(*snap), 1);
+        if (!snap) return 0;
+        *snap = *dc;
+        snap->saved_state[0] = snap->saved_state[1] = 0;
+        snap->saved_state[2] = snap->saved_state[3] = 0;
+        dc->saved_state[i] = snap;
+        dc->saved_text_color_stack[i] = (int)dc->text_color;
+        return i + 1;
+    }
+    return 0;
 }
 static W32_API int w32_RestoreDC(void* hdc, int saved) {
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0;
-    (void)saved;
-    dc->text_color = (w32_u32)dc->saved_text_color_stack[0];
+    int index = saved > 0 ? saved - 1 : -1;
+    if (index < 0) {
+        // Negative: pop that many levels from the top.
+        int top = -1;
+        for (int i = 0; i < 4; ++i)
+            if (dc->saved_state[i]) top = i;
+        index = top + saved + 1;
+    }
+    if (index < 0 || index >= 4 || !dc->saved_state[index])
+        return 0;
+    struct W32DC* snap = dc->saved_state[index];
+    struct W32DC* keep[4];
+    for (int i = 0; i < 4; ++i) keep[i] = dc->saved_state[i];
+    *dc = *snap;
+    for (int i = 0; i < 4; ++i)
+        dc->saved_state[i] = i < index ? keep[i] : 0;
     return 1;
 }
 static W32_API void* w32_CreateRectRgn(int left, int top, int right,
