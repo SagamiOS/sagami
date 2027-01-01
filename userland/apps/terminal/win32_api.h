@@ -473,10 +473,12 @@ static int w32_compositor_ensure_buffers(void) {
         w32_surface_blur_tmp = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_surface_blur_tmp2)
         w32_surface_blur_tmp2 = (w32_u32*)w32_alloc(bytes, 0);
+    if (!w32_surface_blur_src)
+        w32_surface_blur_src = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_compositor_back_pixels)
         w32_compositor_back_pixels = (w32_u32*)w32_alloc(bytes, 0);
     return w32_surface_blur_tmp && w32_surface_blur_tmp2 &&
-           w32_compositor_back_pixels;
+           w32_surface_blur_src && w32_compositor_back_pixels;
 }
 // Acquire (or grow) the independent surface owned by one
 // top-level window, sized to its rect. Released surfaces are

@@ -61,6 +61,13 @@ static struct W32LayeredState w32_layered[W32_MAX_WINDOWS];
 static w32_u32* w32_surface_pixels;
 static w32_u32* w32_surface_blur_tmp;
 static w32_u32* w32_surface_blur_tmp2;
+// Pristine premultiplied backdrop snapshot for one window's
+// glass strips. All strips blur from this single snapshot:
+// blurring strip by strip straight from the back buffer made
+// later strips sample the already-blurred (and colourised)
+// pixels of earlier strips near their shared edge, which put
+// a visible seam along the caption/side-strip boundary.
+static w32_u32* w32_surface_blur_src;
 // Double buffer: a composite renders into the back buffer and
 // is copied to the presented frame only when complete, so a
 // half-composited frame (or a backdrop that already contains
@@ -165,6 +172,7 @@ static void w32_compositor_reset(void) {
     w32_surface_pixels = (w32_u32*)0;
     w32_surface_blur_tmp = (w32_u32*)0;
     w32_surface_blur_tmp2 = (w32_u32*)0;
+    w32_surface_blur_src = (w32_u32*)0;
     w32_compositor_back_pixels = (w32_u32*)0;
     w32_compositor_target_pixels = (w32_u32*)0;
     w32_surface_window = -1;
@@ -257,21 +265,51 @@ static w32_u32 w32_compositor_glass_colourise(w32_u32 premul) {
     if (g > 255) g = 255;
     if (b > 255) b = 255;
     // Slight saturation lift (Aero glass colours look richer than the
-    // raw backdrop), then blend toward pale glass blue.
+    // raw backdrop), then a whisper of pale glass blue. The tint
+    // blend used to be 12%, which stacked with the translucent
+    // caption fill into a milky white overlay that washed the
+    // backdrop pattern out; 5% keeps the glass hue without
+    // hiding what is behind the window.
     int luma = (r * 54 + g * 182 + b * 19) / 255;
     r = luma + (r - luma) * 108 / 100;
     g = luma + (g - luma) * 108 / 100;
     b = luma + (b - luma) * 108 / 100;
-    r = (r * 88 + 196 * 12) / 100;
-    g = (g * 88 + 214 * 12) / 100;
-    b = (b * 88 + 236 * 12) / 100;
+    r = (r * 95 + 196 * 5) / 100;
+    g = (g * 95 + 214 * 5) / 100;
+    b = (b * 95 + 236 * 5) / 100;
     r = w32_compositor_clamp(r, 0, 255);
     g = w32_compositor_clamp(g, 0, 255);
     b = w32_compositor_clamp(b, 0, 255);
     return w32_rgba(r, g, b, a);
 }
+// Snapshot the backdrop (premultiplied) for a window rect plus
+// the blur margin into w32_surface_blur_src, in frame
+// coordinates, edge-clamped. Returns 0 when unavailable.
+static int w32_compositor_snapshot_backdrop(int rx0, int ry0,
+                                            int rx1, int ry1) {
+    if (!w32_frame_open || !w32_surface_blur_src) return 0;
+    int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
+    const int margin = 12; // radius * passes in blur_rect
+    int ex0 = rx0 - margin, ey0 = ry0 - margin;
+    int ex1 = rx1 + margin, ey1 = ry1 + margin;
+    w32_u32* frame = w32_compositor_frame_pixels();
+    for (int y = ey0; y < ey1; ++y) {
+        int cy = w32_compositor_clamp(y, 0, fh - 1);
+        for (int x = ex0; x < ex1; ++x) {
+            int cx = w32_compositor_clamp(x, 0, fw - 1);
+            w32_surface_blur_src[cy * fw + cx] =
+                w32_compositor_premultiply(frame[cy * fw + cx]);
+        }
+    }
+    return 1;
+}
+// Blur one rect. When `source` is non-NULL it is a premultiplied
+// frame-coordinate backdrop snapshot (see above) and is sampled
+// instead of the live back buffer, so several strips of the
+// same window all see the same unblurred backdrop.
 static void w32_compositor_blur_rect(int index, int rx0, int ry0,
-                                     int rx1, int ry1) {
+                                     int rx1, int ry1,
+                                     const w32_u32* source) {
     struct W32Window* win = w32_win(index);
     if (!win || !w32_frame_open || !w32_surface_blur_tmp ||
         !w32_surface_blur_tmp2)
@@ -299,7 +337,9 @@ static void w32_compositor_blur_rect(int index, int rx0, int ry0,
             int tx = w32_compositor_clamp(x, 0, fw - 1);
             int ty = w32_compositor_clamp(y, 0, fh - 1);
             snap[ty * fw + tx] =
-                w32_compositor_premultiply(frame[cy * fw + cx]);
+                source ? source[cy * fw + cx]
+                       : w32_compositor_premultiply(
+                             frame[cy * fw + cx]);
         }
     }
     for (int pass = 0; pass < passes; ++pass) {
@@ -392,12 +432,14 @@ static void w32_compositor_blur_backdrop(int index) {
         w32_compositor_blur_rect(index, win->x + st->blur_x,
                                  win->y + st->blur_y,
                                  win->x + st->blur_x + st->blur_w,
-                                 win->y + st->blur_y + st->blur_h);
+                                 win->y + st->blur_y + st->blur_h,
+                                 (const w32_u32*)0);
         return;
     }
     if (st->blur_enabled || !w32_window_has_caption(win)) {
         w32_compositor_blur_rect(index, win->x, win->y,
-                                 win->x + win->w, win->y + win->h);
+                                 win->x + win->w, win->y + win->h,
+                                 (const w32_u32*)0);
         return;
     }
     int left, top, right, bottom;
@@ -408,7 +450,8 @@ static void w32_compositor_blur_backdrop(int index) {
     int ext_b = st->frame_margins_set ? st->frame_margins[3] : 0;
     if (ext_l < 0 || ext_r < 0 || ext_t < 0 || ext_b < 0) {
         w32_compositor_blur_rect(index, win->x, win->y,
-                                 win->x + win->w, win->y + win->h);
+                                 win->x + win->w, win->y + win->h,
+                                 (const w32_u32*)0);
         return;
     }
     int top_h = top + ext_t;
@@ -416,16 +459,26 @@ static void w32_compositor_blur_backdrop(int index) {
     int left_w = left + ext_l;
     int right_w = right + ext_r;
     // Caption strip (full width), side strips, bottom strip.
+    // One backdrop snapshot for all four strips: each strip's
+    // blur kernel reaches 12 px past its edge, into the
+    // neighbouring strip, and sampling the live back buffer
+    // there re-blurred the neighbour's already colourised
+    // output, leaving a seam at every strip boundary.
+    const w32_u32* source = (const w32_u32*)0;
+    if (w32_compositor_snapshot_backdrop(win->x, win->y,
+                                         win->x + win->w,
+                                         win->y + win->h))
+        source = w32_surface_blur_src;
     w32_compositor_blur_rect(index, win->x, win->y,
-                             win->x + win->w, win->y + top_h);
+                             win->x + win->w, win->y + top_h, source);
     w32_compositor_blur_rect(index, win->x, win->y + top_h,
                              win->x + left_w,
-                             win->y + win->h - bot_h);
+                             win->y + win->h - bot_h, source);
     w32_compositor_blur_rect(index, win->x + win->w - right_w,
                              win->y + top_h, win->x + win->w,
-                             win->y + win->h - bot_h);
+                             win->y + win->h - bot_h, source);
     w32_compositor_blur_rect(index, win->x, win->y + win->h - bot_h,
-                             win->x + win->w, win->y + win->h);
+                             win->x + win->w, win->y + win->h, source);
 }
 
 // Soft drop shadow: black with a smooth alpha falloff by distance
