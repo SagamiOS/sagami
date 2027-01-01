@@ -2584,6 +2584,9 @@ struct W32BufferedPaint {
     struct W32Rect rect;
     int format; // BPBF_COMPATIBLEBITMAP 0 / TOPDOWNDIB 1 / DIB 2 /
                 // TOPDOWNMONODIB 3
+    w32_u32 flags;      // BPPF_* from BP_PAINTPARAMS
+    w32_u32 blend;      // BLENDFUNCTION by value, 0 = none given
+    int has_blend;
 };
 static struct W32BufferedPaint w32_buffered[W32_MAX_BUFFERED_PAINTS];
 static int w32_buffered_paint_refs;
@@ -2610,7 +2613,6 @@ static W32_API w32_hresult w32_BufferedPaintUnInit(void) {
 static W32_API void* w32_BeginBufferedPaint(
     void* target_dc, const struct W32Rect* rect, int format,
     const struct W32BpPaintParams* params, void** mem_dc_out) {
-    (void)params;
     if (!w32_dc_of(target_dc) || !rect || !mem_dc_out)
         return (void*)0;
     int w = rect->right - rect->left;
@@ -2633,10 +2635,27 @@ static W32_API void* w32_BeginBufferedPaint(
         bp->target_dc = target_dc;
         bp->rect = *rect;
         bp->format = format;
-        // Start from the target's current pixels so partial
-        // painting composes over what is already there.
-        w32_BitBlt(bp->mem_dc, 0, 0, w, h, target_dc, rect->left,
-                   rect->top, 0x00CC0020);
+        bp->flags = params ? params->flags : 0;
+        bp->has_blend = params && params->blend != (const void*)0;
+        bp->blend = bp->has_blend
+                        ? *(const w32_u32*)params->blend
+                        : 0;
+        if (bp->flags & 0x00000001u) { // BPPF_ERASE
+            // Erased buffer starts transparent black; the caller
+            // paints with alpha and End blends it over the
+            // target. Copying the target in here (the old code)
+            // and blitting back opaque painted black rectangles
+            // over the taskbar buttons.
+            int bi = w32_gdi_index(bp->bitmap, W32_GDI_BITMAP);
+            if (bi >= 0 && w32_gdi[bi].pixels)
+                for (int k = 0; k < w * h; ++k)
+                    w32_gdi[bi].pixels[k] = 0;
+        } else {
+            // Start from the target's current pixels so partial
+            // painting composes over what is already there.
+            w32_BitBlt(bp->mem_dc, 0, 0, w, h, target_dc,
+                       rect->left, rect->top, 0x00CC0020);
+        }
         // The memory DC uses the target's coordinate space: a
         // caller painting at rect.left/top must land at bitmap
         // (0,0), so shift the viewport origin by -rect origin.
@@ -2658,8 +2677,18 @@ static W32_API w32_hresult w32_EndBufferedPaint(void* handle,
         // Undo the target-space viewport shift before blitting
         // the bitmap back, or the source would be offset.
         w32_SetViewportOrgEx(bp->mem_dc, 0, 0, (void*)0);
-        w32_BitBlt(bp->target_dc, bp->rect.left, bp->rect.top, w, h,
-                   bp->mem_dc, 0, 0, 0x00CC0020);
+        if (bp->has_blend) {
+            // BP_PAINTPARAMS blend function: composite with
+            // per-pixel/constant alpha instead of an opaque
+            // copy, so transparent buffer pixels leave the
+            // target showing through.
+            w32_AlphaBlend(bp->target_dc, bp->rect.left,
+                           bp->rect.top, w, h, bp->mem_dc, 0, 0, w,
+                           h, bp->blend);
+        } else {
+            w32_BitBlt(bp->target_dc, bp->rect.left, bp->rect.top,
+                       w, h, bp->mem_dc, 0, 0, 0x00CC0020);
+        }
     }
     w32_DeleteDC(bp->mem_dc);
     w32_DeleteObject(bp->bitmap);

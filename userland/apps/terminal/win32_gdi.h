@@ -876,6 +876,39 @@ static W32_API int w32_PatBlt(void* hdc, int x, int y, int w, int h,
     }
     return 1;
 }
+// Raster-operation pixel combine for BitBlt/StretchBlt. The
+// mask AND/OR two-pass pattern shell code uses for icons needs
+// SRCAND/SRCPAINT to be real; treating every ROP as SRCCOPY
+// painted the mask itself. Alpha: SRCCOPY keeps source alpha
+// (buffered-paint bitmaps carry it), other ops keep the
+// destination alpha.
+static w32_u32 w32_rop_pixel(w32_u32 rop, w32_u32 src, w32_u32 dst) {
+    w32_u32 s = src & 0x00FFFFFFu, d = dst & 0x00FFFFFFu;
+    w32_u32 out;
+    switch (rop) {
+    case 0x00CC0020u:                          // SRCCOPY
+        // A fully transparent black source pixel is an untouched
+        // composition/cache surface pixel, not opaque black:
+        // shell code BitBlts such caches over the taskbar
+        // background and expects the background to show through
+        // (painting it black made the tray area solid black).
+        // GDI-painted opaque black carries alpha 0xFF here.
+        return src == 0 ? dst : src;
+    case 0x008800C6u: out = s & d; break;      // SRCAND
+    case 0x00EE0086u: out = s | d; break;      // SRCPAINT
+    case 0x00660046u: out = s ^ d; break;      // SRCINVERT
+    case 0x00330008u: out = ~s; break;         // NOTSRCCOPY
+    case 0x001100A6u: out = ~(s | d); break;   // NOTSRCERASE
+    case 0x00440328u: out = s & ~d; break;     // SRCERASE
+    case 0x00550009u: out = ~d; break;         // DSTINVERT
+    case 0x00000042u: out = 0; break;          // BLACKNESS
+    case 0x00FF0062u: out = 0x00FFFFFFu; break;// WHITENESS
+    case 0x00C000CAu: out = s; break;          // MERGECOPY (no brush)
+    case 0x00BB0226u: out = ~s | d; break;     // MERGEPAINT
+    default: return src;
+    }
+    return (dst & 0xFF000000u) | (out & 0x00FFFFFFu);
+}
 static W32_API int w32_BitBlt(void* dst_dc, int dx, int dy, int w, int h,
                               void* src_dc, int sx, int sy, w32_u32 rop) {
     W32_PAINT_TRACE("BitBlt", dx, dy, w, h, rop);
@@ -894,8 +927,15 @@ static W32_API int w32_BitBlt(void* dst_dc, int dx, int dy, int w, int h,
                 continue;
             }
             w32_u32 pixel = sc_canvas.pixels[py * sc_canvas.stride + px];
+            int tx = dx + i + dc_canvas.origin_x;
+            int ty = dy + j + dc_canvas.origin_y;
+            w32_u32 dst_pixel = 0xFF000000u;
+            if (tx >= 0 && ty >= 0 && tx < dc_canvas.width &&
+                ty < dc_canvas.height)
+                dst_pixel =
+                    dc_canvas.pixels[ty * dc_canvas.stride + tx];
             w32_canvas_put(&dc_canvas, dx + i, dy + j,
-                           pixel | 0xFF000000u);
+                           w32_rop_pixel(rop, pixel, dst_pixel));
         }
     }
     return 1;
@@ -919,8 +959,15 @@ static W32_API int w32_StretchBlt(void* dst_dc, int dx, int dy, int dw,
                 continue;
             }
             w32_u32 pixel = sc_canvas.pixels[py * sc_canvas.stride + px];
+            int tx = dx + i + dc_canvas.origin_x;
+            int ty = dy + j + dc_canvas.origin_y;
+            w32_u32 dst_pixel = 0xFF000000u;
+            if (tx >= 0 && ty >= 0 && tx < dc_canvas.width &&
+                ty < dc_canvas.height)
+                dst_pixel =
+                    dc_canvas.pixels[ty * dc_canvas.stride + tx];
             w32_canvas_put(&dc_canvas, dx + i, dy + j,
-                           pixel | 0xFF000000u);
+                           w32_rop_pixel(rop, pixel, dst_pixel));
         }
     }
     return 1;
@@ -950,9 +997,13 @@ static W32_API int w32_AlphaBlend(void* dst_dc, int dx, int dy,
                 py >= sc_canvas.height)
                 continue;
             w32_u32 s = sc_canvas.pixels[py * sc_canvas.stride + px];
-            int a = per_pixel ? (int)(s >> 24) : constant_alpha;
-            if (per_pixel)
-                a = a * constant_alpha / 255;
+            // AC_SRC_ALPHA sources are premultiplied: colour
+            // channels already carry the per-pixel alpha, so only
+            // the constant alpha scales them. Multiplying colour
+            // by the combined alpha again (the old code) darkened
+            // every translucent pixel towards black.
+            int a = per_pixel ? (int)(s >> 24) : 255;
+            a = a * constant_alpha / 255;
             int tx = dx + i + dc_canvas.origin_x;
             int ty = dy + j + dc_canvas.origin_y;
             if (tx < 0 || ty < 0 || tx >= dc_canvas.width ||
@@ -963,12 +1014,96 @@ static W32_API int w32_AlphaBlend(void* dst_dc, int dx, int dy,
             for (int shift = 0; shift < 24; shift += 8) {
                 int sv = (int)((s >> shift) & 0xFF);
                 int dv = (int)((d >> shift) & 0xFF);
-                int v = (sv * a + dv * (255 - a)) / 255;
+                int src = per_pixel ? sv * constant_alpha / 255
+                                    : sv * a / 255;
+                int v = src + dv * (255 - a) / 255;
+                if (v > 255) v = 255;
                 out |= (w32_u32)v << shift;
             }
             w32_canvas_put(&dc_canvas, dx + i, dy + j, out);
         }
     }
+    return 1;
+}
+// TransparentBlt: copy skipping the transparent colour.
+// MaskBlt: foreground ROP where the 1bpp mask is 1, background
+// ROP where it is 0 (mask DC origin mx,my; a NULL mask means
+// plain BitBlt with the foreground ROP).
+static W32_API int w32_TransparentBlt(void* dst_dc, int dx, int dy,
+                                      int dw, int dh, void* src_dc,
+                                      int sx, int sy, int sw, int sh,
+                                      w32_u32 transparent) {
+    W32_PAINT_TRACE("TransparentBlt", dx, dy, dw, dh, transparent);
+    struct W32DC* dst = w32_dc_of(dst_dc);
+    struct W32DC* src = w32_dc_of(src_dc);
+    if (!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+        return 0;
+    struct W32Canvas dc_canvas, sc_canvas;
+    if (!w32_dc_canvas(dst, &dc_canvas)) return 0;
+    if (!w32_dc_canvas(src, &sc_canvas)) return 0;
+    for (int j = 0; j < dh; ++j)
+        for (int i = 0; i < dw; ++i) {
+            int px = sx + i * sw / dw + sc_canvas.origin_x;
+            int py = sy + j * sh / dh + sc_canvas.origin_y;
+            if (px < 0 || py < 0 || px >= sc_canvas.width ||
+                py >= sc_canvas.height)
+                continue;
+            w32_u32 pixel =
+                sc_canvas.pixels[py * sc_canvas.stride + px];
+            if ((pixel & 0x00FFFFFFu) ==
+                (transparent & 0x00FFFFFFu))
+                continue;
+            w32_canvas_put(&dc_canvas, dx + i, dy + j,
+                           pixel | 0xFF000000u);
+        }
+    return 1;
+}
+static W32_API int w32_MaskBlt(void* dst_dc, int dx, int dy, int w,
+                               int h, void* src_dc, int sx, int sy,
+                               void* mask_bitmap, int mx, int my,
+                               w32_u32 rop) {
+    W32_PAINT_TRACE("MaskBlt", dx, dy, w, h, rop);
+    w32_u32 fg_rop = rop & 0x00FFFFFFu;
+    w32_u32 bg_rop = (rop >> 8) & 0x00FF0000u;
+    if (!mask_bitmap)
+        return w32_BitBlt(dst_dc, dx, dy, w, h, src_dc, sx, sy,
+                          fg_rop);
+    struct W32DC* dst = w32_dc_of(dst_dc);
+    struct W32DC* src = w32_dc_of(src_dc);
+    int mi = w32_gdi_index(mask_bitmap, W32_GDI_BITMAP);
+    if (!dst || !src || mi < 0 || !w32_gdi[mi].pixels) return 0;
+    struct W32Canvas dc_canvas, sc_canvas;
+    if (!w32_dc_canvas(dst, &dc_canvas)) return 0;
+    if (!w32_dc_canvas(src, &sc_canvas)) return 0;
+    for (int j = 0; j < h; ++j)
+        for (int i = 0; i < w; ++i) {
+            int px = sx + i + sc_canvas.origin_x;
+            int py = sy + j + sc_canvas.origin_y;
+            if (px < 0 || py < 0 || px >= sc_canvas.width ||
+                py >= sc_canvas.height)
+                continue;
+            int mxx = mx + i, myy = my + j;
+            int mask_on = 1;
+            if (mxx >= 0 && myy >= 0 &&
+                mxx < w32_gdi[mi].width &&
+                myy < w32_gdi[mi].height)
+                mask_on = (w32_gdi[mi].pixels[myy * w32_gdi[mi].width +
+                                              mxx] &
+                           0x00FFFFFFu) != 0;
+            int tx = dx + i + dc_canvas.origin_x;
+            int ty = dy + j + dc_canvas.origin_y;
+            w32_u32 dst_pixel = 0xFF000000u;
+            if (tx >= 0 && ty >= 0 && tx < dc_canvas.width &&
+                ty < dc_canvas.height)
+                dst_pixel =
+                    dc_canvas.pixels[ty * dc_canvas.stride + tx];
+            w32_u32 src_pixel =
+                sc_canvas.pixels[py * sc_canvas.stride + px];
+            w32_canvas_put(
+                &dc_canvas, dx + i, dy + j,
+                w32_rop_pixel(mask_on ? fg_rop : bg_rop, src_pixel,
+                              dst_pixel));
+        }
     return 1;
 }
 // GradientFill / GdiGradientFill: TRIVERTEX {LONG x, y; COLOR16
@@ -1101,10 +1236,9 @@ static W32_API int w32_StretchDIBits(void* hdc, int dx, int dy, int dw,
                                      const void* bits,
                                      const struct W32BitmapInfoHeader* info,
                                      w32_u32 usage, w32_u32 rop) {
-    (void)sx; (void)sy; (void)usage;
     W32_PAINT_TRACE("StretchDIBits", dx, dy, dw, dh, rop);
     struct W32DC* dc = w32_dc_of(hdc);
-    if (!dc || !bits || !info) return 0;
+    if (!dc || !bits || !info || dw <= 0 || dh <= 0) return 0;
     struct W32Canvas c;
     if (!w32_dc_canvas(dc, &c)) return 0;
     int src_w = info->width;
@@ -1112,30 +1246,68 @@ static W32_API int w32_StretchDIBits(void* hdc, int dx, int dy, int dw,
     int top_down = info->height < 0;
     int bpp = info->bit_count;
     if (src_w <= 0 || src_h <= 0) return 0;
+    if (sw <= 0) sw = dw;
+    if (sh <= 0) sh = dh;
     const unsigned char* src = (const unsigned char*)bits;
     int row_bytes = ((src_w * bpp + 31) / 32) * 4;
+    // 8bpp palette follows the header (DIB_RGB_COLORS).
+    const unsigned char* palette =
+        (const unsigned char*)info + info->size;
     for (int j = 0; j < dh; ++j) {
-        int src_y = sh > 0 ? j * sh / dh : j;
+        int src_y = sy + j * sh / dh;
         int row = top_down ? src_y : (src_h - 1 - src_y);
         if (row < 0 || row >= src_h) continue;
         for (int i = 0; i < dw; ++i) {
-            int src_x = sw > 0 ? i * sw / dw : i;
+            int src_x = sx + i * sw / dw;
             if (src_x < 0 || src_x >= src_w) continue;
             const unsigned char* p = src + row * row_bytes;
             w32_u32 color;
+            int alpha = 255;
             if (bpp == 32) {
                 p += src_x * 4;
-                color = w32_rgb(p[2], p[1], p[0]);
+                alpha = p[3];
+                color = ((w32_u32)alpha << 24) |
+                        w32_rgb(p[2], p[1], p[0]);
             } else if (bpp == 24) {
                 p += src_x * 3;
-                color = w32_rgb(p[2], p[1], p[0]);
+                color = 0xFF000000u | w32_rgb(p[2], p[1], p[0]);
             } else if (bpp == 8) {
                 int v = p[src_x];
-                color = w32_rgb(v, v, v);
+                if (usage == 0 && info->size >= 40) {
+                    const unsigned char* q = palette + v * 4;
+                    color = 0xFF000000u | w32_rgb(q[2], q[1], q[0]);
+                } else {
+                    color = 0xFF000000u | w32_rgb(v, v, v);
+                }
             } else {
                 continue;
             }
-            w32_canvas_put(&c, dx + i, dy + j, color);
+            int tx = dx + i + c.origin_x;
+            int ty = dy + j + c.origin_y;
+            w32_u32 dst_pixel = 0xFF000000u;
+            if (tx >= 0 && ty >= 0 && tx < c.width && ty < c.height)
+                dst_pixel = c.pixels[ty * c.stride + tx];
+            if (rop != 0 && rop != 0x00CC0020u) {
+                w32_canvas_put(&c, dx + i, dy + j,
+                               w32_rop_pixel(rop, color, dst_pixel));
+            } else if (alpha == 255) {
+                w32_canvas_put(&c, dx + i, dy + j, color);
+            } else if (alpha > 0) {
+                // 32bpp DIBs from theme/shell code are
+                // premultiplied; blend over the destination
+                // instead of painting the transparent black.
+                // Ignoring alpha here painted the Start button
+                // and tray areas solid black.
+                w32_u32 out = 0xFF000000u;
+                for (int shift = 0; shift < 24; shift += 8) {
+                    int sv = (int)((color >> shift) & 0xFF);
+                    int dv = (int)((dst_pixel >> shift) & 0xFF);
+                    int v = sv + dv * (255 - alpha) / 255;
+                    if (v > 255) v = 255;
+                    out |= (w32_u32)v << shift;
+                }
+                w32_canvas_put(&c, dx + i, dy + j, out);
+            }
         }
     }
     return dh;
