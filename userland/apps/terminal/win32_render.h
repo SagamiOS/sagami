@@ -1060,7 +1060,7 @@ static struct W32Canvas w32_frame_canvas(void) {
     // land on the real frame, not in the stale surface.
     c.pixels = (w32_surface_pixels && w32_surface_window >= 0)
                    ? w32_surface_pixels
-                   : w32_frame.pixels;
+                   : w32_compositor_frame_pixels();
     c.width = (int)w32_frame.width;
     c.height = (int)w32_frame.height;
     c.stride = (int)w32_frame.width;
@@ -1311,20 +1311,44 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         // the frame interior afterwards.
         int glass_alpha = 255;
         if (w32_surface_window == index)
-            glass_alpha = j < W32_CAPTION ? (active ? 208 : 220) : 228;
+            glass_alpha = j < W32_CAPTION ? (active ? 158 : 188) : 184;
         w32_u32 col = w32_rgba(r, g, b, glass_alpha);
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
             w32_canvas_put(c, x0 + i, y0 + j, col);
         }
     }
-    // Very subtle diagonal shine in the caption (Aero has one, but
-    // it is barely visible; a strong band looks wrong).
-    for (int j = 0; j < W32_CAPTION; ++j) {
-        for (int i = 0; i < fw; ++i) {
-            int d = i - j * 2;
-            if (d > fw / 3 && d < fw / 3 + 130) {
-                int a = 7 - (d - fw / 3) * 7 / 130;
+    if (w32_surface_window == index) {
+        // Glass reflection: a soft diagonal specular band across
+        // the caption (smoothstep falloff, no hard edge), a
+        // bright top edge fading down the first rows, and pale
+        // side reflections so the frame reads as curved glass.
+        for (int j = 0; j < W32_CAPTION && j < fh; ++j) {
+            for (int i = 0; i < fw; ++i) {
+                if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
+                int d = i - j * 2 - fw / 4;
+                int a = 0;
+                if (d > -90 && d < 90) {
+                    int t = 90 - (d < 0 ? -d : d);
+                    a = t * t * 34 / (90 * 90);
+                }
+                if (j < 10) a += (10 - j) * (active ? 5 : 3);
+                if (i < 3) a += (3 - i) * 10;
+                if (i >= fw - 3) a += (i - (fw - 4)) * 8;
+                if (a > 72) a = 72;
+                if (a > 0)
+                    w32_canvas_put(c, x0 + i, y0 + j,
+                                   w32_rgba(255, 255, 255, a));
+            }
+        }
+        // Side/bottom frame sheen.
+        for (int j = W32_CAPTION; j < fh; ++j) {
+            for (int i = 0; i < fw; ++i) {
+                if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
+                int a = 0;
+                if (i < 3) a += (3 - i) * 9;
+                if (i >= fw - 3) a += (i - (fw - 4)) * 7;
+                if (j >= fh - 3) a += (j - (fh - 4)) * 6;
                 if (a > 0)
                     w32_canvas_put(c, x0 + i, y0 + j,
                                    w32_rgba(255, 255, 255, a));

@@ -985,7 +985,7 @@ W32_WINUI_HELPER void w32_comp_render_visual(
                     continue;
                 }
                 if (!(src >> 24)) continue;
-                w32_u32* dst = &w32_frame.pixels
+                w32_u32* dst = &w32_compositor_frame_pixels()
                     [fy * (int)w32_frame.width + fx];
                 *dst = w32_compositor_blend_pixel(src, *dst,
                                                   constant_alpha);

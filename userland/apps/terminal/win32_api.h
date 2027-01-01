@@ -475,8 +475,10 @@ static int w32_compositor_ensure_buffers(void) {
         w32_surface_blur_tmp = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_surface_blur_tmp2)
         w32_surface_blur_tmp2 = (w32_u32*)w32_alloc(bytes, 0);
+    if (!w32_compositor_back_pixels)
+        w32_compositor_back_pixels = (w32_u32*)w32_alloc(bytes, 0);
     return w32_surface_pixels && w32_surface_blur_tmp &&
-           w32_surface_blur_tmp2;
+           w32_surface_blur_tmp2 && w32_compositor_back_pixels;
 }
 static void w32_compositor_clear_surface(struct W32Window* win) {
     int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
@@ -507,6 +509,14 @@ static void w32_composite(int paint_all) {
     w32_compositor_dirty_y1 = 0;
     for (int pass = 0; pass < 4; ++pass) {
         w32_composite_dirty = 0;
+        // Double buffering: compose into the back buffer; the
+        // presented frame is only overwritten with the finished
+        // composite below. Backdrop blur therefore samples
+        // exactly the windows below in Z-order.
+        w32_compositor_target_pixels =
+            w32_compositor_ensure_buffers()
+                ? w32_compositor_back_pixels
+                : (w32_u32*)0;
         struct W32Canvas c = w32_frame_canvas();
         for (int i = 0; i < c.width * c.height; ++i) c.pixels[i] = 0;
         int tops[W32_MAX_WINDOWS];
@@ -590,6 +600,12 @@ static void w32_composite(int paint_all) {
         if (w32_winui_composite_hook) w32_winui_composite_hook();
         w32_draw_taskbar();
         w32_draw_menu_popups();
+        if (w32_compositor_target_pixels) {
+            int n = (int)w32_frame.width * (int)w32_frame.height;
+            for (int i = 0; i < n; ++i)
+                w32_frame.pixels[i] = w32_compositor_target_pixels[i];
+            w32_compositor_target_pixels = (w32_u32*)0;
+        }
         {
             static int present_traces;
             int presented = sagami_window_present(&w32_frame);

@@ -54,6 +54,16 @@ static struct W32LayeredState w32_layered[W32_MAX_WINDOWS];
 static w32_u32* w32_surface_pixels;
 static w32_u32* w32_surface_blur_tmp;
 static w32_u32* w32_surface_blur_tmp2;
+// Double buffer: a composite renders into the back buffer and
+// is copied to the presented frame only when complete, so a
+// half-composited frame (or a backdrop that already contains
+// the window being blurred) is never presented.
+static w32_u32* w32_compositor_back_pixels;
+static w32_u32* w32_compositor_target_pixels;
+static w32_u32* w32_compositor_frame_pixels(void) {
+    return w32_compositor_target_pixels ? w32_compositor_target_pixels
+                                        : w32_frame.pixels;
+}
 static int w32_surface_window = -1;
 static int w32_compositor_frames;
 static int w32_compositor_surface_frames;
@@ -94,6 +104,8 @@ static void w32_compositor_reset(void) {
     w32_surface_pixels = (w32_u32*)0;
     w32_surface_blur_tmp = (w32_u32*)0;
     w32_surface_blur_tmp2 = (w32_u32*)0;
+    w32_compositor_back_pixels = (w32_u32*)0;
+    w32_compositor_target_pixels = (w32_u32*)0;
     w32_surface_window = -1;
     w32_compositor_frames = 0;
     w32_compositor_surface_frames = 0;
@@ -141,66 +153,106 @@ static int w32_compositor_clamp(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Backdrop blur for the glass mask of one window. The backdrop
-// is snapshotted first (window rect plus a radius margin) and
-// the separable passes read only snapshots, ping-ponging
-// between the two scratch buffers. The old version blurred the
-// frame in place, so later samples read already-blurred pixels
-// and the glass showed directional streaks. Only glass-mask
-// pixels (caption strip and frame margins for captioned
-// windows, the blur region or whole window otherwise) are
-// written back; the client area keeps the sharp backdrop.
-// Two box passes approximate a Gaussian well enough for glass.
-static void w32_compositor_blur_backdrop(int index) {
+// Backdrop blur for the glass mask of one window.
+//
+// The backdrop is the back buffer as composited so far: every
+// window below this one in Z-order, and never this window
+// itself (it renders into its own surface), so there is no
+// self-reference or recursive composition. The region plus a
+// margin is snapshotted in premultiplied form first; three
+// separable box passes over snapshots approximate a Gaussian
+// (central limit) with sigma ~= 4 px, close to Aero's blur.
+// Premultiplied sampling keeps transparent pixels from
+// bleeding colour, and edge replication avoids dark fringes.
+// Only glass-mask pixels are written back, colourised the
+// Aero way: saturation lifted, then a pale blue milkiness.
+static w32_u32 w32_compositor_premultiply(w32_u32 px) {
+    int a = (int)(px >> 24);
+    if (a >= 255) return px;
+    if (a <= 0) return 0;
+    int r = ((int)((px >> 16) & 0xFF) * a + 127) / 255;
+    int g = ((int)((px >> 8) & 0xFF) * a + 127) / 255;
+    int b = ((int)(px & 0xFF) * a + 127) / 255;
+    return w32_rgba(r, g, b, a);
+}
+static w32_u32 w32_compositor_glass_colourise(w32_u32 premul) {
+    int a = (int)(premul >> 24);
+    if (a <= 0) return 0;
+    int r = (int)((premul >> 16) & 0xFF) * 255 / a;
+    int g = (int)((premul >> 8) & 0xFF) * 255 / a;
+    int b = (int)(premul & 0xFF) * 255 / a;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    // Saturation lift (Aero glass colours look richer than the
+    // raw backdrop), then blend toward pale glass blue.
+    int luma = (r * 54 + g * 182 + b * 19) / 255;
+    r = luma + (r - luma) * 118 / 100;
+    g = luma + (g - luma) * 118 / 100;
+    b = luma + (b - luma) * 118 / 100;
+    r = (r * 82 + 176 * 18) / 100;
+    g = (g * 82 + 202 * 18) / 100;
+    b = (b * 82 + 232 * 18) / 100;
+    r = w32_compositor_clamp(r, 0, 255);
+    g = w32_compositor_clamp(g, 0, 255);
+    b = w32_compositor_clamp(b, 0, 255);
+    return w32_rgba(r, g, b, a);
+}
+static void w32_compositor_blur_rect(int index, int rx0, int ry0,
+                                     int rx1, int ry1) {
     struct W32Window* win = w32_win(index);
     if (!win || !w32_frame_open || !w32_surface_blur_tmp ||
         !w32_surface_blur_tmp2)
         return;
-    struct W32LayeredState* st = &w32_layered[index];
     int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
-    int x0 = w32_compositor_clamp(win->x, 0, fw);
-    int y0 = w32_compositor_clamp(win->y, 0, fh);
-    int x1 = w32_compositor_clamp(win->x + win->w, 0, fw);
-    int y1 = w32_compositor_clamp(win->y + win->h, 0, fh);
+    int x0 = w32_compositor_clamp(rx0, 0, fw);
+    int y0 = w32_compositor_clamp(ry0, 0, fh);
+    int x1 = w32_compositor_clamp(rx1, 0, fw);
+    int y1 = w32_compositor_clamp(ry1, 0, fh);
     if (x1 <= x0 || y1 <= y0) return;
-    const int radius = 9;
+    const int radius = 4;
+    const int passes = 3;
+    const int margin = radius * passes;
     const int span = radius * 2 + 1;
-    w32_u32* frame = w32_frame.pixels;
+    w32_u32* frame = w32_compositor_frame_pixels();
     w32_u32* snap = w32_surface_blur_tmp;
     w32_u32* horiz = w32_surface_blur_tmp2;
-    // Snapshot the backdrop with a radius margin on every side
-    // (edge-clamped), so samples near the window edge use the
-    // real pixels below the window, not the window itself.
-    // Scratch buffers are frame-sized, so margin coordinates
-    // index clamped; at a frame edge that repeats the edge
-    // pixel, which is exactly the clamp behaviour wanted.
-    for (int y = y0 - radius; y < y1 + radius; ++y) {
+    int ex0 = x0 - margin, ey0 = y0 - margin;
+    int ex1 = x1 + margin, ey1 = y1 + margin;
+    // Snapshot (premultiplied), edge-clamped to the frame.
+    for (int y = ey0; y < ey1; ++y) {
         int cy = w32_compositor_clamp(y, 0, fh - 1);
-        for (int x = x0 - radius; x < x1 + radius; ++x) {
+        for (int x = ex0; x < ex1; ++x) {
             int cx = w32_compositor_clamp(x, 0, fw - 1);
-            snap[cy * fw + cx] = frame[cy * fw + cx];
+            int tx = w32_compositor_clamp(x, 0, fw - 1);
+            int ty = w32_compositor_clamp(y, 0, fh - 1);
+            snap[ty * fw + tx] =
+                w32_compositor_premultiply(frame[cy * fw + cx]);
         }
     }
-    for (int pass = 0; pass < 2; ++pass) {
-        // Horizontal: snap -> horiz, over the margin rows too so
-        // the vertical pass can sample above/below the window.
-        for (int y = y0 - radius; y < y1 + radius; ++y) {
+    for (int pass = 0; pass < passes; ++pass) {
+        // Horizontal: snap -> horiz over the expanded region.
+        for (int y = ey0; y < ey1; ++y) {
             int cy = w32_compositor_clamp(y, 0, fh - 1);
             int sr = 0, sg = 0, sb = 0, sa = 0;
-            for (int x = x0 - radius; x <= x0 + radius; ++x) {
-                int cx = w32_compositor_clamp(x, 0, fw - 1);
+            for (int x = ex0 - radius; x <= ex0 + radius; ++x) {
+                int cx = w32_compositor_clamp(x, ex0, ex1 - 1);
+                cx = w32_compositor_clamp(cx, 0, fw - 1);
                 w32_u32 px = snap[cy * fw + cx];
                 sr += (int)((px >> 16) & 0xFF);
                 sg += (int)((px >> 8) & 0xFF);
                 sb += (int)(px & 0xFF);
                 sa += (int)(px >> 24);
             }
-            for (int x = x0; x < x1; ++x) {
-                horiz[cy * fw + x] = w32_rgba(
+            for (int x = ex0; x < ex1; ++x) {
+                int tx = w32_compositor_clamp(x, 0, fw - 1);
+                horiz[cy * fw + tx] = w32_rgba(
                     (sr + span / 2) / span, (sg + span / 2) / span,
                     (sb + span / 2) / span, (sa + span / 2) / span);
-                int out_x = w32_compositor_clamp(x - radius, 0, fw - 1);
-                int in_x = w32_compositor_clamp(x + radius + 1, 0, fw - 1);
+                int out_x = w32_compositor_clamp(x - radius, ex0, ex1 - 1);
+                int in_x = w32_compositor_clamp(x + radius + 1, ex0, ex1 - 1);
+                out_x = w32_compositor_clamp(out_x, 0, fw - 1);
+                in_x = w32_compositor_clamp(in_x, 0, fw - 1);
                 w32_u32 po = snap[cy * fw + out_x];
                 w32_u32 pi = snap[cy * fw + in_x];
                 sr += (int)((pi >> 16) & 0xFF) - (int)((po >> 16) & 0xFF);
@@ -209,27 +261,30 @@ static void w32_compositor_blur_backdrop(int index) {
                 sa += (int)(pi >> 24) - (int)(po >> 24);
             }
         }
-        // Vertical: horiz -> snap, margin rows included so the
-        // next pass samples blurred margin, not the raw backdrop.
-        for (int x = x0; x < x1; ++x) {
+        // Vertical: horiz -> snap.
+        for (int x = ex0; x < ex1; ++x) {
+            int cx = w32_compositor_clamp(x, 0, fw - 1);
             int sr = 0, sg = 0, sb = 0, sa = 0;
-            for (int y = y0 - 2 * radius; y <= y0; ++y) {
-                int cy = w32_compositor_clamp(y, 0, fh - 1);
-                w32_u32 px = horiz[cy * fw + x];
+            for (int y = ey0 - radius; y <= ey0 + radius; ++y) {
+                int cy = w32_compositor_clamp(y, ey0, ey1 - 1);
+                cy = w32_compositor_clamp(cy, 0, fh - 1);
+                w32_u32 px = horiz[cy * fw + cx];
                 sr += (int)((px >> 16) & 0xFF);
                 sg += (int)((px >> 8) & 0xFF);
                 sb += (int)(px & 0xFF);
                 sa += (int)(px >> 24);
             }
-            for (int y = y0 - radius; y < y1 + radius; ++y) {
+            for (int y = ey0; y < ey1; ++y) {
                 int ty = w32_compositor_clamp(y, 0, fh - 1);
-                snap[ty * fw + x] = w32_rgba(
+                snap[ty * fw + cx] = w32_rgba(
                     (sr + span / 2) / span, (sg + span / 2) / span,
                     (sb + span / 2) / span, (sa + span / 2) / span);
-                int out_y = w32_compositor_clamp(y - radius, 0, fh - 1);
-                int in_y = w32_compositor_clamp(y + radius + 1, 0, fh - 1);
-                w32_u32 po = horiz[out_y * fw + x];
-                w32_u32 pi = horiz[in_y * fw + x];
+                int out_y = w32_compositor_clamp(y - radius, ey0, ey1 - 1);
+                int in_y = w32_compositor_clamp(y + radius + 1, ey0, ey1 - 1);
+                out_y = w32_compositor_clamp(out_y, 0, fh - 1);
+                in_y = w32_compositor_clamp(in_y, 0, fh - 1);
+                w32_u32 po = horiz[out_y * fw + cx];
+                w32_u32 pi = horiz[in_y * fw + cx];
                 sr += (int)((pi >> 16) & 0xFF) - (int)((po >> 16) & 0xFF);
                 sg += (int)((pi >> 8) & 0xFF) - (int)((po >> 8) & 0xFF);
                 sb += (int)(pi & 0xFF) - (int)(po & 0xFF);
@@ -237,34 +292,62 @@ static void w32_compositor_blur_backdrop(int index) {
             }
         }
     }
-    // Write back only the glass mask.
+    // Write back the blurred rect, colourised.
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            frame[y * fw + x] =
+                w32_compositor_glass_colourise(snap[y * fw + x]);
+    ++w32_compositor_blur_frames;
+}
+
+
+// Blur exactly the glass area of a window: the whole window
+// for blur-behind without a region, the given region, or the
+// Aero frame (caption strip + side/bottom margins) otherwise.
+// Blurring only the frame strips keeps the cost proportional
+// to the glass area, not the whole window.
+static void w32_compositor_blur_backdrop(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return;
+    struct W32LayeredState* st = &w32_layered[index];
+    if (st->blur_region_set) {
+        w32_compositor_blur_rect(index, win->x + st->blur_x,
+                                 win->y + st->blur_y,
+                                 win->x + st->blur_x + st->blur_w,
+                                 win->y + st->blur_y + st->blur_h);
+        return;
+    }
+    if (st->blur_enabled || !w32_window_has_caption(win)) {
+        w32_compositor_blur_rect(index, win->x, win->y,
+                                 win->x + win->w, win->y + win->h);
+        return;
+    }
     int left, top, right, bottom;
     w32_frame_insets(win, &left, &top, &right, &bottom);
     int ext_l = st->frame_margins_set ? st->frame_margins[0] : 0;
     int ext_r = st->frame_margins_set ? st->frame_margins[1] : 0;
     int ext_t = st->frame_margins_set ? st->frame_margins[2] : 0;
     int ext_b = st->frame_margins_set ? st->frame_margins[3] : 0;
-    if (ext_l < 0 || ext_r < 0 || ext_t < 0 || ext_b < 0)
-        ext_l = ext_r = ext_t = ext_b = 1 << 20; // sheet of glass
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            int lx = x - win->x, ly = y - win->y;
-            int glass;
-            if (st->blur_region_set) {
-                glass = lx >= st->blur_x && ly >= st->blur_y &&
-                        lx < st->blur_x + st->blur_w &&
-                        ly < st->blur_y + st->blur_h;
-            } else if (w32_window_has_caption(win)) {
-                glass = ly < top + ext_t || lx < left + ext_l ||
-                        lx >= win->w - right - ext_r ||
-                        ly >= win->h - bottom - ext_b;
-            } else {
-                glass = 1;
-            }
-            if (glass) frame[y * fw + x] = snap[y * fw + x];
-        }
+    if (ext_l < 0 || ext_r < 0 || ext_t < 0 || ext_b < 0) {
+        w32_compositor_blur_rect(index, win->x, win->y,
+                                 win->x + win->w, win->y + win->h);
+        return;
     }
-    ++w32_compositor_blur_frames;
+    int top_h = top + ext_t;
+    int bot_h = bottom + ext_b;
+    int left_w = left + ext_l;
+    int right_w = right + ext_r;
+    // Caption strip (full width), side strips, bottom strip.
+    w32_compositor_blur_rect(index, win->x, win->y,
+                             win->x + win->w, win->y + top_h);
+    w32_compositor_blur_rect(index, win->x, win->y + top_h,
+                             win->x + left_w,
+                             win->y + win->h - bot_h);
+    w32_compositor_blur_rect(index, win->x + win->w - right_w,
+                             win->y + top_h, win->x + win->w,
+                             win->y + win->h - bot_h);
+    w32_compositor_blur_rect(index, win->x, win->y + win->h - bot_h,
+                             win->x + win->w, win->y + win->h);
 }
 
 // Soft drop shadow: black with a smooth alpha falloff by distance
@@ -304,7 +387,7 @@ static void w32_compositor_draw_shadow(int index, int constant_alpha) {
             int a = (int)((w32_u64)peak * (w32_u64)t * (w32_u64)t *
                           (w32_u64)(765 - 2 * t) / (255u * 255u * 255u));
             if (a <= 0) continue;
-            w32_u32* dst = &w32_frame.pixels[y * fw + x];
+            w32_u32* dst = &w32_compositor_frame_pixels()[y * fw + x];
             *dst = w32_compositor_blend_pixel(w32_rgba(0, 0, 0, a),
                                               *dst, 255);
         }
@@ -351,7 +434,7 @@ static void w32_compositor_blend_surface(int index) {
             w32_u32 src = w32_surface_pixels[y * fw + x];
             if (!(src >> 24)) continue;
             if (use_key && (src & 0x00FFFFFFu) == key) continue;
-            w32_u32* dst = &w32_frame.pixels[y * fw + x];
+            w32_u32* dst = &w32_compositor_frame_pixels()[y * fw + x];
             *dst = w32_compositor_blend_pixel(src, *dst,
                                               constant_alpha);
         }
@@ -391,7 +474,7 @@ static void w32_compositor_blend_ulw(int index) {
             if (!st->ulw_per_pixel &&
                 !(st->ulw_flags & W32_ULW_ALPHA))
                 src |= 0xFF000000u;
-            w32_u32* dst = &w32_frame.pixels[dy * fw + dx];
+            w32_u32* dst = &w32_compositor_frame_pixels()[dy * fw + dx];
             *dst = w32_compositor_blend_pixel(src, *dst,
                                               constant_alpha);
         }
