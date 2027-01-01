@@ -272,7 +272,15 @@ static void w32_fill_system_time(struct W32SystemTime* st) {
     sagami_system_info(&info);
     st->year = info.year;
     st->month = info.month;
-    st->day_of_week = 0;
+    // Day of week (0=Sunday) from the civil date; it was
+    // always Sunday, which date pictures (ddd/dddd) showed.
+    {
+        int y = info.year, m = info.month, d = info.day;
+        if (m < 3) { m += 12; --y; }
+        int k = y % 100, j = y / 100;
+        int h = (d + 13 * (m + 1) / 5 + k + k / 4 + j / 4 + 5 * j) % 7;
+        st->day_of_week = (unsigned short)((h + 6) % 7);
+    }
     st->day = info.day;
     st->hour = info.hour;
     st->minute = info.minute;

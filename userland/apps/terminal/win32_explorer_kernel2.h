@@ -171,7 +171,15 @@ static W32_API int w32_GetDateFormatEx(const unsigned short* locale,
     struct W32SystemTime st;
     if (date) st = *(const struct W32SystemTime*)date;
     else w32_GetLocalTime(&st);
-    return w32_format_datetime(format, &st, out, cap, 0);
+    int result = w32_format_datetime(format, &st, out, cap, 0);
+    { static int n; if (n++ < 30) {
+        char narrow[128]; narrow[0] = 0;
+        if (out && cap > 0) w32_copy_wstr(narrow, sizeof(narrow), out);
+        print("win32 trace: GetDateFormatEx flags=");
+        print_uint(flags);
+        print(" result="); print_uint((unsigned int)result);
+        print(" text="); print(narrow); print("\n"); } }
+    return result;
 }
 static W32_API int w32_GetTimeFormatEx(const unsigned short* locale,
                                        w32_u32 flags, const void* time,
@@ -186,7 +194,15 @@ static W32_API int w32_GetTimeFormatEx(const unsigned short* locale,
         static const unsigned short short_time[] = {'H', ':', 'm', 'm', 0};
         format = short_time;
     }
-    return w32_format_datetime(format, &st, out, cap, 1);
+    int result = w32_format_datetime(format, &st, out, cap, 1);
+    { static int n; if (n++ < 30) {
+        char narrow[128]; narrow[0] = 0;
+        if (out && cap > 0) w32_copy_wstr(narrow, sizeof(narrow), out);
+        print("win32 trace: GetTimeFormatEx flags=");
+        print_uint(flags);
+        print(" result="); print_uint((unsigned int)result);
+        print(" text="); print(narrow); print("\n"); } }
+    return result;
 }
 static W32_API int w32_GetCalendarInfoW(w32_u32 locale, w32_u32 calendar,
                                         w32_u32 type, unsigned short* out,
