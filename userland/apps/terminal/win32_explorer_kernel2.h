@@ -886,6 +886,8 @@ static void w32_deferred_pump(void) {
         if (w32_apcs[i].callback)
             w32_apcs[i].callback(w32_apcs[i].data);
     }
+    // MsgWait/SleepEx are blocking points for queued threads.
+    w32_coop_pump();
 }
 static W32_API int w32_CreateTimerQueueTimer(void** timer, void* queue,
                                              W32TimerCallback callback,

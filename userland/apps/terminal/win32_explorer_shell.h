@@ -3421,14 +3421,15 @@ W32_ES_API int w32_SHQueueUserWorkItem(W32WorkItemFn callback,
 }
 
 // ---- shlwapi/shcore: thread reference ---------------------------------
-// SHCreateThread runs the thread procedure cooperatively on the
-// caller's stack (see w32_coop_run): callback first, COM
-// initialised per CTF_COINIT_STA/CTF_COINIT_MTA/CTF_OLEINITIALIZE,
-// then the procedure itself. Returns BOOL like the real API.
-// Explorer's shell thread spends its life in a message loop, so
-// running it inline is where the window comes from; returning
-// FALSE (the old behaviour) left Explorer in its Worker Window
-// message loop with no shell thread and no window.
+// SHCreateThread queues the thread procedure cooperatively (see
+// win32_kernel.h): callback first, COM initialised per
+// CTF_COINIT_STA/CTF_COINIT_MTA/CTF_OLEINITIALIZE, then the
+// procedure itself, all at the next blocking point. Returns
+// BOOL like the real API, and returns BEFORE the procedure
+// runs, like the real API: Explorer's main thread continues
+// after creating the tray thread to build the desktop, which
+// never happened while the tray ran inline and kept the main
+// thread inside this call forever.
 W32_ES_API int w32_SHCreateThread(void* start, void* data,
                                   w32_u32 flags, void* callback) {
     print("win32 trace: SHCreateThread flags=");
@@ -3437,19 +3438,9 @@ W32_ES_API int w32_SHCreateThread(void* start, void* data,
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return 0;
     }
-    int com = 0;
-    if (flags & 0x1000u) { // CTF_COINIT_MTA
-        com = w32_CoInitializeEx((void*)0, 0u) >= 0;
-    } else if (flags & 0x808u) { // CTF_COINIT_STA | CTF_OLEINITIALIZE
-        com = w32_CoInitializeEx((void*)0, 0x2u) >= 0;
-    }
-    w32_u32 ignored = 0;
-    if (callback) w32_coop_run(callback, data, &ignored);
-    w32_u32 exit_code = 0;
-    int ran = w32_coop_run(start, data, &exit_code);
-    if (com) w32_CoUninitialize();
-    if (!ran) {
-        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY (depth cap)
+    if (!w32_thread_enqueue(start, data, callback, flags, 0,
+                            (void*)0, (w32_u32*)0)) {
+        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY (queue full)
         return 0;
     }
     return 1; // TRUE

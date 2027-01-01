@@ -985,15 +985,9 @@ static W32_API w32_u32 w32_ResumeThread(void* thread) {
     struct W32SyncObject* object = w32_sync_of(thread);
     if (object && object->kind == W32_SYNC_THREAD &&
         !object->thread_done && object->thread_proc) {
-        void* proc = object->thread_proc;
-        void* param = object->thread_param;
-        object->thread_proc = (void*)0;
-        w32_u32 exit_code = 0;
-        if (w32_coop_run(proc, param, &exit_code)) {
-            object->exit_code = exit_code;
-            object->thread_done = 1;
-        }
-        return 1; // previous suspend count
+        // Suspended -> queued; it runs at the next blocking
+        // point or wait, like a resumed Windows thread.
+        if (w32_coop_resume(thread)) return 1;
     }
     w32_u32 previous = (w32_u32)w32_thread_suspend_count;
     if (w32_thread_suspend_count > 0) --w32_thread_suspend_count;
@@ -1010,14 +1004,10 @@ static W32_API int w32_GetExitCodeThread(void* thread, w32_u32* code) {
     return 1;
 }
 static W32_API void w32_ExitThread(w32_u32 code) {
-    if (w32_coop_depth > 0) {
-        // End only the cooperative thread frame.
-        w32_coop_exit[w32_coop_depth - 1] = code;
-        w32_longjmp(&w32_coop_jmp[w32_coop_depth - 1], 1);
-    }
-    // Main thread: exiting it exits the program, like Windows
-    // when the last thread of a process exits.
-    w32_ExitProcess(code);
+    // End only the current context; from the main thread this
+    // exits the program, like Windows when the last thread of
+    // a process exits.
+    w32_coop_exit_current(code);
 }
 static W32_API void w32_DebugBreak(void) {
     print("win32: DebugBreak (no debugger attached, continuing)\n");

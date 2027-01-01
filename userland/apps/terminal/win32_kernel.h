@@ -44,30 +44,236 @@ extern int w32_setjmp(struct W32JmpBuf* buf);
 extern void w32_longjmp(struct W32JmpBuf* buf, int value)
     __attribute__((noreturn));
 
-// Cooperative threads: this runtime has one OS thread, so a
-// created thread's procedure runs synchronously on the caller's
-// stack (the same model SHQueueUserWorkItem and the threadpool
-// already use). Effects are real; parallelism is not. A thread
-// procedure that enters a message loop therefore keeps the
-// program in that loop, exactly where a real shell thread would
-// spend its life. ExitThread unwinds only the cooperative frame.
-#define W32_COOP_THREAD_MAX 8
-static struct W32JmpBuf w32_coop_jmp[W32_COOP_THREAD_MAX];
-static w32_u32 w32_coop_exit[W32_COOP_THREAD_MAX];
-static int w32_coop_depth;
+// Cooperative threads with real stacks.
+//
+// This runtime has one OS thread, but each created Win32 thread
+// gets its own stack (from the runtime heap) and a saved
+// context. CreateThread/SHCreateThread return before the
+// procedure runs, like Windows. Contexts switch at blocking
+// points only (GetMessage/WaitMessage/MsgWait with no message,
+// Sleep, waits): the blocking context yields round-robin to the
+// next runnable one. Two message loops (Explorer's main loop
+// and its tray thread) therefore take turns instead of the
+// first loop starving the other forever, which is what kept
+// Progman from ever being created: the tray ran nested inside
+// the main thread's GetMessage and never returned.
+//
+// Limits, honestly: no preemption (a compute-bound thread
+// starves the others until it blocks), one shared message
+// queue (dispatch is by window, as before), shared TLS slots.
+// Each thread does get its own thread id and stack.
+#define W32_CONTEXT_MAX 17 // main + 16 threads
+#define W32_THREAD_STACK_SIZE (1024 * 1024)
+#define W32_CTX_EMPTY 0
+#define W32_CTX_RUNNABLE 1
+#define W32_CTX_SUSPENDED 2
+#define W32_CTX_SLEEPING 3
+#define W32_CTX_DONE 4
+struct W32Context {
+    int state;
+    struct W32JmpBuf jmp;
+    void* proc;
+    void* param;
+    void* callback;    // SHCreateThread callback, runs first
+    w32_u32 com_flags; // SHCreateThread CTF_* flags, 0 = none
+    w32_u32 tid;
+    void* handle;      // thread handle, or 0 for SHCreateThread
+    int* done;         // sync-object fields to complete, or 0
+    w32_u32* exit_code;
+    long wake_ms;      // W32_CTX_SLEEPING deadline
+    int started;
+    unsigned long stack_base;  // TEB StackBase for this thread
+    unsigned long stack_limit; // TEB StackLimit
+};
+static struct W32Context w32_contexts[W32_CONTEXT_MAX];
+static int w32_current_context; // 0 = main thread
+static w32_u32 w32_next_tid = 100;
 static void* w32_thread_handle_new(void* proc, void* param, int done,
                                    w32_u32 exit_code);
+static int w32_thread_handle_fields(void* handle, int** done,
+                                    w32_u32** exit_code);
 typedef w32_u32 (*W32ThreadFn)(void*) __attribute__((ms_abi));
-static int w32_coop_run(void* proc, void* param, w32_u32* exit_code) {
-    if (!proc || w32_coop_depth >= W32_COOP_THREAD_MAX) return 0;
-    int slot = w32_coop_depth++;
-    w32_coop_exit[slot] = 0;
-    if (w32_setjmp(&w32_coop_jmp[slot]) == 0) {
-        w32_coop_exit[slot] = ((W32ThreadFn)proc)(param);
+// COM initialisation for SHCreateThread entries (win32_shell.h).
+static W32_API __attribute__((used)) int w32_CoInitializeEx(
+    void* reserved, w32_u32 coinit);
+static W32_API __attribute__((used)) void w32_CoUninitialize(void);
+// TEB stack bounds/tid follow the running context
+// (win32_pe.h). Without this, a thread on its heap stack
+// probes against the main thread's TEB bounds and faults.
+static void w32_context_teb_update(w32_u32 tid,
+                                   unsigned long stack_base,
+                                   unsigned long stack_limit);
+static void w32_coop_reset(void) {
+    for (int i = 0; i < W32_CONTEXT_MAX; ++i)
+        w32_contexts[i].state = W32_CTX_EMPTY;
+    w32_contexts[0].state = W32_CTX_RUNNABLE;
+    w32_contexts[0].tid = 0; // main: pid, resolved on query
+    w32_contexts[0].started = 1;
+    w32_current_context = 0;
+    w32_next_tid = 100;
+}
+static int w32_context_runnable(struct W32Context* ctx) {
+    if (ctx->state == W32_CTX_RUNNABLE) return 1;
+    if (ctx->state == W32_CTX_SLEEPING &&
+        w32_now_ms() >= ctx->wake_ms)
+        return 1;
+    return 0;
+}
+// Switch to the next runnable context, round-robin. Returns 1
+// when a switch happened (and later switched back), 0 when no
+// other context can run right now.
+static int w32_coop_yield(void) {
+    int next = -1;
+    for (int step = 1; step < W32_CONTEXT_MAX; ++step) {
+        int i = (w32_current_context + step) % W32_CONTEXT_MAX;
+        if (w32_context_runnable(&w32_contexts[i])) {
+            next = i;
+            break;
+        }
     }
-    --w32_coop_depth;
-    if (exit_code) *exit_code = w32_coop_exit[slot];
+    if (next < 0) return 0;
+    int previous = w32_current_context;
+    if (w32_setjmp(&w32_contexts[previous].jmp) == 0) {
+        w32_current_context = next;
+        if (w32_contexts[next].state == W32_CTX_SLEEPING)
+            w32_contexts[next].state = W32_CTX_RUNNABLE;
+        w32_context_teb_update(w32_contexts[next].tid,
+                               w32_contexts[next].stack_base,
+                               w32_contexts[next].stack_limit);
+        w32_longjmp(&w32_contexts[next].jmp, 1);
+    }
+    // Resumed: our own bounds go back into the TEB.
+    w32_context_teb_update(
+        w32_contexts[w32_current_context].tid,
+        w32_contexts[w32_current_context].stack_base,
+        w32_contexts[w32_current_context].stack_limit);
     return 1;
+}
+// Blocking-point pump kept for existing callers: give queued
+// threads a turn.
+static void w32_coop_pump(void) { w32_coop_yield(); }
+static void w32_coop_finish_current(w32_u32 exit_code)
+    __attribute__((noreturn));
+static void w32_coop_finish_current(w32_u32 exit_code) {
+    struct W32Context* ctx = &w32_contexts[w32_current_context];
+    if (ctx->exit_code) *ctx->exit_code = exit_code;
+    if (ctx->done) *ctx->done = 1;
+    ctx->state = W32_CTX_DONE;
+    ctx->proc = (void*)0;
+    ctx->handle = (void*)0;
+    for (;;) {
+        if (!w32_coop_yield()) {
+            // Nobody else can run: the program is over in
+            // practice. Exit like the last thread exiting.
+            w32_exit_code = (int)exit_code;
+            w32_exited = 1;
+            w32_longjmp(&w32_jmp, 1);
+        }
+    }
+}
+// First entry on a fresh thread stack (see enqueue for the
+// fabricated context). Never returns.
+static void w32_thread_trampoline(void) {
+    struct W32Context* ctx = &w32_contexts[w32_current_context];
+    int com = 0;
+    if (ctx->com_flags & 0x1000u) { // CTF_COINIT_MTA
+        com = w32_CoInitializeEx((void*)0, 0u) >= 0;
+    } else if (ctx->com_flags & 0x808u) { // STA | OLEINITIALIZE
+        com = w32_CoInitializeEx((void*)0, 0x2u) >= 0;
+    }
+    if (ctx->callback)
+        ((W32ThreadFn)ctx->callback)(ctx->param);
+    w32_u32 exit_code = ((W32ThreadFn)ctx->proc)(ctx->param);
+    if (com) w32_CoUninitialize();
+    w32_coop_finish_current(exit_code);
+}
+static int w32_thread_enqueue(void* proc, void* param, void* callback,
+                              w32_u32 com_flags, int suspended,
+                              void* handle, w32_u32* tid_out) {
+    for (int i = 1; i < W32_CONTEXT_MAX; ++i) {
+        struct W32Context* ctx = &w32_contexts[i];
+        if (ctx->state != W32_CTX_EMPTY &&
+            ctx->state != W32_CTX_DONE)
+            continue;
+        unsigned char* stack = (unsigned char*)w32_alloc(
+            W32_THREAD_STACK_SIZE, 0);
+        if (!stack) return 0;
+        ctx->proc = proc;
+        ctx->param = param;
+        ctx->callback = callback;
+        ctx->com_flags = com_flags;
+        ctx->tid = w32_next_tid++;
+        ctx->handle = handle;
+        ctx->done = (int*)0;
+        ctx->exit_code = (w32_u32*)0;
+        ctx->wake_ms = 0;
+        ctx->started = 0;
+        if (handle)
+            w32_thread_handle_fields(handle, &ctx->done,
+                                     &ctx->exit_code);
+        // Fabricate the first context: longjmp lands in the
+        // trampoline with rsp at the top of the new stack
+        // (rsp % 16 == 8, as after a call).
+        unsigned long top =
+            (unsigned long)(stack + W32_THREAD_STACK_SIZE) & ~15ul;
+        ctx->stack_base = top;
+        ctx->stack_limit = (unsigned long)stack;
+        ctx->jmp.rsp = top - 16;
+        ctx->jmp.rbp = 0;
+        ctx->jmp.rip = (unsigned long)w32_thread_trampoline;
+        ctx->jmp.rbx = 0;
+        ctx->jmp.r12 = 0;
+        ctx->jmp.r13 = 0;
+        ctx->jmp.r14 = 0;
+        ctx->jmp.r15 = 0;
+        ctx->state =
+            suspended ? W32_CTX_SUSPENDED : W32_CTX_RUNNABLE;
+        if (tid_out) *tid_out = ctx->tid;
+        return 1;
+    }
+    return 0;
+}
+// Yield until the given handle's thread finishes (wait
+// semantics). Returns 1 when it is done.
+static int w32_coop_pump_handle(void* handle) {
+    for (;;) {
+        struct W32Context* target = (struct W32Context*)0;
+        for (int i = 1; i < W32_CONTEXT_MAX; ++i) {
+            if (w32_contexts[i].state != W32_CTX_EMPTY &&
+                w32_contexts[i].state != W32_CTX_DONE &&
+                w32_contexts[i].handle == handle)
+                target = &w32_contexts[i];
+        }
+        if (!target) return 1; // finished and dequeued
+        if (target->state == W32_CTX_SUSPENDED) return 0;
+        if (!w32_coop_yield()) {
+            sagami_sleep(2);
+            sagami_yield();
+        }
+    }
+}
+// ResumeThread support: suspended -> runnable. Returns the
+// previous suspend count (1 when it was suspended).
+static int w32_coop_resume(void* handle) {
+    for (int i = 1; i < W32_CONTEXT_MAX; ++i) {
+        if (w32_contexts[i].state == W32_CTX_SUSPENDED &&
+            w32_contexts[i].handle == handle) {
+            w32_contexts[i].state = W32_CTX_RUNNABLE;
+            return 1;
+        }
+    }
+    return 0;
+}
+// ExitThread: finish only the current context.
+static void w32_coop_exit_current(w32_u32 code)
+    __attribute__((noreturn));
+static void w32_coop_exit_current(w32_u32 code) {
+    if (w32_current_context == 0) {
+        w32_exit_code = (int)code;
+        w32_exited = 1;
+        w32_longjmp(&w32_jmp, 1);
+    }
+    w32_coop_finish_current(code);
 }
 static W32_API void w32_ExitProcess(w32_u32 code) {
     w32_exit_code = (int)code;
@@ -113,14 +319,25 @@ static W32_API void w32_Sleep(w32_u32 ms) {
         print("win32 trace: Sleep ms=");
         print_uint(ms); print("\n"); } }
     long end = w32_now_ms() + (long)ms;
+    // Sleeping is a blocking point: other contexts run while
+    // this one waits, like parallel threads on Windows. A
+    // 60-second shell Sleep no longer freezes the desktop
+    // thread for a minute.
+    struct W32Context* ctx = &w32_contexts[w32_current_context];
     while (w32_now_ms() < end) {
         w32_poll_input();
         // Threadpool timer callbacks run on this thread in this
         // runtime; a wait that sleeps must still deliver them, or
         // a program waiting for its own timer callback deadlocks.
         w32_tp_timers_pump();
-        sagami_sleep(2);
-        sagami_yield();
+        ctx->state = W32_CTX_SLEEPING;
+        ctx->wake_ms = end;
+        int switched = w32_coop_yield();
+        ctx->state = W32_CTX_RUNNABLE;
+        if (!switched) {
+            sagami_sleep(2);
+            sagami_yield();
+        }
     }
 }
 static W32_API void w32_OutputDebugStringA(const char* text) {
@@ -225,7 +442,9 @@ static W32_API w32_u32 w32_GetCurrentProcessId(void) {
     return (w32_u32)sagami_getpid();
 }
 static W32_API w32_u32 w32_GetCurrentThreadId(void) {
-    return (w32_u32)sagami_getpid();
+    if (w32_current_context > 0)
+        return w32_contexts[w32_current_context].tid;
+    return (w32_u32)sagami_getpid(); // main thread
 }
 static W32_API w32_u32 w32_GetVersion(void) {
     // Windows 7 SP1: 6.1 build 7601, consistently from every
@@ -736,17 +955,20 @@ static W32_API void* w32_CreateThread(void* security, unsigned long stack,
         w32_last_error = 87; // ERROR_INVALID_PARAMETER
         return (void*)0;
     }
-    static w32_u32 next_tid = 100;
-    if (thread_id) *thread_id = next_tid++;
-    if (flags & 4u) { // CREATE_SUSPENDED: runs on ResumeThread
-        return w32_thread_handle_new(start, param, 0, 259);
-    }
-    w32_u32 exit_code = 0;
-    if (!w32_coop_run(start, param, &exit_code)) {
-        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY (depth cap)
+    void* handle = w32_thread_handle_new(start, param, 0, 259);
+    if (!handle) {
+        w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
         return (void*)0;
     }
-    return w32_thread_handle_new((void*)0, (void*)0, 1, exit_code);
+    // Queue, do not run inline: Windows returns before the
+    // procedure starts. It runs at the next blocking point
+    // (or on ResumeThread + a wait when created suspended).
+    if (!w32_thread_enqueue(start, param, (void*)0, 0,
+                            (flags & 4u) != 0, handle, thread_id)) {
+        w32_last_error = 8;
+        return (void*)0;
+    }
+    return handle;
 }
 // Event/mutex/wait objects live in win32_shell.h (real state).
 static W32_API void w32_InitializeCriticalSection(void* section) {

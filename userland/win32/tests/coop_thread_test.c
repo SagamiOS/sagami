@@ -1,9 +1,12 @@
-// Cooperative thread test: CreateThread / SHCreateThread run the
-// thread procedure on the caller's stack in this single-thread
-// runtime. The procedure's effects, exit code, ExitThread unwind,
-// CREATE_SUSPENDED + ResumeThread, and WaitForSingleObject on the
-// thread handle must all be real. This is the mechanism that lets
-// Explorer's shell thread (created with SHCreateThread) run.
+// Cooperative thread test: CreateThread / SHCreateThread QUEUE
+// the thread procedure in this single-thread runtime and return
+// before it runs, like Windows. The procedure runs at blocking
+// points (waits, Sleep, message waits). Its effects, exit code,
+// ExitThread unwind, CREATE_SUSPENDED + ResumeThread, and
+// WaitForSingleObject on the thread handle must all be real.
+// Queueing is what lets Explorer's main thread continue after
+// SHCreateThread to build the desktop while the tray thread
+// waits its turn.
 // Exit: 0 PASS, 1 setup, 2 failed.
 #include "test_ext.h"
 
@@ -15,6 +18,7 @@ __declspec(dllimport) DWORD ResumeThread(void*);
 __declspec(dllimport) BOOL GetExitCodeThread(void*, DWORD*);
 __declspec(dllimport) DWORD WaitForSingleObject(void*, DWORD);
 __declspec(dllimport) void ExitThread(DWORD);
+__declspec(dllimport) void Sleep(DWORD);
 
 static int failures;
 static char report[2048];
@@ -81,8 +85,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
     ran = 0;
     void* thread = CreateThread(NULL, 0, (void*)thread_proc,
                                 (void*)0x5678, 0, &tid);
-    check(thread != NULL && tid != 0 && ran == 1,
-          "CreateThread runs the procedure");
+    check(thread != NULL && tid != 0 && ran == 0,
+          "CreateThread queues, returns before running");
+    check(WaitForSingleObject(thread, 0) == 258 && ran == 0,
+          "zero-timeout wait does not run it");
+    check(WaitForSingleObject(thread, 5000) == 0 && ran == 1,
+          "wait runs the queued procedure");
     DWORD code = 0;
     check(GetExitCodeThread(thread, &code) && code == 42,
           "GetExitCodeThread reports the exit code");
@@ -97,13 +105,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
     check(WaitForSingleObject(suspended, 0) == 258,
           "suspended thread wait times out");
     ResumeThread(suspended);
-    check(ran == 1, "ResumeThread runs the procedure");
+    check(ran == 0, "ResumeThread queues the procedure");
+    check(WaitForSingleObject(suspended, 5000) == 0 && ran == 1,
+          "wait after resume runs it");
 
     ran = 0;
     void* exiting = CreateThread(NULL, 0, (void*)exit_thread_proc,
                                  NULL, 0, NULL);
     code = 0;
-    check(exiting != NULL && ran == 2 &&
+    check(exiting != NULL &&
+              WaitForSingleObject(exiting, 5000) == 0 && ran == 2 &&
               GetExitCodeThread(exiting, &code) && code == 7,
           "ExitThread unwinds only the thread");
 
@@ -119,8 +130,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
     // CTF_OLEINITIALIZE | CTF_NOADDREFLIB: Explorer's own flags.
     check(sh_create && sh_create((void*)sh_proc, NULL, 0x282A,
                                  (void*)sh_callback) &&
-              ran == 4,
-          "SHCreateThread callback then procedure");
+              ran == 0,
+          "SHCreateThread queues, returns before running");
+    Sleep(10); // blocking point: queued procedure runs
+    check(ran == 4, "SHCreateThread callback then procedure");
 
     HWND hwnd = test_create_main(hInstance, WndProc, "CoopThread",
                                  "Cooperative thread test", 640, 480);
