@@ -1859,3 +1859,29 @@ enumeration now has the ANSI and legacy forms
 (RegEnumKeyExA/RegEnumValueA/RegQueryInfoKeyA/RegEnumKeyA/W,
 RegOpenKeyA/W); persistence is still same-boot only, not a
 Windows hive file, and reboot persistence is not claimed.
+
+Windows 7 Explorer taskbar: the shell thread is created through
+SHLWAPI ordinal 16 (SHCreateThread), so ordinal-only imports are
+now resolved by their published names (#16 SHCreateThread,
+#154 StrCmpNICW, #460 SHExpandEnvironmentStringsW,
+#618 SHWindowsPolicy, #219 QISearch, #24 SHStringFromGUIDW,
+#184/#213 IStream_Read/Reset, #630 SHRegGetBoolValueFromHKCUHKLM,
+#172/#174/#199 IUnknown_GetWindow/SetSite/Set, #158 StrCmpICW,
+#629 SHRegGetValueFromHKCUHKLM, #635/#491 SHGetShellKey(Ex);
+SHELL32 #660 FileIconInit, #176 SHSetInstanceExplorer,
+#165 SHCreateDirectory, #155 ILFree, #17 ILRemoveLastID,
+#723 SHCreateSessionKey, #727 SHGetImageList).
+CLSID_GlobalOptions/IGlobalOptions is a real stored-property
+object, and the process reference behind
+SHSetInstanceExplorer/SetProcessReference is stored with real
+AddRef/Release. With those, the real Windows 7 Explorer creates
+Shell_TrayWnd, runs its WM_CREATE (Start button, TrayNotifyWnd,
+TrayClockWClass, TrayShowDesktopButtonWClass, ReBarWindow32,
+MSTaskSwWClass), sizes the tray to 1024x62, shows it and paints
+the taskbar band in the QEMU frame. Child layout is still
+incomplete (TrayNotify/clock widths are 0 in the captured
+frame), and Progman/WorkerW desktop and CabinetWClass file
+manager are not created yet; the band alone is not claimed as
+desktop or file-manager completion. A cooperative thread
+sleeping 60s also blocks the shell message loop in this
+runtime, which is the next stopping point to remove.
