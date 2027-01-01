@@ -1220,6 +1220,8 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("user32", "SetLayeredWindowAttributes", w32_SetLayeredWindowAttributes),
     W32_SYM("user32", "GetLayeredWindowAttributes", w32_GetLayeredWindowAttributes),
     W32_SYM("user32", "UpdateLayeredWindow", w32_UpdateLayeredWindow),
+    W32_SYM("user32", "UpdateLayeredWindowIndirect",
+            w32_UpdateLayeredWindowIndirect),
     W32_SYM("user32", "SetWindowRgn", w32_SetWindowRgn),
     W32_SYM("user32", "GetWindowRgn", w32_GetWindowRgn),
     W32_SYM("user32", "IsProcessDPIAware", w32_IsProcessDPIAware),

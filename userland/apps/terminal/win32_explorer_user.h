@@ -781,6 +781,10 @@ static W32_API void* w32_CreateDIBSection(
                                     (const void*)0);
     if (!bitmap) return (void*)0;
     int index = w32_gdi_index(bitmap, W32_GDI_BITMAP);
+    // Positive height is a bottom-up DIB: the caller's first row
+    // is the bottom row. Mark it so UpdateLayeredWindow flips;
+    // GDI drawing into the bitmap stays top-down internally.
+    w32_gdi[index].x = info->height > 0 ? 1 : 0;
     if (bits) *bits = w32_gdi[index].pixels;
     return bitmap;
 }
@@ -810,7 +814,7 @@ static W32_API int w32_GetDIBits(void* hdc, void* bitmap, w32_u32 start,
         if (row < 0 || row >= bmp->height) break;
         w32_u32* dst = (w32_u32*)bits + i * bmp->width;
         for (int x = 0; x < bmp->width; ++x)
-            dst[x] = w32_colorref(bmp->pixels[row * bmp->width + x]);
+            dst[x] = bmp->pixels[row * bmp->width + x];
         ++copied;
     }
     return (int)copied;
@@ -830,7 +834,7 @@ static W32_API int w32_SetDIBits(void* hdc, void* bitmap, w32_u32 start,
         if (row < 0 || row >= bmp->height) break;
         const w32_u32* src = (const w32_u32*)bits + i * bmp->width;
         for (int x = 0; x < bmp->width; ++x)
-            bmp->pixels[row * bmp->width + x] = w32_colorref(src[x]);
+            bmp->pixels[row * bmp->width + x] = src[x];
         ++copied;
     }
     return (int)copied;

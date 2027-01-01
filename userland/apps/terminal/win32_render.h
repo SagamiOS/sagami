@@ -701,14 +701,20 @@ static void w32_canvas_put(struct W32Canvas* c, int x, int y, w32_u32 color) {
         return;
     }
     if (a <= 0) return;
+    // Straight-alpha source-over. The destination may itself be
+    // translucent (a compositor surface), so its colour is
+    // weighted by its own alpha; over an opaque destination this
+    // reduces to the usual lerp.
     int inv = 255 - a;
-    int r = ((int)((color >> 16) & 0xFF) * a +
-             (int)((*dst >> 16) & 0xFF) * inv) / 255;
-    int g = ((int)((color >> 8) & 0xFF) * a +
-             (int)((*dst >> 8) & 0xFF) * inv) / 255;
-    int b = ((int)(color & 0xFF) * a + (int)(*dst & 0xFF) * inv) / 255;
     int da = (int)(*dst >> 24);
     int out_a = a + da * inv / 255;
+    if (out_a <= 0) { *dst = 0; return; }
+    int r = ((int)((color >> 16) & 0xFF) * a +
+             (int)((*dst >> 16) & 0xFF) * da * inv / 255) / out_a;
+    int g = ((int)((color >> 8) & 0xFF) * a +
+             (int)((*dst >> 8) & 0xFF) * da * inv / 255) / out_a;
+    int b = ((int)(color & 0xFF) * a +
+             (int)(*dst & 0xFF) * da * inv / 255) / out_a;
     *dst = w32_rgba(r, g, b, out_a);
 }
 
@@ -1029,9 +1035,18 @@ static void w32_clipboard_set(const char* text, int length) {
     w32_clipboard_has_text = 1;
 }
 
+// Sagami Compositor state and surface blending. Included here so
+// the frame canvas below can redirect into a window surface.
+#include "win32_compositor.h"
+
 static struct W32Canvas w32_frame_canvas(void) {
     struct W32Canvas c;
-    c.pixels = w32_frame.pixels;
+    // While a top-level renders into its compositor surface, every
+    // frame canvas (background, GDI DCs, controls) lands there at
+    // the same frame coordinates; the surface is blended over the
+    // real frame afterwards.
+    c.pixels = w32_surface_pixels ? w32_surface_pixels
+                                   : w32_frame.pixels;
     c.width = (int)w32_frame.width;
     c.height = (int)w32_frame.height;
     c.stride = (int)w32_frame.width;
@@ -1230,7 +1245,10 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
     int fh = win->h;
     int x0 = win->x, y0 = win->y;
     // Drop shadow over whatever is below (not when maximized).
-    if (!win->maximized) {
+    // On the compositor surface path the shadow is drawn by the
+    // compositor itself, outside the window rect, so skip the
+    // in-frame approximation there.
+    if (!win->maximized && w32_surface_window != index) {
         w32_rounded_fill(c, x0 + 5, y0 + 7, fw, fh, 6,
                          w32_rgba(0, 0, 0, 52));
     }
@@ -1268,7 +1286,14 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
             g = (g + 234) / 2;
             b = (b + 240) / 2;
         }
-        w32_u32 col = w32_rgba(r, g, b, 255);
+        // Aero glass: on the surface path the caption/frame is
+        // translucent so the blurred backdrop shows through, as
+        // on Windows 7. The client area is painted opaque over
+        // the frame interior afterwards.
+        int glass_alpha = 255;
+        if (w32_surface_window == index)
+            glass_alpha = j < W32_CAPTION ? (active ? 178 : 196) : 205;
+        w32_u32 col = w32_rgba(r, g, b, glass_alpha);
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
             w32_canvas_put(c, x0 + i, y0 + j, col);

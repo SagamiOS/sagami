@@ -457,6 +457,29 @@ static void w32_paint_children(int parent) {
     }
 }
 
+
+// Sagami Compositor surface buffers, allocated once from the
+// runtime heap at frame-max size (4 MiB each) and reused for every
+// window and frame: no per-frame allocation, no leak growth.
+static int w32_compositor_ensure_buffers(void) {
+    int bytes = W32_FRAME_MAX_W * W32_FRAME_MAX_H * 4;
+    if (!w32_surface_pixels)
+        w32_surface_pixels = (w32_u32*)w32_alloc(bytes, 0);
+    if (!w32_surface_blur_tmp)
+        w32_surface_blur_tmp = (w32_u32*)w32_alloc(bytes, 0);
+    return w32_surface_pixels && w32_surface_blur_tmp;
+}
+static void w32_compositor_clear_surface(struct W32Window* win) {
+    int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
+    int x0 = win->x < 0 ? 0 : win->x;
+    int y0 = win->y < 0 ? 0 : win->y;
+    int x1 = win->x + win->w > fw ? fw : win->x + win->w;
+    int y1 = win->y + win->h > fh ? fh : win->y + win->h;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            w32_surface_pixels[y * fw + x] = 0;
+}
+
 static void w32_composite(int paint_all) {
     if (w32_compositing) {
         w32_composite_dirty = 1;
@@ -464,6 +487,11 @@ static void w32_composite(int paint_all) {
     }
     if (!w32_frame_open) return;
     w32_compositing = 1;
+    ++w32_compositor_frames;
+    w32_compositor_dirty_x0 = (int)w32_frame.width;
+    w32_compositor_dirty_y0 = (int)w32_frame.height;
+    w32_compositor_dirty_x1 = 0;
+    w32_compositor_dirty_y1 = 0;
     for (int pass = 0; pass < 4; ++pass) {
         w32_composite_dirty = 0;
         struct W32Canvas c = w32_frame_canvas();
@@ -475,6 +503,23 @@ static void w32_composite(int paint_all) {
             if (!w32_window_shown(win) || win->is_desktop ||
                 win->message_only)
                 continue;
+            // UpdateLayeredWindow content replaces painting.
+            if ((win->ex_style & W32_WS_EX_LAYERED) &&
+                w32_layered[tops[i]].ulw_pixels &&
+                w32_compositor_ensure_buffers()) {
+                if (w32_layered[tops[i]].blur_enabled)
+                    w32_compositor_blur_backdrop(tops[i]);
+                if (w32_window_has_caption(win))
+                    w32_compositor_draw_shadow(tops[i], 255);
+                w32_compositor_blend_ulw(tops[i]);
+                continue;
+            }
+            int use_surface = w32_compositor_needs_surface(tops[i]) &&
+                              w32_compositor_ensure_buffers();
+            if (use_surface) {
+                w32_compositor_clear_surface(win);
+                w32_surface_window = tops[i];
+            }
             w32_render_background_for(tops[i]);
             if (paint_all || win->has_painted) {
                 win->needs_paint = 0;
@@ -484,13 +529,33 @@ static void w32_composite(int paint_all) {
                              (w32_u64)(unsigned long)erase_dc, 0);
                     w32_ReleaseDC(w32_hwnd_of(tops[i]), erase_dc);
                 }
-                if (!w32_window_shown(w32_win(tops[i]))) continue;
+                if (!w32_window_shown(w32_win(tops[i]))) {
+                    w32_surface_window = -1;
+                    continue;
+                }
                 w32_send(tops[i], WM_PAINT, 0, 0);
                 if (w32_window_shown(w32_win(tops[i])))
                     w32_paint_children(tops[i]);
             }
             if (w32_window_shown(w32_win(tops[i])))
                 w32_render_controls_for(tops[i]);
+            if (use_surface) {
+                w32_surface_window = -1;
+                if (w32_window_shown(w32_win(tops[i]))) {
+                    // Glass: blur what is below, cast the shadow,
+                    // then blend the window surface over both.
+                    if (w32_window_has_caption(win) ||
+                        w32_layered[tops[i]].blur_enabled)
+                        w32_compositor_blur_backdrop(tops[i]);
+                    int shadow_alpha = 255;
+                    if ((win->ex_style & W32_WS_EX_LAYERED) &&
+                        w32_layered[tops[i]].set &&
+                        (w32_layered[tops[i]].flags & W32_LWA_ALPHA))
+                        shadow_alpha = w32_layered[tops[i]].alpha;
+                    w32_compositor_draw_shadow(tops[i], shadow_alpha);
+                    w32_compositor_blend_surface(tops[i]);
+                }
+            }
         }
         { static int n; if (n < 12) {
             ++n;
@@ -1281,6 +1346,7 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
         if (w32_windows[i].used && w32_windows[i].owner == index)
             w32_DestroyWindow(w32_hwnd_of(i));
     }
+    w32_compositor_clear_window(index);
     win->used = 0;
     w32_shell_window_destroyed(index);
     if (w32_focus_index >= 0 && !w32_win(w32_focus_index))

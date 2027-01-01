@@ -196,6 +196,9 @@ RegisterClipboardFormatA
 SetWindowPlacement
 GetWindowPlacement
 SetLayeredWindowAttributes
+UpdateLayeredWindowIndirect
+UpdateLayeredWindow
+GetLayeredWindowAttributes
 FlashWindow
 FlashWindowEx
 GetDCEx

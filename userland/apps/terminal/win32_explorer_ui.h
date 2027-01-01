@@ -13,17 +13,10 @@
 #define W32_E_PROP_ID_UNSUPPORTED ((w32_hresult)0x80070490u)
 
 // ---- per-window / per-DC state owned by this layer -----------------
-struct W32LayeredState {
-    int set;
-    w32_u32 key_color;
-    unsigned char alpha;
-    w32_u32 flags; // LWA_COLORKEY 1 / LWA_ALPHA 2
-};
-static struct W32LayeredState w32_layered[W32_MAX_WINDOWS];
+// Layered-window / DWM glass state lives in win32_compositor.h
+// (w32_layered), next to the surface blending that consumes it.
 static int w32_dwm_attrs[W32_MAX_WINDOWS][40];
 static unsigned char w32_dwm_attr_set[W32_MAX_WINDOWS][40];
-static int w32_dwm_blur_enabled[W32_MAX_WINDOWS];
-static int w32_dwm_frame_margins[W32_MAX_WINDOWS][4];
 static int w32_display_affinity[W32_MAX_WINDOWS];
 static w32_u32 w32_context_help_id[W32_MAX_WINDOWS];
 static void* w32_window_rgn[W32_MAX_WINDOWS]; // owned region or NULL
@@ -294,8 +287,8 @@ static W32_API int w32_SetLayeredWindowAttributes(void* hwnd,
         w32_last_error = 87;
         return 0;
     }
-    // Attributes round-trip through Get; the compositor does not
-    // blend window alpha / colour-key yet (noted limit).
+    // The compositor blends constant alpha and colour-key over
+    // the backdrop on the next composite.
     w32_layered[index].set = 1;
     w32_layered[index].key_color = key_color;
     w32_layered[index].alpha = alpha;
@@ -319,16 +312,151 @@ static W32_API int w32_GetLayeredWindowAttributes(void* hwnd,
     if (flags) *flags = w32_layered[index].flags;
     return 1;
 }
+// BLENDFUNCTION as passed by pointer to UpdateLayeredWindow.
+struct W32BlendFunction {
+    unsigned char blend_op;    // AC_SRC_OVER
+    unsigned char blend_flags; // must be 0
+    unsigned char constant_alpha;
+    unsigned char alpha_format; // 0 or AC_SRC_ALPHA
+};
 static W32_API int w32_UpdateLayeredWindow(
     void* hwnd, void* dst_dc, struct W32Point* dst_pos,
     struct W32Size* size, void* src_dc, struct W32Point* src_pos,
-    w32_u32 key_color, const void* blend, w32_u32 flags) {
-    (void)dst_dc; (void)dst_pos; (void)size; (void)src_dc;
-    (void)src_pos; (void)key_color; (void)blend; (void)flags;
-    if (!w32_ui_win(hwnd)) return w32_ui_bad_hwnd();
-    // No per-pixel-alpha window surface in the compositor.
-    w32_last_error = 50; // ERROR_NOT_SUPPORTED
-    return 0;
+    w32_u32 key_color, const void* blend_ptr, w32_u32 flags) {
+    int index = w32_index_of(hwnd);
+    struct W32Window* win = w32_win(index);
+    if (!win) return w32_ui_bad_hwnd();
+    if (!(win->ex_style & W32_WS_EX_LAYERED)) {
+        w32_last_error = 87; // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if (flags & ~(W32_ULW_COLORKEY | W32_ULW_ALPHA | W32_ULW_OPAQUE)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    if (dst_dc && !w32_dc_of(dst_dc)) {
+        w32_last_error = 6; // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    const struct W32BlendFunction* blend =
+        (const struct W32BlendFunction*)blend_ptr;
+    if (flags & W32_ULW_ALPHA) {
+        if (!blend || blend->blend_op != W32_AC_SRC_OVER ||
+            blend->blend_flags != 0 ||
+            (blend->alpha_format != 0 &&
+             blend->alpha_format != W32_AC_SRC_ALPHA)) {
+            w32_last_error = 87;
+            return 0;
+        }
+    }
+    struct W32LayeredState* st = &w32_layered[index];
+    int old_x = win->x, old_y = win->y, old_w = win->w, old_h = win->h;
+    if (!src_dc) {
+        // Position/size-only update of an existing surface.
+        if (!st->ulw_pixels) {
+            w32_last_error = 87;
+            return 0;
+        }
+    } else {
+        struct W32DC* dc = w32_dc_of(src_dc);
+        if (!dc || dc->bitmap < 0 ||
+            !w32_gdi[dc->bitmap].pixels) {
+            w32_last_error = 6;
+            return 0;
+        }
+        struct W32GdiObject* bmp = &w32_gdi[dc->bitmap];
+        int w = size ? size->cx : bmp->width;
+        int h = size ? size->cy : bmp->height;
+        int sx = src_pos ? src_pos->x : 0;
+        int sy = src_pos ? src_pos->y : 0;
+        if (w <= 0 || h <= 0 || w > W32_FRAME_MAX_W ||
+            h > W32_FRAME_MAX_H || sx < 0 || sy < 0 ||
+            sx >= bmp->width || sy >= bmp->height) {
+            w32_last_error = 87;
+            return 0;
+        }
+        if (w > bmp->width - sx) w = bmp->width - sx;
+        if (h > bmp->height - sy) h = bmp->height - sy;
+        if (st->ulw_capacity < w * h) {
+            w32_u32* pixels =
+                (w32_u32*)w32_alloc(w * h * 4, 0);
+            if (!pixels) {
+                w32_last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+                return 0;
+            }
+            st->ulw_pixels = pixels;
+            st->ulw_capacity = w * h;
+        }
+        int per_pixel = blend &&
+                        blend->alpha_format == W32_AC_SRC_ALPHA &&
+                        (flags & W32_ULW_ALPHA);
+        for (int y = 0; y < h; ++y) {
+            // DIB sections created bottom-up store the last row
+            // first (marked in the bitmap's x field).
+            int src_y = bmp->x ? bmp->height - 1 - (sy + y) : sy + y;
+            for (int x = 0; x < w; ++x) {
+                w32_u32 p =
+                    bmp->pixels[src_y * bmp->width + sx + x];
+                if (per_pixel) {
+                    // Source is premultiplied BGRA; store straight
+                    // alpha for the compositor.
+                    int a = (int)(p >> 24);
+                    if (a == 0) {
+                        p = 0;
+                    } else if (a < 255) {
+                        int r = (int)((p >> 16) & 0xFF) * 255 / a;
+                        int g = (int)((p >> 8) & 0xFF) * 255 / a;
+                        int b = (int)(p & 0xFF) * 255 / a;
+                        if (r > 255) r = 255;
+                        if (g > 255) g = 255;
+                        if (b > 255) b = 255;
+                        p = w32_rgba(r, g, b, a);
+                    }
+                } else {
+                    p |= 0xFF000000u;
+                }
+                st->ulw_pixels[y * w + x] = p;
+            }
+        }
+        st->ulw_width = w;
+        st->ulw_height = h;
+        st->ulw_alpha = blend ? blend->constant_alpha : 255;
+        st->ulw_per_pixel = per_pixel;
+        st->ulw_flags = flags;
+        st->ulw_key_color = key_color;
+        if (size) { win->w = w; win->h = h; }
+    }
+    if (dst_pos) { win->x = dst_pos->x; win->y = dst_pos->y; }
+    if (win->x != old_x || win->y != old_y || win->w != old_w ||
+        win->h != old_h)
+        w32_notify_rect_changed(index, old_x, old_y, old_w, old_h);
+    if (!w32_win(index)) return 1; // handler destroyed it
+    w32_invalidate(index);
+    w32_present_full();
+    return 1;
+}
+struct W32UpdateLayeredWindowInfo {
+    w32_u32 size;
+    void* dst_dc;
+    struct W32Point* dst_pos;
+    struct W32Size* size_ptr;
+    void* src_dc;
+    struct W32Point* src_pos;
+    w32_u32 key_color;
+    const void* blend;
+    w32_u32 flags;
+    const struct W32Rect* dirty;
+};
+static W32_API int w32_UpdateLayeredWindowIndirect(
+    void* hwnd, const struct W32UpdateLayeredWindowInfo* info) {
+    if (!info || info->size < sizeof(*info)) {
+        w32_last_error = 87;
+        return 0;
+    }
+    return w32_UpdateLayeredWindow(hwnd, info->dst_dc, info->dst_pos,
+                                   info->size_ptr, info->src_dc,
+                                   info->src_pos, info->key_color,
+                                   info->blend, info->flags);
 }
 static W32_API int w32_SetWindowRgn(void* hwnd, void* region,
                                     int redraw) {
@@ -2614,9 +2742,22 @@ static W32_API w32_hresult w32_DwmEnableBlurBehindWindow(
     void* hwnd, const struct W32DwmBlurBehind* blur) {
     int index = w32_index_of(hwnd);
     if (!w32_win(index) || !blur) return W32_E_INVALIDARG;
-    // The caption already renders as glass; client-area blur
-    // behind is recorded, not composited (noted limit).
-    if (blur->flags & 1) w32_dwm_blur_enabled[index] = blur->enable;
+    if (blur->flags & ~7u) return W32_E_INVALIDARG;
+    struct W32LayeredState* st = &w32_layered[index];
+    if (blur->flags & 1) st->blur_enabled = blur->enable;
+    if (blur->flags & 2) { // DWM_BB_BLURREGION
+        int region = w32_gdi_index(blur->region, W32_GDI_REGION);
+        if (blur->region && region < 0) return W32_E_INVALIDARG;
+        if (region >= 0) {
+            st->blur_region_set = 1;
+            st->blur_x = w32_gdi[region].x;
+            st->blur_y = w32_gdi[region].y;
+            st->blur_w = w32_gdi[region].width;
+            st->blur_h = w32_gdi[region].height;
+        } else {
+            st->blur_region_set = 0;
+        }
+    }
     w32_invalidate(index);
     return W32_S_OK;
 }
@@ -2624,10 +2765,12 @@ static W32_API w32_hresult w32_DwmExtendFrameIntoClientArea(
     void* hwnd, const struct W32Margins* margins) {
     int index = w32_index_of(hwnd);
     if (!w32_win(index) || !margins) return W32_E_INVALIDARG;
-    w32_dwm_frame_margins[index][0] = margins->left_width;
-    w32_dwm_frame_margins[index][1] = margins->right_width;
-    w32_dwm_frame_margins[index][2] = margins->top_height;
-    w32_dwm_frame_margins[index][3] = margins->bottom_height;
+    struct W32LayeredState* st = &w32_layered[index];
+    st->frame_margins[0] = margins->left_width;
+    st->frame_margins[1] = margins->right_width;
+    st->frame_margins[2] = margins->top_height;
+    st->frame_margins[3] = margins->bottom_height;
+    st->frame_margins_set = 1;
     w32_invalidate(index);
     return W32_S_OK;
 }
@@ -2751,9 +2894,8 @@ static W32_API w32_hresult w32_DwmSetPresentParameters(
 
 // ---- reset -------------------------------------------------------------
 static void w32_explorer_ui_reset(void) {
+    w32_compositor_reset();
     for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
-        w32_layered[i].set = 0;
-        w32_dwm_blur_enabled[i] = 0;
         w32_display_affinity[i] = 0;
         w32_context_help_id[i] = 0;
         w32_window_rgn[i] = (void*)0;
@@ -2762,7 +2904,6 @@ static void w32_explorer_ui_reset(void) {
         for (int a = 0; a < 40; ++a) {
             w32_dwm_attrs[i][a] = 0;
             w32_dwm_attr_set[i][a] = 0;
-            if (a < 4) w32_dwm_frame_margins[i][a] = 0;
         }
     }
     for (int i = 0; i < W32_MAX_DC; ++i) {
