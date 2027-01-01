@@ -85,6 +85,7 @@ __declspec(dllimport) BOOL SetWindowPos(HWND, HWND, int, int, int, int, UINT);
 __declspec(dllimport) UINT_PTR SetTimer(HWND, UINT_PTR, UINT, void*);
 __declspec(dllimport) BOOL KillTimer(HWND, UINT_PTR);
 __declspec(dllimport) BOOL FillRect(HDC, const RECT*, HBRUSH);
+__declspec(dllimport) BOOL TextOutA(HDC, int, int, const char*, int);
 __declspec(dllimport) BOOL DestroyWindow(HWND);
 
 static HWND g_backdrop;
@@ -246,12 +247,24 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
                 a = 255;
                 r = g = b = 255;
             }
+            if (x == 0 || y == 0 || x == 219 || y == 149) {
+                // Crisp border so the popup reads as a deliberate
+                // per-pixel-alpha surface, not a stray rectangle.
+                a = 255;
+                r = 120; g = 20; b = 80;
+            }
             bits[y * 220 + x] = ((unsigned int)a << 24) |
                                 ((unsigned int)r << 16) |
                                 ((unsigned int)g << 8) | (unsigned int)b;
         }
     }
     SelectObject(mem, dib);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, RGB(120, 20, 80));
+    {
+        const char* label = "PER-PIXEL ALPHA";
+        TextOutA(mem, 48, 67, label, test_len(label));
+    }
     POINT dst = {520, 330};
     SIZE size = {220, 150};
     POINT src = {0, 0};

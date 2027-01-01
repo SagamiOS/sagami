@@ -133,6 +133,15 @@ shell. The caption can be dragged to move the window.
   drop shadow outside their rectangle, and the Aero caption
   itself is translucent so the blurred backdrop shows through.
   Ordinary opaque windows keep the direct painting path.
+  The backdrop blur reads a snapshot of the pixels below the
+  window (never the frame it is writing), surfaces blend only
+  inside their window rectangle with rounded Aero corners, the
+  shadow stays outside the window, and alpha blending rounds
+  instead of truncating, so layers do not darken or leave
+  ghost fringes after a move or resize. The desktop composites
+  the submitted frame with its alpha intact (transparent areas
+  show the wallpaper, not a black rectangle) and scales it
+  bilinearly in premultiplied space.
   Composition is CPU software rendering; no GPU is
   initialised, and the desktop does not yet do partial
   presents, so dirty regions are tracked but the whole frame
