@@ -141,4 +141,129 @@ Status blurBoxRegion(Surface& surface, Rect rect, uint32_t radius,
     return Status::Ok;
 }
 
+namespace {
+
+// Binomial weights C(2r, r+k) for k=-r..r, built by Pascal's
+// rule in 64-bit (C(32,16) fits easily). Sum is 4^r.
+struct GaussianKernel {
+    uint64_t weights[33] {};
+    uint64_t sum = 1;
+    int32_t radius = 0;
+};
+GaussianKernel makeGaussianKernel(uint32_t radius) {
+    GaussianKernel kernel {};
+    kernel.radius = static_cast<int32_t>(radius);
+    uint64_t row[33] {};
+    row[0] = 1;
+    for (uint32_t n = 1; n <= radius * 2; ++n) {
+        for (uint32_t k = n; k >= 1; --k) {
+            row[k] += row[k - 1];
+        }
+    }
+    kernel.sum = 0;
+    for (uint32_t k = 0; k <= radius * 2; ++k) {
+        kernel.weights[k] = row[k];
+        kernel.sum += row[k];
+    }
+    return kernel;
+}
+PremultipliedPixel weightedAverage(const uint64_t sums[4],
+                                   uint64_t total) {
+    const uint64_t half = total / 2;
+    return {static_cast<uint8_t>((sums[0] + half) / total),
+            static_cast<uint8_t>((sums[1] + half) / total),
+            static_cast<uint8_t>((sums[2] + half) / total),
+            static_cast<uint8_t>((sums[3] + half) / total)};
+}
+void gaussianHorizontal(const Surface& source, Rect region,
+                        Surface& scratch,
+                        const GaussianKernel& kernel) {
+    const int32_t r = kernel.radius;
+    for (int32_t row = 0; row < region.height; ++row) {
+        const int32_t sy = region.y + row;
+        for (int32_t col = 0; col < region.width; ++col) {
+            uint64_t sums[4] = {0, 0, 0, 0};
+            for (int32_t k = -r; k <= r; ++k) {
+                const PremultipliedPixel px = unpackPixel(
+                    *pixelAddress(source,
+                                  region.x + clampIndex(col + k,
+                                                        region.width),
+                                  sy),
+                    source.format);
+                const uint64_t w =
+                    kernel.weights[static_cast<uint32_t>(k + r)];
+                sums[0] += w * px.r;
+                sums[1] += w * px.g;
+                sums[2] += w * px.b;
+                sums[3] += w * px.a;
+            }
+            *pixelAddress(scratch, col, row) = packForSurface(
+                weightedAverage(sums, kernel.sum), scratch.format);
+        }
+    }
+}
+void gaussianVertical(const Surface& scratch, Surface& destination,
+                      Rect region, const GaussianKernel& kernel) {
+    const int32_t r = kernel.radius;
+    for (int32_t col = 0; col < region.width; ++col) {
+        for (int32_t row = 0; row < region.height; ++row) {
+            uint64_t sums[4] = {0, 0, 0, 0};
+            for (int32_t k = -r; k <= r; ++k) {
+                const PremultipliedPixel px = unpackPixel(
+                    *pixelAddress(scratch, col,
+                                  clampIndex(row + k, region.height)),
+                    scratch.format);
+                const uint64_t w =
+                    kernel.weights[static_cast<uint32_t>(k + r)];
+                sums[0] += w * px.r;
+                sums[1] += w * px.g;
+                sums[2] += w * px.b;
+                sums[3] += w * px.a;
+            }
+            *pixelAddress(destination, region.x + col,
+                          region.y + row) =
+                packForSurface(weightedAverage(sums, kernel.sum),
+                               destination.format);
+        }
+    }
+}
+} // namespace
+
+Status blurGaussianRegion(Surface& surface, Rect rect,
+                          uint32_t radius, uint32_t iterations,
+                          Surface& scratch) {
+    if (!surface.valid() || iterations < 1 ||
+        iterations > max_blur_iterations) {
+        return Status::InvalidArgument;
+    }
+    const Rect region = intersectRect(rect, surface.bounds());
+    if (rectEmpty(region) || radius == 0) {
+        return Status::Ok;
+    }
+    if (radius > 16) {
+        radius = 16;
+    }
+    if (!scratch.valid() || scratch.pixels == surface.pixels ||
+        scratch.width < static_cast<uint32_t>(region.width) ||
+        scratch.height < static_cast<uint32_t>(region.height) ||
+        (formatHasAlpha(surface.format) &&
+         !formatHasAlpha(scratch.format))) {
+        return Status::InvalidArgument;
+    }
+    Surface scratch_view {};
+    Status status = makeSurface(
+        scratch.pixels, static_cast<uint32_t>(region.width),
+        static_cast<uint32_t>(region.height), scratch.stride_pixels,
+        scratch.format, scratch_view);
+    if (status != Status::Ok) {
+        return status;
+    }
+    const GaussianKernel kernel = makeGaussianKernel(radius);
+    for (uint32_t i = 0; i < iterations; ++i) {
+        gaussianHorizontal(surface, region, scratch_view, kernel);
+        gaussianVertical(scratch_view, surface, region, kernel);
+    }
+    return Status::Ok;
+}
+
 } // namespace sagami::kernel::compositor

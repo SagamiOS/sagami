@@ -428,6 +428,25 @@ void testBlur() {
     CHECK(blurBoxRegion(uniform.surface, uniform.surface.bounds(), 1,
                         1, xscratch.surface) ==
           Status::InvalidArgument);
+    // Gaussian (binomial) blur: impulse peaks at the centre
+    // and falls off smoothly, unlike the flat box profile.
+    Owned gauss(9, 9);
+    clearSurface(gauss.surface, {0, 0, 0, 255});
+    gauss.set(4, 4, {255, 255, 255, 255});
+    CHECK(blurGaussianRegion(gauss.surface, gauss.surface.bounds(),
+                             4, 1, scratch.surface) == Status::Ok);
+    CHECK(gauss.at(4, 4).r > gauss.at(5, 4).r);
+    CHECK(gauss.at(5, 4).r > gauss.at(7, 4).r);
+    CHECK(gauss.at(7, 4).r > 0);
+    CHECK(gauss.at(4, 4).a == 255);
+    Owned gauss_uniform(8, 8);
+    clearSurface(gauss_uniform.surface, {100, 50, 200, 255});
+    CHECK(blurGaussianRegion(gauss_uniform.surface,
+                             gauss_uniform.surface.bounds(), 4, 2,
+                             scratch.surface) == Status::Ok);
+    CHECK(gauss_uniform.at(0, 0).r == 100 &&
+          gauss_uniform.at(7, 7).b == 200);
+
     // Radius 0 is a no-op success.
     CHECK(blurBoxRegion(uniform.surface, uniform.surface.bounds(), 0,
                         1, scratch.surface) == Status::Ok);

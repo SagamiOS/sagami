@@ -20,6 +20,9 @@ struct GlassParams {
     // Vertical light falloff: extra white blended at the top
     // edge, fading to zero at the bottom (the Aero sheen).
     uint8_t sheen_alpha = 36;
+    // Backdrop saturation lift in percent (100 = unchanged).
+    // Aero glass colours are richer than the raw backdrop.
+    uint32_t saturation_percent = 118;
 };
 
 struct TitleBarGlassParams {

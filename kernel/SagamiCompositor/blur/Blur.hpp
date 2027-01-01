@@ -1,6 +1,6 @@
 #pragma once
 
-// Blur: separable two-pass box blur over a clipped region,
+// Blur: separable box and Gaussian blur over a clipped region,
 // in premultiplied space (backdrop blur for glass panels).
 
 #include "SagamiCompositor/surface/Surface.hpp"
@@ -27,5 +27,17 @@ static constexpr uint32_t max_blur_iterations = 4;
                                    uint32_t radius,
                                    uint32_t iterations,
                                    Surface& scratch);
+
+// Separable binomial (discrete Gaussian) blur: weights are the
+// binomial coefficients C(2r, r+k), normalised, applied
+// horizontally then vertically in premultiplied space with
+// edge replication. radius is clamped to 16 (the coefficient
+// table bound); iterations repeat the kernel. This is the
+// backdrop blur Aero glass uses; blurBoxRegion remains for
+// shadow silhouettes where a box profile is fine.
+[[nodiscard]] Status blurGaussianRegion(Surface& surface, Rect rect,
+                                        uint32_t radius,
+                                        uint32_t iterations,
+                                        Surface& scratch);
 
 } // namespace sagami::kernel::compositor
