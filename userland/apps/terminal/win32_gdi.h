@@ -267,26 +267,31 @@ static int w32_dc_canvas(struct W32DC* dc, struct W32Canvas* c) {
     if (dc->window_index >= 0) {
         if (!w32_frame_open) return 0;
         *c = w32_frame_canvas();
-        c->origin_x = eff_x;
-        c->origin_y = eff_y;
+        // When rendering into a window surface the canvas origin
+        // is the window-local shift; DC origins and clips are in
+        // frame coordinates and must be shifted by the same
+        // amount. On the direct path the shift is zero.
+        int shift_x = c->origin_x, shift_y = c->origin_y;
+        c->origin_x = eff_x + shift_x;
+        c->origin_y = eff_y + shift_y;
         // Clip to the client area.
         struct W32Window* top = w32_win(w32_top_index);
         if (top) {
             int cw, ch;
             w32_client_size(top, &cw, &ch);
-            c->clip_x0 = dc->origin_x;
-            c->clip_y0 = dc->origin_y;
-            c->clip_x1 = dc->origin_x + cw;
-            c->clip_y1 = dc->origin_y + ch;
+            c->clip_x0 = dc->origin_x + shift_x;
+            c->clip_y0 = dc->origin_y + shift_y;
+            c->clip_x1 = dc->origin_x + cw + shift_x;
+            c->clip_y1 = dc->origin_y + ch + shift_y;
         }
-        if (eff_x + dc->clip_x0 > c->clip_x0)
-            c->clip_x0 = eff_x + dc->clip_x0;
-        if (eff_y + dc->clip_y0 > c->clip_y0)
-            c->clip_y0 = eff_y + dc->clip_y0;
-        if (eff_x + dc->clip_x1 < c->clip_x1)
-            c->clip_x1 = eff_x + dc->clip_x1;
-        if (eff_y + dc->clip_y1 < c->clip_y1)
-            c->clip_y1 = eff_y + dc->clip_y1;
+        if (eff_x + dc->clip_x0 + shift_x > c->clip_x0)
+            c->clip_x0 = eff_x + dc->clip_x0 + shift_x;
+        if (eff_y + dc->clip_y0 + shift_y > c->clip_y0)
+            c->clip_y0 = eff_y + dc->clip_y0 + shift_y;
+        if (eff_x + dc->clip_x1 + shift_x < c->clip_x1)
+            c->clip_x1 = eff_x + dc->clip_x1 + shift_x;
+        if (eff_y + dc->clip_y1 + shift_y < c->clip_y1)
+            c->clip_y1 = eff_y + dc->clip_y1 + shift_y;
         return 1;
     }
     if (dc->bitmap < 0) return 0;

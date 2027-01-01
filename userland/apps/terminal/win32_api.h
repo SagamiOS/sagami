@@ -469,30 +469,104 @@ static void w32_paint_children(int parent) {
 // window and frame: no per-frame allocation, no leak growth.
 static int w32_compositor_ensure_buffers(void) {
     int bytes = W32_FRAME_MAX_W * W32_FRAME_MAX_H * 4;
-    if (!w32_surface_pixels)
-        w32_surface_pixels = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_surface_blur_tmp)
         w32_surface_blur_tmp = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_surface_blur_tmp2)
         w32_surface_blur_tmp2 = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_compositor_back_pixels)
         w32_compositor_back_pixels = (w32_u32*)w32_alloc(bytes, 0);
-    return w32_surface_pixels && w32_surface_blur_tmp &&
-           w32_surface_blur_tmp2 && w32_compositor_back_pixels;
+    return w32_surface_blur_tmp && w32_surface_blur_tmp2 &&
+           w32_compositor_back_pixels;
+}
+// Acquire (or grow) the independent surface owned by one
+// top-level window, sized to its rect. Released surfaces are
+// recycled from the free list, so create/destroy churn does
+// not grow the bump heap. Returns 0 when allocation fails;
+// the caller then keeps the direct path for that window.
+static int w32_compositor_acquire_surface(int index) {
+    struct W32Window* win = w32_win(index);
+    if (!win) return 0;
+    struct W32LayeredState* st = &w32_layered[index];
+    int w = win->w < 1 ? 1 : win->w;
+    int h = win->h < 1 ? 1 : win->h;
+    if (w > W32_FRAME_MAX_W) w = W32_FRAME_MAX_W;
+    if (h > W32_FRAME_MAX_H) h = W32_FRAME_MAX_H;
+    int need = w * h;
+    if (!st->surface_pixels || st->surface_capacity < need) {
+        w32_compositor_release_surface(st);
+        int best = -1;
+        for (int i = 0; i < W32_SURFACE_FREELIST; ++i) {
+            if (!w32_surface_free_pixels[i] ||
+                w32_surface_free_capacity[i] < need)
+                continue;
+            if (best < 0 || w32_surface_free_capacity[i] <
+                                w32_surface_free_capacity[best])
+                best = i;
+        }
+        if (best >= 0) {
+            st->surface_pixels = w32_surface_free_pixels[best];
+            st->surface_capacity = w32_surface_free_capacity[best];
+            w32_surface_free_pixels[best] = (w32_u32*)0;
+            w32_surface_free_capacity[best] = 0;
+        } else {
+            st->surface_pixels =
+                (w32_u32*)w32_alloc(need * 4, 0);
+            if (!st->surface_pixels) return 0;
+            st->surface_capacity = need;
+        }
+    }
+    st->surface_w = w;
+    st->surface_h = h;
+    w32_surface_pixels = st->surface_pixels;
+    w32_surface_win_x = win->x;
+    w32_surface_win_y = win->y;
+    w32_surface_win_w = w;
+    w32_surface_win_h = h;
+    return 1;
+}
+// Opaque client rects of shown top-levels above `index` in
+// Z-order, for occlusion clipping of blend and blur.
+static void w32_compositor_compute_cover(int* tops, int count,
+                                         int pos) {
+    w32_cover_count = 0;
+    for (int i = pos + 1; i < count &&
+                        w32_cover_count < W32_MAX_COVER_RECTS;
+         ++i) {
+        struct W32Window* win = w32_win(tops[i]);
+        if (!w32_window_shown(win) || win->is_desktop ||
+            win->message_only)
+            continue;
+        // A layered window below full alpha, or one presented
+        // from an UpdateLayeredWindow surface, does not
+        // opaquely cover what is under it.
+        struct W32LayeredState* st = &w32_layered[tops[i]];
+        if (st->ulw_pixels) continue;
+        if ((win->ex_style & W32_WS_EX_LAYERED) && st->set &&
+            ((st->flags & W32_LWA_ALPHA) && st->alpha < 255))
+            continue;
+        if ((win->ex_style & W32_WS_EX_LAYERED) && st->set &&
+            (st->flags & W32_LWA_COLORKEY))
+            continue;
+        int left, top, right, bottom;
+        w32_frame_insets(win, &left, &top, &right, &bottom);
+        int x0 = win->x + left;
+        int y0 = win->y + top + w32_menu_bar_height(win);
+        int x1 = win->x + win->w - right;
+        int y1 = win->y + win->h - bottom;
+        if (x1 <= x0 || y1 <= y0) continue;
+        w32_cover_rects[w32_cover_count][0] = x0;
+        w32_cover_rects[w32_cover_count][1] = y0;
+        w32_cover_rects[w32_cover_count][2] = x1;
+        w32_cover_rects[w32_cover_count][3] = y1;
+        ++w32_cover_count;
+    }
 }
 static void w32_compositor_clear_surface(struct W32Window* win) {
-    int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
-    // Clear past the window rect too: drawing that spills a few
-    // pixels outside (glow, shadow approximations, controls at
-    // the edge) must not survive into the next frame or the
-    // next window that reuses this surface after a move/resize.
-    int x0 = win->x - 32 < 0 ? 0 : win->x - 32;
-    int y0 = win->y - 32 < 0 ? 0 : win->y - 32;
-    int x1 = win->x + win->w + 32 > fw ? fw : win->x + win->w + 32;
-    int y1 = win->y + win->h + 32 > fh ? fh : win->y + win->h + 32;
-    for (int y = y0; y < y1; ++y)
-        for (int x = x0; x < x1; ++x)
-            w32_surface_pixels[y * fw + x] = 0;
+    (void)win;
+    // The surface is exactly the window rect, so clearing it
+    // whole leaves nothing stale after a move or resize.
+    int n = w32_surface_win_w * w32_surface_win_h;
+    for (int i = 0; i < n; ++i) w32_surface_pixels[i] = 0;
 }
 
 static void w32_composite(int paint_all) {
@@ -502,6 +576,7 @@ static void w32_composite(int paint_all) {
     }
     if (!w32_frame_open) return;
     w32_compositing = 1;
+    long composite_start_ms = sagami_clock_ms();
     ++w32_compositor_frames;
     w32_compositor_dirty_x0 = (int)w32_frame.width;
     w32_compositor_dirty_y0 = (int)w32_frame.height;
@@ -526,6 +601,7 @@ static void w32_composite(int paint_all) {
             if (!w32_window_shown(win) || win->is_desktop ||
                 win->message_only)
                 continue;
+            w32_compositor_compute_cover(tops, count, i);
             // UpdateLayeredWindow content replaces painting.
             if ((win->ex_style & W32_WS_EX_LAYERED) &&
                 w32_layered[tops[i]].ulw_pixels &&
@@ -538,7 +614,8 @@ static void w32_composite(int paint_all) {
                 continue;
             }
             int use_surface = w32_compositor_needs_surface(tops[i]) &&
-                              w32_compositor_ensure_buffers();
+                              w32_compositor_ensure_buffers() &&
+                              w32_compositor_acquire_surface(tops[i]);
             if (use_surface) {
                 w32_compositor_clear_surface(win);
                 w32_surface_window = tops[i];
@@ -632,6 +709,37 @@ static void w32_composite(int paint_all) {
             w32_composite_dirty = 1;
         }
         if (!w32_composite_dirty) break;
+    }
+    w32_cover_count = 0;
+    {
+        long elapsed = sagami_clock_ms() - composite_start_ms;
+        if (elapsed < 0) elapsed = 0;
+        w32_compositor_total_ms += elapsed;
+        if (elapsed > w32_compositor_max_ms)
+            w32_compositor_max_ms = elapsed;
+        int live = 0;
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i)
+            if (w32_layered[i].surface_pixels) ++live;
+        w32_compositor_surfaces_live = live;
+        if (live > w32_compositor_surfaces_peak)
+            w32_compositor_surfaces_peak = live;
+        if (w32_compositor_frames == 10 ||
+            w32_compositor_frames % 60 == 0) {
+            print("win32 trace: compositor frames=");
+            w32_trace_int(w32_compositor_frames);
+            print(" avg_ms=");
+            w32_trace_int((int)(w32_compositor_total_ms /
+                                w32_compositor_frames));
+            print(" max_ms=");
+            w32_trace_int((int)w32_compositor_max_ms);
+            print(" surfaces=");
+            w32_trace_int(w32_compositor_surfaces_live);
+            print(" blended_px=");
+            w32_trace_int((int)w32_compositor_blended_pixels);
+            print(" occluded_px=");
+            w32_trace_int((int)w32_compositor_occluded_pixels);
+            print("\n");
+        }
     }
     w32_compositing = 0;
 }

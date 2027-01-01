@@ -2,7 +2,9 @@
 // Sagami Compositor (Win32 runtime side).
 //
 // Top-level windows that need glass or layered presentation are
-// rendered into a transparent off-screen surface first, then
+// rendered into their own transparent window-sized surface
+// first (the ReactOS layered-window model: independent surface
+// per window, freed on destroy), then
 // composited back to front over the frame with a blurred backdrop,
 // a soft drop shadow, constant alpha, colour-key transparency and
 // per-pixel alpha. Ordinary opaque windows keep the direct path.
@@ -45,6 +47,11 @@ struct W32LayeredState {
     int blur_x, blur_y, blur_w, blur_h; // window coords
     int frame_margins[4];    // DwmExtendFrameIntoClientArea L/R/T/B
     int frame_margins_set;
+    // Independent window-sized surface (ReactOS layered-window
+    // model): owned by this window, sized to its rect, reused
+    // across frames and returned to a free list on destroy.
+    w32_u32* surface_pixels;
+    int surface_w, surface_h, surface_capacity; // capacity in pixels
 };
 static struct W32LayeredState w32_layered[W32_MAX_WINDOWS];
 
@@ -65,6 +72,59 @@ static w32_u32* w32_compositor_frame_pixels(void) {
                                         : w32_frame.pixels;
 }
 static int w32_surface_window = -1;
+// Geometry of the surface currently being rendered into, in
+// frame coordinates. The canvas origin is (-x, -y), so all
+// existing frame-coordinate drawing lands window-local.
+static int w32_surface_win_x, w32_surface_win_y;
+static int w32_surface_win_w, w32_surface_win_h;
+// Opaque client rects of windows above the one being blended,
+// for occlusion clipping: pixels under them are overwritten
+// opaquely later in the same composite, so blending (or
+// blurring) them is wasted work. Glass frame strips are never
+// in this list, so backdrop blur still samples real content.
+#define W32_MAX_COVER_RECTS 32
+static int w32_cover_rects[W32_MAX_COVER_RECTS][4]; // x0,y0,x1,y1
+static int w32_cover_count;
+static int w32_compositor_covered(int x, int y) {
+    for (int i = 0; i < w32_cover_count; ++i)
+        if (x >= w32_cover_rects[i][0] && x < w32_cover_rects[i][2] &&
+            y >= w32_cover_rects[i][1] && y < w32_cover_rects[i][3])
+            return 1;
+    return 0;
+}
+// Load accounting (item: measure composition cost).
+static long w32_compositor_total_ms;
+static long w32_compositor_max_ms;
+static long w32_compositor_blended_pixels;
+static long w32_compositor_occluded_pixels;
+static int w32_compositor_surfaces_live;
+static int w32_compositor_surfaces_peak;
+// Free list of released window surfaces, by capacity.
+#define W32_SURFACE_FREELIST 16
+static w32_u32* w32_surface_free_pixels[W32_SURFACE_FREELIST];
+static int w32_surface_free_capacity[W32_SURFACE_FREELIST];
+static void w32_compositor_release_surface(struct W32LayeredState* st) {
+    if (!st->surface_pixels) return;
+    int slot = -1;
+    for (int i = 0; i < W32_SURFACE_FREELIST; ++i)
+        if (!w32_surface_free_pixels[i]) { slot = i; break; }
+    if (slot < 0) { // keep the largest buffers, drop the smallest
+        slot = 0;
+        for (int i = 1; i < W32_SURFACE_FREELIST; ++i)
+            if (w32_surface_free_capacity[i] <
+                w32_surface_free_capacity[slot])
+                slot = i;
+        if (w32_surface_free_capacity[slot] >= st->surface_capacity) {
+            st->surface_pixels = (w32_u32*)0;
+            st->surface_w = st->surface_h = st->surface_capacity = 0;
+            return;
+        }
+    }
+    w32_surface_free_pixels[slot] = st->surface_pixels;
+    w32_surface_free_capacity[slot] = st->surface_capacity;
+    st->surface_pixels = (w32_u32*)0;
+    st->surface_w = st->surface_h = st->surface_capacity = 0;
+}
 static int w32_compositor_frames;
 static int w32_compositor_surface_frames;
 static int w32_compositor_blur_frames;
@@ -97,6 +157,7 @@ static void w32_compositor_clear_window(int index) {
     st->frame_margins[0] = st->frame_margins[1] = 0;
     st->frame_margins[2] = st->frame_margins[3] = 0;
     st->frame_margins_set = 0;
+    w32_compositor_release_surface(st);
 }
 static void w32_compositor_reset(void) {
     for (int i = 0; i < W32_MAX_WINDOWS; ++i)
@@ -111,6 +172,17 @@ static void w32_compositor_reset(void) {
     w32_compositor_surface_frames = 0;
     w32_compositor_blur_frames = 0;
     w32_compositor_shadow_frames = 0;
+    w32_cover_count = 0;
+    w32_compositor_total_ms = 0;
+    w32_compositor_max_ms = 0;
+    w32_compositor_blended_pixels = 0;
+    w32_compositor_occluded_pixels = 0;
+    w32_compositor_surfaces_live = 0;
+    w32_compositor_surfaces_peak = 0;
+    for (int i = 0; i < W32_SURFACE_FREELIST; ++i) {
+        w32_surface_free_pixels[i] = (w32_u32*)0;
+        w32_surface_free_capacity[i] = 0;
+    }
 }
 
 // Does this top-level need the surface path? Captioned windows get
@@ -184,15 +256,15 @@ static w32_u32 w32_compositor_glass_colourise(w32_u32 premul) {
     if (r > 255) r = 255;
     if (g > 255) g = 255;
     if (b > 255) b = 255;
-    // Saturation lift (Aero glass colours look richer than the
+    // Slight saturation lift (Aero glass colours look richer than the
     // raw backdrop), then blend toward pale glass blue.
     int luma = (r * 54 + g * 182 + b * 19) / 255;
-    r = luma + (r - luma) * 118 / 100;
-    g = luma + (g - luma) * 118 / 100;
-    b = luma + (b - luma) * 118 / 100;
-    r = (r * 82 + 176 * 18) / 100;
-    g = (g * 82 + 202 * 18) / 100;
-    b = (b * 82 + 232 * 18) / 100;
+    r = luma + (r - luma) * 108 / 100;
+    g = luma + (g - luma) * 108 / 100;
+    b = luma + (b - luma) * 108 / 100;
+    r = (r * 88 + 196 * 12) / 100;
+    g = (g * 88 + 214 * 12) / 100;
+    b = (b * 88 + 236 * 12) / 100;
     r = w32_compositor_clamp(r, 0, 255);
     g = w32_compositor_clamp(g, 0, 255);
     b = w32_compositor_clamp(b, 0, 255);
@@ -292,11 +364,17 @@ static void w32_compositor_blur_rect(int index, int rx0, int ry0,
             }
         }
     }
-    // Write back the blurred rect, colourised.
+    // Write back the blurred rect, colourised. Pixels under an
+    // opaque client above are skipped (occlusion clipping).
     for (int y = y0; y < y1; ++y)
-        for (int x = x0; x < x1; ++x)
+        for (int x = x0; x < x1; ++x) {
+            if (w32_compositor_covered(x, y)) {
+                ++w32_compositor_occluded_pixels;
+                continue;
+            }
             frame[y * fw + x] =
                 w32_compositor_glass_colourise(snap[y * fw + x]);
+        }
     ++w32_compositor_blur_frames;
 }
 
@@ -423,20 +501,40 @@ static void w32_compositor_blend_surface(int index) {
     int x1 = w32_compositor_clamp(win->x + win->w, 0, fw);
     int y1 = w32_compositor_clamp(win->y + win->h, 0, fh);
     int captioned = w32_window_has_caption(win) && !win->maximized;
+    int stride = st->surface_w;
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
-            // Aero corners are rounded: the square client fill
-            // must not poke out past the glass frame corners.
-            if (captioned &&
-                !w32_rounded_inside(x - win->x, y - win->y, win->w,
-                                    win->h, 6))
+            if (w32_compositor_covered(x, y)) {
+                ++w32_compositor_occluded_pixels;
                 continue;
-            w32_u32 src = w32_surface_pixels[y * fw + x];
+            }
+            int lx = x - win->x, ly = y - win->y;
+            if (lx < 0 || ly < 0 || lx >= stride ||
+                ly >= st->surface_h)
+                continue;
+            w32_u32 src = w32_surface_pixels[ly * stride + lx];
             if (!(src >> 24)) continue;
             if (use_key && (src & 0x00FFFFFFu) == key) continue;
+            int alpha = constant_alpha;
+            if (captioned) {
+                // Aero corners are rounded: the square client
+                // fill must not poke out past the glass frame.
+                // 4x supersampled coverage anti-aliases the
+                // corner instead of a jagged binary cut.
+                int cover = 0;
+                for (int sy = 0; sy < 2; ++sy)
+                    for (int sx = 0; sx < 2; ++sx)
+                        if (w32_rounded_inside(lx * 2 + sx,
+                                               ly * 2 + sy,
+                                               win->w * 2, win->h * 2,
+                                               12))
+                            ++cover;
+                if (!cover) continue;
+                if (cover < 4) alpha = alpha * cover / 4;
+            }
             w32_u32* dst = &w32_compositor_frame_pixels()[y * fw + x];
-            *dst = w32_compositor_blend_pixel(src, *dst,
-                                              constant_alpha);
+            *dst = w32_compositor_blend_pixel(src, *dst, alpha);
+            ++w32_compositor_blended_pixels;
         }
     }
     // Damage includes the shadow extent around the window.
@@ -474,9 +572,14 @@ static void w32_compositor_blend_ulw(int index) {
             if (!st->ulw_per_pixel &&
                 !(st->ulw_flags & W32_ULW_ALPHA))
                 src |= 0xFF000000u;
+            if (w32_compositor_covered(dx, dy)) {
+                ++w32_compositor_occluded_pixels;
+                continue;
+            }
             w32_u32* dst = &w32_compositor_frame_pixels()[dy * fw + dx];
             *dst = w32_compositor_blend_pixel(src, *dst,
                                               constant_alpha);
+            ++w32_compositor_blended_pixels;
         }
     }
     int dx0 = w32_compositor_clamp(win->x, 0, fw);
