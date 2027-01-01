@@ -108,6 +108,13 @@ PLANS = {
     "dxgi_d3d11_test": [("wait", 3.0)],
     "tray_window_test": [("wait", 2.0)],
     "band_site_test": [("wait", 2.0)],
+    # Aero glass: initial 50% composite, then the timer moves and
+    # resizes the glass window and the layered popup.
+    # Click the sliver of the Win32 client window left of the
+    # terminal to raise it, then capture before/after the timer.
+    "layered_glass_test": [("wait", 2.0), ("click", 136, 72),
+                           ("wait", 1.0), ("shot", "glass"),
+                           ("wait", 8.0), ("shot", "moved")],
     # Real Explorer shell: give the tray time to show, then
     # capture. Clicking the terminal title bar would raise the
     # terminal over the Win32 frame, so do not click at all.
