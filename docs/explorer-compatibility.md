@@ -1472,3 +1472,69 @@ Tests (QEMU): `band_site_test`, `tray_window_test` and
 message-loop wait with no exception and the taskbar strip
 visible in the screenshot. Notepad was not re-run in this
 pass.
+
+## Taskbar rendering phase 2 pass
+
+Generic fixes landed in this pass, each measured against the
+genuine Explorer taskbar in QEMU:
+
+- `DrawText` with `DT_CALCRECT` now reports the needed width
+  (it previously left `rect.right` untouched, so callers sizing
+  from a zero-width rect got width 0), `DrawTextW` converts
+  UTF-16 to UTF-8 instead of replacing non-ASCII with `?`, and
+  `GetTextMetricsW` fills the wide struct instead of the ANSI
+  one. `GetObject` returns a real `LOGFONT` for font objects.
+- shlwapi ordinal 197 `SHFillRectClr` is implemented (the tray
+  background fill Explorer calls on every paint), along with
+  #165 `SHSetWindowBits` and #478/#479/#481 `IUnknown_*IO`.
+  api-set DLL names now map to their host DLL in symbol lookup,
+  so ordinal imports through api-sets resolve instead of all
+  reporting unimplemented.
+- `GetSystemMetrics` returns the 96 DPI defaults for the
+  scroll/icon/edge/menu sizes it previously answered 0 for, and
+  `SPI_GETNONCLIENTMETRICS` writes the correct
+  `NONCLIENTMETRICSW` layout with real `LOGFONTW` entries
+  (previously every font height was 0 and the face empty).
+- `GetLocaleInfo` type handling was corrected (the date/time
+  format types were mis-mapped and `LOCALE_RETURN_NUMBER`
+  queries answered empty); ja-JP short time/date formats are
+  returned, and the registry is seeded with
+  `Control Panel\International` plus Explorer
+  `Advanced`/`Search` defaults so the shell reads real
+  settings (search box mode, task view button, clock shown).
+- The `TaskbarPearl` theme part draws the four-pane Start
+  glyph instead of a generic button face with a frame.
+- Shell-hook delivery is implemented: windows registered with
+  `RegisterShellHookWindow` now actually receive the
+  `SHELLHOOK` message (`HSHELL_WINDOWCREATED`,
+  `HSHELL_WINDOWACTIVATED`, `HSHELL_REDRAW`,
+  `HSHELL_WINDOWDESTROYED`) for top-level windows. Registration
+  previously delivered nothing.
+
+Measured state in QEMU with the genuine Explorer: the taskbar
+strip remains visible and painting (Start 48x30, search box,
+task-view button, ReBar with `MSTaskSwWClass` at real size,
+TrayNotify 102x30), Explorer reaches its message-loop wait
+with no exception, and clicking the Start button area is
+delivered to the guest (cursor lands on Start) but no start
+menu opens yet.
+
+Not yet reached, stated plainly: the Start glyph, clock text
+and task-list contents still do not appear on screen.
+Paint tracing shows why: Explorer renders the pearl into a
+16x16 offscreen bitmap during Start `WM_PAINT` and presents
+it through Windows.UI.Composition, which this runtime accepts
+but does not rasterise yet; disabling composition activation
+does not make Explorer fall back to GDI. `TrayClockWClass` and
+`MSTaskListWClass` are still sized width 0 by Explorer itself
+(the clock never queries `HideClock`; the task list has no
+pinned or running buttons to show in this environment). The
+desktop (Progman/WorkerW) is never created in the observed
+run and the file-manager window (CabinetWClass) remains
+unreached. Start/clock/task-list/desktop/file-manager visual
+rendering is therefore not claimed.
+
+Tests (QEMU): `text_measure_test` and `shell_hook_test` are
+new and PASS (exit code 0), as do `tray_window_test` and
+`band_site_test`. The Explorer verify plan now also clicks
+Start and captures the result.

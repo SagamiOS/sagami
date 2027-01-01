@@ -120,7 +120,12 @@ PLANS = {
     # Real Explorer shell: give the tray time to show, then
     # capture. Clicking the terminal title bar would raise the
     # terminal over the Win32 frame, so do not click at all.
-    "explorer": [("wait", 7.0), ("shot", "taskbar")],
+    # Real Explorer: taskbar strip, then click the Start button
+    # (48px wide at the strip's left edge, strip bottom at the
+    # work-area edge) and capture whatever it opens.
+    "explorer": [("wait", 7.0), ("shot", "taskbar"),
+                 ("click", 24, 716), ("wait", 2.0),
+                 ("shot", "startmenu")],
     # explorer_api_test ends in a modal MessageBox: Enter = OK.
     "explorer_api_test": [("wait", 2.0), ("shot", "report"),
                           ("key", "ret"), ("wait", 1.0)],
