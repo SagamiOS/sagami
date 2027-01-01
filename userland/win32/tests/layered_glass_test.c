@@ -90,6 +90,7 @@ __declspec(dllimport) BOOL KillTimer(HWND, UINT_PTR);
 __declspec(dllimport) BOOL FillRect(HDC, const RECT*, HBRUSH);
 __declspec(dllimport) BOOL TextOutA(HDC, int, int, const char*, int);
 __declspec(dllimport) BOOL DestroyWindow(HWND);
+__declspec(dllimport) BOOL InvalidateRect(HWND, const RECT*, BOOL);
 
 static HWND g_backdrop;
 static HWND g_glass;
@@ -195,6 +196,13 @@ static LRESULT CALLBACK GlassProc(HWND hwnd, UINT msg, WPARAM wp,
             ++g_failures;
         if (!SetLayeredWindowAttributes(g_glass2, 0, 180, LWA_ALPHA))
             ++g_failures;
+        // Move and repaint the backdrop itself: the glass above
+        // must re-acquire the new background, not keep the old
+        // blurred image (no ghosting after background change).
+        if (!SetWindowPos(g_backdrop, NULL, 90, 70, 640, 440,
+                          SWP_NOZORDER | SWP_NOACTIVATE))
+            ++g_failures;
+        InvalidateRect(g_backdrop, NULL, TRUE);
         // Move the layered popup through the indirect API.
         POINT dst = {540, 330};
         UPDATELAYEREDWINDOWINFO info = {0};
