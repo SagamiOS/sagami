@@ -6,6 +6,27 @@
 #include "test_ext.h"
 
 __declspec(dllimport) int InitCommonControlsEx(const void*);
+__declspec(dllimport) void* ImageList_Create(int, int, UINT, int, int);
+__declspec(dllimport) int ImageList_Add(void*, void*, void*);
+__declspec(dllimport) int ImageList_GetImageCount(void*);
+__declspec(dllimport) int ImageList_Draw(void*, int, HDC, int, int, UINT);
+__declspec(dllimport) int ImageList_GetIconSize(void*, int*, int*);
+__declspec(dllimport) int Shell_NotifyIconW(DWORD, void*);
+__declspec(dllimport) HDC CreateCompatibleDC(HDC);
+__declspec(dllimport) void* CreateCompatibleBitmap(HDC, int, int);
+__declspec(dllimport) void* SelectObject(HDC, void*);
+__declspec(dllimport) int DeleteDC(HDC);
+__declspec(dllimport) int DeleteObject(void*);
+__declspec(dllimport) void* CreateBitmap(int, int, UINT, UINT,
+                                         const void*);
+__declspec(dllimport) COLORREF GetPixel(HDC, int, int);
+__declspec(dllimport) HDC GetDC(HWND);
+__declspec(dllimport) int ReleaseDC(HWND, HDC);
+typedef struct {
+    int iBitmap; int idCommand; unsigned char fsState;
+    unsigned char fsStyle; unsigned char reserved[6];
+    unsigned long long dwData; long long iString;
+} TBBUTTON_TEST;
 
 #define ICC_LISTVIEW_CLASSES 0x00000001
 #define ICC_TREEVIEW_CLASSES 0x00000002
@@ -63,9 +84,74 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                    WS_CHILD | WS_VISIBLE, 0, 0, 640, 28,
                                    hwnd, (HMENU)1, (HINSTANCE)0, NULL);
         check(bar != NULL);
-        if (bar)
-            SendMessageA(bar, 0x041C, 0,
-                         (LPARAM) "New\0Open\0Save\0\0");
+        if (bar) {
+            SendMessageA(bar, 0x041E, sizeof(TBBUTTON_TEST), 0);
+            check(SendMessageA(bar, 0x041C, 0,
+                               (LPARAM) "New\0Open\0Save\0\0") == 0);
+            TBBUTTON_TEST buttons[2];
+            for (unsigned i = 0; i < sizeof(buttons); ++i)
+                ((char*)buttons)[i] = 0;
+            buttons[0].iBitmap = -2; // I_IMAGENONE
+            buttons[0].idCommand = 101;
+            buttons[0].fsState = 4; // TBSTATE_ENABLED
+            buttons[0].iString = 0;
+            buttons[1].iBitmap = -2;
+            buttons[1].idCommand = 102;
+            buttons[1].fsState = 4;
+            buttons[1].iString = 1;
+            check(SendMessageA(bar, 0x0414, 2,
+                               (LPARAM)buttons) != 0);
+            check(SendMessageA(bar, 0x0418, 0, 0) == 2);
+            TBBUTTON_TEST got;
+            check(SendMessageA(bar, 0x0417, 1, (LPARAM)&got) != 0 &&
+                  got.idCommand == 102);
+            check(SendMessageA(bar, 0x0419, 102, 0) == 1);
+            RECT item;
+            check(SendMessageA(bar, 0x041D, 1, (LPARAM)&item) != 0 &&
+                  item.right > item.left);
+            check(SendMessageA(bar, 0x0401, 101, 0) != 0);
+            check(SendMessageA(bar, 0x0400, 101, 0) == 0);
+            check(SendMessageA(bar, 0x0416, 0, 0) != 0);
+            check(SendMessageA(bar, 0x0418, 0, 0) == 1);
+            // ImageList with a 32bpp bitmap: alpha must survive.
+            unsigned int pixels[16 * 16];
+            for (int i = 0; i < 16 * 16; ++i)
+                pixels[i] = 0xFFFF0000u; // AARRGGBB-ish red
+            void* bmp = CreateBitmap(16, 16, 1, 32, pixels);
+            void* images = ImageList_Create(16, 16, 0x20, 1, 1);
+            check(images != NULL && bmp != NULL);
+            if (images && bmp) {
+                check(ImageList_Add(images, bmp, NULL) == 0);
+                check(ImageList_GetImageCount(images) == 1);
+                int iw = 0, ih = 0;
+                check(ImageList_GetIconSize(images, &iw, &ih) != 0 &&
+                      iw == 16 && ih == 16);
+                HDC screen = GetDC(hwnd);
+                HDC mem = CreateCompatibleDC(screen);
+                void* canvas = CreateCompatibleBitmap(screen, 16, 16);
+                void* old_obj = SelectObject(mem, canvas);
+                check(ImageList_Draw(images, 0, mem, 0, 0, 0) != 0);
+                COLORREF px = GetPixel(mem, 8, 8);
+                check((px & 0xFF) > 200); // red channel present
+                SelectObject(mem, old_obj);
+                DeleteObject(canvas);
+                DeleteDC(mem);
+                ReleaseDC(hwnd, screen);
+            }
+            // Shell_NotifyIcon registration round-trip.
+            static unsigned char nid[1024];
+            for (unsigned i = 0; i < sizeof(nid); ++i) nid[i] = 0;
+            *(DWORD*)nid = 952; // cbSize (W, with GUID)
+            *(HWND*)(nid + 8) = hwnd;
+            *(UINT*)(nid + 16) = 7; // uID
+            *(UINT*)(nid + 20) = 1 | 2 | 4; // message|icon|tip
+            *(UINT*)(nid + 24) = 0x0400 + 20; // callback
+            check(Shell_NotifyIconW(0, nid) != 0); // NIM_ADD
+            check(Shell_NotifyIconW(0, nid) == 0); // duplicate
+            check(Shell_NotifyIconW(1, nid) != 0); // NIM_MODIFY
+            check(Shell_NotifyIconW(2, nid) != 0); // NIM_DELETE
+            check(Shell_NotifyIconW(2, nid) == 0); // already gone
+        }
         HWND tree = CreateWindowExA(0, "SysTreeView32", "",
                                     WS_CHILD | WS_VISIBLE, 8, 36, 180,
                                     300, hwnd, (HMENU)2, (HINSTANCE)0,

@@ -47,6 +47,15 @@ static const GUID IID_ISpriteVisual = {
 static const GUID IID_ICompositionTarget = {
     0xA1BEA8BA, 0xD726, 0x4663,
     {0x81, 0x29, 0x6B, 0x5E, 0x79, 0x27, 0xFF, 0xA6}};
+static const GUID IID_ICompositorInterop = {
+    0x25297D5C, 0x3AD4, 0x4C9C,
+    {0xB5, 0xCF, 0xE3, 0x6A, 0x38, 0x51, 0x23, 0x30}};
+static const GUID IID_ICompositionDrawingSurfaceInterop = {
+    0xFD04E6E3, 0xFE0C, 0x4C3C,
+    {0xAB, 0x19, 0xA0, 0x76, 0x01, 0xA5, 0x76, 0xEE}};
+static const GUID IID_ID2D1DeviceContext = {
+    0xE8F7FE7A, 0x191C, 0x466D,
+    {0xAD, 0x95, 0x97, 0x56, 0x78, 0xBD, 0xA9, 0xE3}};
 static const GUID IID_ICompositionColorBrush = {
     0x2B264C5E, 0xBF35, 0x4831,
     {0x86, 0x42, 0xCF, 0x70, 0xC2, 0x0F, 0xFF, 0x2F}};
@@ -251,6 +260,108 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE prev, LPSTR cmd,
                                              &root_back) == S_OK &&
               root_back != NULL,
           "get_Root reads back");
+
+    // Drawing surface: CreateGraphicsDevice -> CreateDrawingSurface
+    // -> ICompositionDrawingSurfaceInterop::BeginDraw (ID2D1Device-
+    // Context) -> Clear + FillRectangle -> EndDraw, then show the
+    // surface on a sprite visual. On real Windows the graphics
+    // device needs a real ID2D1Device; passing NULL only works on
+    // SagamiOS, so accept E_INVALIDARG there.
+    void* comp_interop = NULL;
+    check(qi(compositor, &IID_ICompositorInterop, &comp_interop) ==
+              S_OK,
+          "QI ICompositorInterop");
+    void* graphics_device = NULL;
+    typedef HRESULT (*CreateGraphicsDeviceFn)(void*, void*, void**);
+    HRESULT gd_hr = comp_interop
+        ? ((CreateGraphicsDeviceFn)slot(comp_interop, 5))(
+              comp_interop, NULL, &graphics_device)
+        : -1;
+    check(gd_hr == S_OK || gd_hr == (HRESULT)0x80070057L,
+          "CreateGraphicsDevice");
+    if (gd_hr == S_OK && graphics_device) {
+        typedef HRESULT (*CreateSurfaceFn)(void*, Vector2, int, int,
+                                           void**);
+        void* surface = NULL;
+        Vector2 surf_size = {48.0f, 30.0f};
+        check(((CreateSurfaceFn)slot(graphics_device, 6))(
+                  graphics_device, surf_size, 87, 1, &surface) ==
+                  S_OK &&
+                  surface != NULL,
+              "CreateDrawingSurface 48x30");
+        void* surf_interop = NULL;
+        check(surface &&
+                  qi(surface, &IID_ICompositionDrawingSurfaceInterop,
+                     &surf_interop) == S_OK &&
+                  surf_interop != NULL,
+              "QI ICompositionDrawingSurfaceInterop");
+        typedef HRESULT (*BeginDrawFn)(void*, const void*,
+                                       const GUID*, void**, void*);
+        typedef HRESULT (*EndDrawFn)(void*);
+        void* d2d_context = NULL;
+        int offset[2] = {-1, -1};
+        check(surf_interop &&
+                  ((BeginDrawFn)slot(surf_interop, 3))(
+                      surf_interop, NULL, &IID_ID2D1DeviceContext,
+                      &d2d_context, offset) == S_OK &&
+                  d2d_context != NULL && offset[0] == 0 &&
+                  offset[1] == 0,
+              "BeginDraw returns ID2D1DeviceContext");
+        if (d2d_context) {
+            float clear[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            ((void (*)(void*))slot(d2d_context, 48))(d2d_context);
+            ((void (*)(void*, const float*))slot(d2d_context, 47))(
+                d2d_context, clear);
+            void* solid = NULL;
+            float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+            typedef HRESULT (*CreateBrushFn)(void*, const float*,
+                                             const void*, void**);
+            check(((CreateBrushFn)slot(d2d_context, 8))(
+                      d2d_context, green, NULL, &solid) == S_OK &&
+                      solid != NULL,
+                  "D2D CreateSolidColorBrush");
+            float rect[4] = {4.0f, 4.0f, 20.0f, 20.0f};
+            ((void (*)(void*, const float*, void*))slot(
+                 d2d_context, 17))(d2d_context, rect, solid);
+            unsigned long long tag1 = 1, tag2 = 1;
+            typedef HRESULT (*D2DEndDrawFn)(void*,
+                                            unsigned long long*,
+                                            unsigned long long*);
+            check(((D2DEndDrawFn)slot(d2d_context, 49))(
+                      d2d_context, &tag1, &tag2) == S_OK,
+                  "D2D EndDraw");
+        }
+        check(surf_interop &&
+                  ((EndDrawFn)slot(surf_interop, 4))(surf_interop) ==
+                      S_OK,
+              "DrawingSurface EndDraw");
+        // Show it: surface brush on a second sprite visual.
+        void* surf_brush = NULL;
+        typedef HRESULT (*CreateSurfBrushFn)(void*, void*, void**);
+        check(((CreateSurfBrushFn)slot(icompositor, 24))(
+                  icompositor, surface, &surf_brush) == S_OK &&
+                  surf_brush != NULL,
+              "CreateSurfaceBrushWithSurface");
+        void* sprite2 = NULL;
+        ((OutFn)slot(icompositor, 22))(icompositor, &sprite2);
+        void* sprite2_iface = NULL;
+        if (sprite2)
+            qi(sprite2, &IID_ISpriteVisual, &sprite2_iface);
+        check(sprite2_iface &&
+                  ((InFn)slot(sprite2_iface, 7))(sprite2_iface,
+                                                 surf_brush) == S_OK,
+              "surface brush put_Brush");
+        void* visual2 = NULL;
+        if (sprite2) qi(sprite2, &IID_IVisual, &visual2);
+        Vector2 size2 = {48.0f, 30.0f};
+        Vector3 offset2 = {20.0f, 110.0f, 0.0f};
+        if (visual2) {
+            ((PutSizeFn)slot(visual2, 36))(visual2, size2);
+            ((PutOffsetFn)slot(visual2, 21))(visual2, offset2);
+        }
+        if (children && sprite2)
+            ((InFn)slot(children, 9))(children, sprite2);
+    }
 
     UpdateWindow(hwnd);
     RoUninitialize();
