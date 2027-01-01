@@ -302,23 +302,69 @@ void Framebuffer::drawSpriteScaled(const BitmapSprite& sprite, Rect destination,
         return;
     }
 
+    // Bilinear sampling in premultiplied space. Nearest-neighbour
+    // made scaled client frames (text especially) look dirty,
+    // and interpolating straight colours would bleed the RGB of
+    // fully transparent pixels into visible edges.
     for (int32_t py = top; py < bottom; ++py) {
-        const uint32_t source_y = static_cast<uint32_t>((py - destination.y) * static_cast<int32_t>(sprite.height) / destination.height);
+        // Source coordinate of the destination pixel centre, in
+        // 1/256 px units, clamped to the source extent.
+        int32_t src_y = ((py - destination.y) * 2 + 1) *
+                            static_cast<int32_t>(sprite.height) * 128 /
+                            destination.height -
+                        128;
+        const int32_t max_y = (static_cast<int32_t>(sprite.height) - 1) * 256;
+        if (src_y < 0) src_y = 0;
+        if (src_y > max_y) src_y = max_y;
+        const uint32_t y0 = static_cast<uint32_t>(src_y / 256);
+        const uint32_t y1 = y0 + 1 < sprite.height ? y0 + 1 : y0;
+        const uint32_t fy = static_cast<uint32_t>(src_y % 256);
         for (int32_t px = left; px < right; ++px) {
-            const uint32_t source_x = static_cast<uint32_t>((px - destination.x) * static_cast<int32_t>(sprite.width) / destination.width);
-            const uint32_t pixel = sprite.pixels[source_y * sprite.width + source_x];
-            uint8_t source_alpha = static_cast<uint8_t>(pixel >> 24);
+            int32_t src_x = ((px - destination.x) * 2 + 1) *
+                                static_cast<int32_t>(sprite.width) * 128 /
+                                destination.width -
+                            128;
+            const int32_t max_x = (static_cast<int32_t>(sprite.width) - 1) * 256;
+            if (src_x < 0) src_x = 0;
+            if (src_x > max_x) src_x = max_x;
+            const uint32_t x0 = static_cast<uint32_t>(src_x / 256);
+            const uint32_t x1 = x0 + 1 < sprite.width ? x0 + 1 : x0;
+            const uint32_t fx = static_cast<uint32_t>(src_x % 256);
+            const uint32_t corners[4] = {
+                sprite.pixels[y0 * sprite.width + x0],
+                sprite.pixels[y0 * sprite.width + x1],
+                sprite.pixels[y1 * sprite.width + x0],
+                sprite.pixels[y1 * sprite.width + x1],
+            };
+            const uint32_t weights[4] = {
+                (256 - fx) * (256 - fy), fx * (256 - fy),
+                (256 - fx) * fy, fx * fy,
+            };
+            uint32_t premul_r = 0, premul_g = 0, premul_b = 0, sum_a = 0;
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t a = corners[i] >> 24;
+                const uint32_t w = weights[i];
+                sum_a += a * w;
+                premul_r += ((corners[i] >> 16) & 0xFF) * a * w;
+                premul_g += ((corners[i] >> 8) & 0xFF) * a * w;
+                premul_b += (corners[i] & 0xFF) * a * w;
+            }
+            // sum_a is alpha * 65536; premul_* are colour*alpha*65536.
+            uint32_t source_alpha = (sum_a + 32768) / 65536;
             if (source_alpha == 0) {
                 continue;
             }
-            source_alpha = static_cast<uint8_t>((static_cast<uint32_t>(source_alpha) * alpha) / 255u);
             const Rgba color {
-                static_cast<uint8_t>((pixel >> 16) & 0xFF),
-                static_cast<uint8_t>((pixel >> 8) & 0xFF),
-                static_cast<uint8_t>(pixel & 0xFF),
-                source_alpha,
+                static_cast<uint8_t>((premul_r + sum_a / 2) / sum_a),
+                static_cast<uint8_t>((premul_g + sum_a / 2) / sum_a),
+                static_cast<uint8_t>((premul_b + sum_a / 2) / sum_a),
+                static_cast<uint8_t>(source_alpha),
             };
-            blendPixel(px, py, color, source_alpha);
+            source_alpha = (source_alpha * alpha + 127) / 255;
+            if (source_alpha == 0) {
+                continue;
+            }
+            blendPixel(px, py, color, static_cast<uint8_t>(source_alpha));
         }
     }
 }

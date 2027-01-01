@@ -202,8 +202,16 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
     if (content.width <= 0 || content.height <= 0) {
         return;
     }
-    framebuffer.fillRect(full_content, pal.bg);
-    framebuffer.fillRect(content, {0, 0, 0, 255});
+    const bool raw_chrome = displayClientRawChrome();
+    if (!raw_chrome) {
+        framebuffer.fillRect(full_content, pal.bg);
+        framebuffer.fillRect(content, {0, 0, 0, 255});
+    }
+    // Raw-chrome clients (the Win32 Aero frame) submit a frame
+    // with real transparency around their windows. Filling the
+    // content black first turned that transparency into a big
+    // black rectangle on the desktop; leave the backdrop
+    // (wallpaper and windows below) showing through instead.
 
     DisplayClientFrame frame;
     if (!displayClientFrame(frame)) {
@@ -219,7 +227,7 @@ void Desktop::drawDoom(Framebuffer& framebuffer, const WindowModel& window) {
                       "640x400 native");
         return;
     }
-    const bool raw = displayClientRawChrome();
+    const bool raw = raw_chrome;
     const Rect destination = clientFrameDestination(
         window.frame, frame.width, frame.height, raw);
     const BitmapSprite sprite {frame.width, frame.height, frame.pixels, false};

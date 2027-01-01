@@ -215,7 +215,11 @@ inline Rect clientFrameDestination(Rect window_frame, uint32_t frame_width,
 }
 
 inline Rect windowDamageRect(Rect frame) {
-    return {frame.x - 2, frame.y - 2, frame.width + 14, frame.height + 14};
+    // Includes the full soft-shadow extent (spread up to 14 px,
+    // offset down-right): a smaller damage rect left shadow
+    // ghosts behind when a window moved, resized or closed.
+    return {frame.x - 18, frame.y - 16, frame.width + 40,
+            frame.height + 44};
 }
 
 inline Rect normalizedRect(Rect rect) {
