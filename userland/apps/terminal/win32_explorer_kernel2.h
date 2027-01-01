@@ -1163,6 +1163,13 @@ static W32_API int w32_GetMonitorInfoW(void* monitor,
     info->work = info->monitor;
     info->work.bottom = w32_work_height();
     info->flags = 1; // MONITORINFOF_PRIMARY
+    { static int n; if (n++ < 12) {
+        print("win32 trace: GetMonitorInfoW monitor=");
+        print_uint((unsigned int)info->monitor.right); print("x");
+        print_uint((unsigned int)info->monitor.bottom);
+        print(" work=");
+        print_uint((unsigned int)info->work.right); print("x");
+        print_uint((unsigned int)info->work.bottom); print("\n"); } }
     return 1;
 }
 typedef int (*W32MonitorEnumProc)(void*, void*, struct W32Rect2*,

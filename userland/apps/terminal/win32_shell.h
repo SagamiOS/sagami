@@ -2609,7 +2609,13 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
                 w32_trace_hex32(info_hr);
                 print("\n");
                 if (info_hr >= 0) {
-                    int* points = (int*)(band_info + 8);
+                    // DESKBANDINFO: dwMask, ptMinSize, ptMaxSize,
+                    // ptIntegral, ptActual, wszTitle[256],
+                    // dwModeFlags, dwBkgndColor. The points start
+                    // at +4, the title at +36 and dwModeFlags at
+                    // +548; reading them 4 bytes late mixed the
+                    // band height into the width fields.
+                    int* points = (int*)(band_info + 4);
                     site->bands[site->band_count - 1].min_w =
                         points[0];
                     site->bands[site->band_count - 1].min_h =
@@ -2622,13 +2628,20 @@ static W32_API __attribute__((used)) w32_hresult w32_band_site_add_band(
                         points[6];
                     site->bands[site->band_count - 1].ideal_h =
                         points[7];
+                    print("win32 trace: BandSite band info min=");
+                    w32_trace_int(points[0]); print("x");
+                    w32_trace_int(points[1]); print(" max=");
+                    w32_trace_int(points[2]); print("x");
+                    w32_trace_int(points[3]); print(" actual=");
+                    w32_trace_int(points[6]); print("x");
+                    w32_trace_int(points[7]); print("\n");
                     unsigned short* title =
-                        (unsigned short*)(band_info + 40);
+                        (unsigned short*)(band_info + 36);
                     for (int i = 0; i < 63 && title[i]; ++i)
                         site->bands[site->band_count - 1].title[i] =
                             title[i];
                     site->bands[site->band_count - 1].mode_flags =
-                        *(w32_u32*)(band_info + 552);
+                        *(w32_u32*)(band_info + 548);
                 }
             }
         }
@@ -5719,6 +5732,10 @@ W32_SHELL_HELPER void w32_reg_seed(void) {
     if (advanced >= 0) {
         w32_u32 zero = 0, one = 1, two = 2;
         w32_reg_set_value_raw(advanced, "HideClock", 4, &zero, 4);
+        // Windows default: large taskbar buttons (40px strip,
+        // clock shows time and date on two lines).
+        w32_reg_set_value_raw(advanced, "TaskbarSmallIcons", 4,
+                              &zero, 4);
         w32_reg_set_value_raw(advanced, "TaskbarGlomLevel", 4, &zero, 4);
         w32_reg_set_value_raw(advanced, "TaskbarSizeMove", 4, &one, 4);
         w32_reg_set_value_raw(advanced, "ShowTaskViewButton", 4, &one, 4);
@@ -5818,6 +5835,16 @@ W32_SHELL_API int w32_RegOpenKeyExA(void* key, const char* sub_key,
     if (found < 0) return 2;
     *result = w32_reg_handle_of(found);
     return 0;
+}
+// Legacy RegOpenKey: RegOpenKeyEx with no options.
+W32_SHELL_API int w32_RegOpenKeyW(void* key,
+                                  const unsigned short* sub_key,
+                                  void** result) {
+    return w32_RegOpenKeyExW(key, sub_key, 0, 0xF003Fu, result);
+}
+W32_SHELL_API int w32_RegOpenKeyA(void* key, const char* sub_key,
+                                  void** result) {
+    return w32_RegOpenKeyExA(key, sub_key, 0, 0xF003Fu, result);
 }
 W32_SHELL_API int w32_RegCreateKeyExW(void* key,
                                       const unsigned short* sub_key,
@@ -6171,6 +6198,112 @@ W32_SHELL_API int w32_RegQueryInfoKeyW(void* key, unsigned short* class_name,
     if (security_descriptor) *security_descriptor = 0;
     if (last_write) *(w32_i64*)last_write = k->last_write;
     return 0;
+}
+// ANSI registry enumeration over the same tree (names are
+// stored as bytes, so the A forms are the native ones).
+W32_SHELL_API int w32_RegEnumKeyExA(void* key, w32_u32 index,
+                                    char* name, w32_u32* name_size,
+                                    w32_u32* reserved,
+                                    char* class_name,
+                                    w32_u32* class_size,
+                                    void* last_write) {
+    (void)reserved;
+    int parent = w32_reg_index_of(key);
+    if (parent < 0) return 6;
+    if (!name || !name_size) return 87;
+    w32_u32 seen = 0;
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        if (!w32_reg_keys[i].used || w32_reg_keys[i].parent != parent)
+            continue;
+        if (seen++ != index) continue;
+        w32_u32 len = (w32_u32)w32_strlen(w32_reg_keys[i].name);
+        if (*name_size < len + 1) {
+            *name_size = len + 1;
+            return 234;
+        }
+        w32_copy_str(name, (int)*name_size, w32_reg_keys[i].name);
+        *name_size = len;
+        if (class_name && class_size && *class_size > 0) {
+            class_name[0] = 0;
+            *class_size = 0;
+        }
+        if (last_write)
+            *(w32_i64*)last_write = w32_reg_keys[i].last_write;
+        return 0;
+    }
+    return 259;
+}
+W32_SHELL_API int w32_RegEnumValueA(void* key, w32_u32 index,
+                                    char* value_name,
+                                    w32_u32* name_size,
+                                    w32_u32* reserved, w32_u32* type,
+                                    unsigned char* data,
+                                    w32_u32* data_size) {
+    (void)reserved;
+    int parent = w32_reg_index_of(key);
+    if (parent < 0) return 6;
+    if (!value_name || !name_size) return 87;
+    w32_u32 seen = 0;
+    struct W32RegKey* k = &w32_reg_keys[parent];
+    for (int i = 0; i < W32_REG_MAX_VALUES; ++i) {
+        if (!k->values[i].used) continue;
+        if (seen++ != index) continue;
+        w32_u32 len = (w32_u32)w32_strlen(k->values[i].name);
+        if (*name_size < len + 1) {
+            *name_size = len + 1;
+            return 234;
+        }
+        w32_copy_str(value_name, (int)*name_size, k->values[i].name);
+        *name_size = len;
+        if (type) *type = k->values[i].type;
+        if (data_size) {
+            if (data && *data_size < k->values[i].size) {
+                *data_size = k->values[i].size;
+                return 234;
+            }
+            if (data) {
+                for (w32_u32 b = 0; b < k->values[i].size; ++b)
+                    data[b] = k->values[i].data[b];
+            }
+            *data_size = k->values[i].size;
+        }
+        return 0;
+    }
+    return 259;
+}
+W32_SHELL_API int w32_RegQueryInfoKeyA(
+    void* key, char* class_name, w32_u32* class_size,
+    w32_u32* reserved, w32_u32* sub_keys, w32_u32* max_sub_key_len,
+    w32_u32* max_class_len, w32_u32* values,
+    w32_u32* max_value_name_len, w32_u32* max_value_len,
+    w32_u32* security_descriptor, void* last_write) {
+    unsigned short wide_class[2];
+    w32_u32 wide_size = class_name && class_size ? 2 : 0;
+    int status = w32_RegQueryInfoKeyW(
+        key, class_name ? wide_class : (unsigned short*)0,
+        class_name ? &wide_size : (w32_u32*)0, reserved, sub_keys,
+        max_sub_key_len, max_class_len, values, max_value_name_len,
+        max_value_len, security_descriptor, last_write);
+    if (status == 0 && class_name && class_size && *class_size > 0) {
+        class_name[0] = 0;
+        *class_size = 0;
+    }
+    return status;
+}
+// Legacy RegEnumKey: name buffer size is a plain count.
+W32_SHELL_API int w32_RegEnumKeyW(void* key, w32_u32 index,
+                                  unsigned short* name,
+                                  w32_u32 name_size) {
+    w32_u32 size = name_size;
+    return w32_RegEnumKeyExW(key, index, name, &size, (w32_u32*)0,
+                             (unsigned short*)0, (w32_u32*)0,
+                             (void*)0);
+}
+W32_SHELL_API int w32_RegEnumKeyA(void* key, w32_u32 index,
+                                  char* name, w32_u32 name_size) {
+    w32_u32 size = name_size;
+    return w32_RegEnumKeyExA(key, index, name, &size, (w32_u32*)0,
+                             (char*)0, (w32_u32*)0, (void*)0);
 }
 // Token APIs: no security token model yet.
 W32_SHELL_API int w32_OpenProcessToken(void* process, w32_u32 access,

@@ -3514,6 +3514,49 @@ static w32_i64 w32_control_message(int index, w32_u32 message,
         }
         if (win->control_kind == W32_CTRL_REBAR) {
             if (message == 0x40C) return win->list_count; // GETBANDCOUNT
+            if (message == 0x40D) // RB_GETROWCOUNT
+                return win->list_count > 0 ? 1 : 0;
+            if (message == 0x40E) // RB_GETROWHEIGHT
+                return win->h;
+            if (message == 0x41B) // RB_GETBARHEIGHT
+                return win->h;
+            if (message == 0x409 && item) { // RB_GETRECT
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                int x = 0;
+                for (int b = 0; b < at; ++b)
+                    x += w32_rebar_cx[index][b] > 0
+                             ? w32_rebar_cx[index][b] : 0;
+                int bw = w32_rebar_cx[index][at];
+                if (bw <= 0 || at + 1 == win->list_count)
+                    bw = win->w - x;
+                int* rect = (int*)item;
+                rect[0] = x; rect[1] = 0;
+                rect[2] = x + bw; rect[3] = win->h;
+                return 1;
+            }
+            if ((message == 0x41C || message == 0x41D) && item) {
+                // RB_GETBANDINFOW/A: fill REBARBANDINFO from the
+                // stored band. Leaving it untouched made the
+                // tray read cyChild/cx as 0 and shrink itself
+                // from 40 to 32, losing the clock's date line.
+                int at = (int)wparam;
+                if (at < 0 || at >= win->list_count) return 0;
+                int ci = w32_rebar_child[index][at];
+                struct W32Window* cw = w32_win(ci);
+                int bw = cw ? cw->w : w32_rebar_cx[index][at];
+                *(int*)(item + 48) = 0;          // cxMinChild
+                *(int*)(item + 52) = win->h;     // cyMinChild
+                *(int*)(item + 56) = bw;         // cx
+                *(void**)(item + 40) =
+                    ci >= 0 ? w32_hwnd_of(ci) : (void*)0;
+                *(w32_u32*)(item + 72) = (w32_u32)at; // wID
+                *(int*)(item + 76) = win->h;     // cyChild
+                *(int*)(item + 80) = win->h;     // cyMaxChild
+                *(int*)(item + 84) = 0;          // cyIntegral
+                *(int*)(item + 88) = bw;         // cxIdeal
+                return 1;
+            }
             if ((message == 0x401 || message == 0x40A ||
                  message == 0x406 || message == 0x40B) && item) {
                 // INSERTBAND / SETBANDINFO: REBARBANDINFO (x64)
