@@ -242,7 +242,7 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("gdi32", "CreateRectRgn", w32_CreateRectRgn),
     W32_SYM("gdi32", "SelectClipRgn", w32_SelectClipRgn),
     W32_SYM("gdi32", "GetTextMetricsA", w32_GetTextMetricsA),
-    W32_SYM("gdi32", "GetTextMetricsW", w32_GetTextMetricsA),
+    W32_SYM("gdi32", "GetTextMetricsW", w32_GetTextMetricsW),
 
     // kernel32
     W32_SYM("kernel32", "ExitProcess", w32_ExitProcess),
@@ -1087,6 +1087,10 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shcore", "#162", w32_SHQueueUserWorkItem),
     W32_SYM("shcore", "SHQueueUserWorkItem", w32_SHQueueUserWorkItem),
     W32_SYM("shlwapi", "SHQueueUserWorkItem", w32_SHQueueUserWorkItem),
+    W32_SYM("shlwapi", "#197", w32_SHFillRectClr),
+    W32_SYM("shlwapi", "SHFillRectClr", w32_SHFillRectClr),
+    W32_SYM("api-ms-win-shlwapi-winrt-storage-l1-1-1", "#197",
+            w32_SHFillRectClr),
     W32_SYM("shcore", "#121", w32_SHRegSetValue),
     W32_SYM("shcore", "#123", w32_SHRegGetBoolValueFromHKCUHKLM),
     W32_SYM("shlwapi", "SHRegGetBoolValueFromHKCUHKLM",
@@ -1823,6 +1827,11 @@ static const struct W32Symbol w32_symbols[] = {
     W32_SYM("shell32", "#2", w32_SHChangeNotifyRegister),
     W32_SYM("shlwapi", "IUnknown_Exec", w32_IUnknown_Exec),
     W32_SYM("shlwapi", "#164", w32_IUnknown_Exec),
+    W32_SYM("shlwapi", "#165", w32_SHSetWindowBits),
+    W32_SYM("shlwapi", "SHSetWindowBits", w32_SHSetWindowBits),
+    W32_SYM("shlwapi", "#478", w32_IUnknown_TranslateAcceleratorIO),
+    W32_SYM("shlwapi", "#479", w32_IUnknown_UIActivateIO),
+    W32_SYM("shlwapi", "#481", w32_IUnknown_HasFocusIO),
     W32_SYM("shell32", "#85", w32_SHOpenRegStreamW),
     W32_SYM("shlwapi", "SHOpenRegStreamW", w32_SHOpenRegStreamW),
     W32_SYM("shell32", "SHChangeNotifySuspendResume", w32_SHChangeNotifySuspendResume),
@@ -2282,11 +2291,48 @@ static void* w32_lookup_symbol(const char* dll, const char* name) {
         base[bi++] = ch;
     }
     base[bi] = '\0';
-    // api-ms-win-* forwarders map onto kernel32/user32 by suffix.
+    // api-ms-win-*/ext-ms-win-* are API-set forwarders: the host
+    // DLL is named inside the contract (shlwapi-winrt-storage ->
+    // shlwapi, rtcore-ntuser -> user32, shell-namespace ->
+    // shell32...). Ordinal imports only resolve against that
+    // host, so mapping every api-set to kernel32 left all of
+    // them unresolved (e.g. shlwapi #197 SHFillRectClr).
     const char* effective = base;
     if ((base[0] == 'a' && base[1] == 'p' && base[2] == 'i') ||
         (base[0] == 'e' && base[1] == 'x' && base[2] == 't')) {
         effective = "kernel32";
+        static const struct { const char* part; const char* host; }
+        hosts[] = {
+            {"shlwapi", "shlwapi"}, {"shcore", "shcore"},
+            {"shell", "shell32"}, {"ntuser", "user32"},
+            {"gdi", "gdi32"}, {"uxtheme", "uxtheme"},
+            {"dwm", "dwmapi"}, {"combase", "combase"},
+            {"ole", "ole32"}, {"rpc", "rpcrt4"},
+            {"advapi", "advapi32"}, {"security", "advapi32"},
+            {"powrprof", "powrprof"}, {"cfgmgr", "cfgmgr32"},
+            {"winsta", "winsta"}, {"session-winsta", "winsta"},
+        };
+        for (unsigned h = 0; h < sizeof(hosts) / sizeof(hosts[0]);
+             ++h) {
+            const char* part = hosts[h].part;
+            for (int i = 0; base[i]; ++i) {
+                int j = 0;
+                while (part[j] && base[i + j] == part[j]) ++j;
+                if (!part[j]) { effective = hosts[h].host; break; }
+            }
+            if (effective != (const char*)"kernel32" &&
+                hosts[h].host == effective)
+                break;
+        }
+        // Also accept symbols registered under the api-set name
+        // itself (several are, for contracts with no single host).
+        int count0 = (int)(sizeof(w32_symbols) /
+                           sizeof(w32_symbols[0]));
+        for (int i = 0; i < count0; ++i) {
+            if (w32_streq_ci(w32_symbols[i].dll, base) &&
+                w32_streq_ci(w32_symbols[i].name, name))
+                return w32_symbols[i].address;
+        }
     }
     int count = (int)(sizeof(w32_symbols) / sizeof(w32_symbols[0]));
     for (int i = 0; i < count; ++i) {

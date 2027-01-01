@@ -19,6 +19,7 @@ GetBkMode
 GetTextExtentPoint32A
 GetTextExtentPoint32W
 GetTextMetricsA
+GetTextMetricsW
 Rectangle
 Ellipse
 LineTo

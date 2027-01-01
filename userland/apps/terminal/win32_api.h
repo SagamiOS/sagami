@@ -196,6 +196,12 @@ static void w32_invalidate_all_tops(void) {
     }
 }
 static void w32_present_full(void);
+static void w32_shell_hook_notify(int code, int index);
+#define W32_HSHELL_WINDOWCREATED 1
+#define W32_HSHELL_WINDOWDESTROYED 2
+#define W32_HSHELL_WINDOWACTIVATED 4
+#define W32_HSHELL_REDRAW 6
+#define W32_HSHELL_RUDEAPPACTIVATED 0x8004
 static void w32_refit_frame(void);
 static int w32_activate(int index);
 static void w32_bring_to_front(int index);
@@ -727,6 +733,8 @@ static int w32_activate(int index) {
                  (w32_i64)(unsigned long)w32_hwnd_of(index));
     w32_send(index, WM_ACTIVATE, 1,
              old >= 0 ? (w32_i64)(unsigned long)w32_hwnd_of(old) : 0);
+    w32_shell_hook_notify(W32_HSHELL_WINDOWACTIVATED, index);
+    w32_shell_hook_notify(W32_HSHELL_RUDEAPPACTIVATED, index);
     if (w32_top_ancestor(w32_focus_index) != index)
         w32_set_focus_index(index);
     w32_invalidate_all_tops();
@@ -1172,6 +1180,8 @@ static int w32_create_window_wide(w32_u32 ex_style,
         w32_send(index, WM_SIZE, kind_size,
                  (w32_i64)(((ch << 16) & 0xFFFF0000) | (cw & 0xFFFF)));
     }
+    if (!is_child && !win->message_only && !win->is_desktop)
+        w32_shell_hook_notify(W32_HSHELL_WINDOWCREATED, index);
     if (win->visible && !is_child) {
         if (w32_window_shown(win)) w32_activate(index);
         w32_refit_frame();
@@ -1346,6 +1356,8 @@ static W32_API int w32_DestroyWindow(void* hwnd) {
         if (w32_windows[i].used && w32_windows[i].owner == index)
             w32_DestroyWindow(w32_hwnd_of(i));
     }
+    if (win->parent < 0 && !win->message_only && !win->is_desktop)
+        w32_shell_hook_notify(W32_HSHELL_WINDOWDESTROYED, index);
     w32_compositor_clear_window(index);
     win->used = 0;
     w32_shell_window_destroyed(index);
@@ -1491,6 +1503,8 @@ static W32_API int w32_SetWindowTextA(void* hwnd, const char* text) {
         w32_frame_open)
         sagami_window_set_title(&w32_frame, win->title);
     w32_invalidate(w32_top_ancestor(w32_index_of(hwnd)));
+    if (win->parent < 0 && !win->message_only && !win->is_desktop)
+        w32_shell_hook_notify(W32_HSHELL_REDRAW, w32_index_of(hwnd));
     return 1;
 }
 static W32_API int w32_SetWindowTextW(void* hwnd,
@@ -2092,8 +2106,8 @@ static W32_API int w32_GetSystemMetrics(int index) {
     case 15: return W32_MENUBAR_H; // SM_CYMENU
     case 16: return w32_work_width();  // SM_CXFULLSCREEN
     case 17: return w32_work_height() - W32_CAPTION - W32_BORDER;
-    case 21: return 17;           // SM_CXVSCROLL
-    case 2: return 17;            // SM_CYHSCROLL
+    case 21: return 17;           // SM_CXHSCROLL
+    case 2: return 17;            // SM_CXVSCROLL
     case 28: return W32_MIN_WINDOW_W; // SM_CXMIN
     case 29: return W32_MIN_WINDOW_H; // SM_CYMIN
     case 30: return 42;           // SM_CXSIZE
@@ -2109,7 +2123,55 @@ static W32_API int w32_GetSystemMetrics(int index) {
     case 78: return w32_screen_w; // SM_CXVIRTUALSCREEN
     case 79: return w32_screen_h; // SM_CYVIRTUALSCREEN
     case 67: return 0;            // SM_CLEANBOOT
-    case 73: return 1;            // SM_MOUSEPRESENT
+    case 73: return 0;            // SM_SLOWMACHINE
+    // 96-DPI defaults for the rest of the standard table; a 0
+    // here sizes shell controls (small icons, edges, menu
+    // buttons, padded border) to nothing.
+    case 3: return 17;            // SM_CYHSCROLL
+    case 9: case 10: return 17;   // SM_CYVTHUMB/CXHTHUMB
+    case 18: return 0;            // SM_CYKANJIWINDOW
+    case 19: return 1;            // SM_MOUSEPRESENT
+    case 20: return 17;           // SM_CYVSCROLL
+    case 22: return 0;            // SM_DEBUG
+    case 23: return 0;            // SM_SWAPBUTTON
+    case 36: case 37: return 4;   // SM_CX/YDOUBLECLK
+    case 38: case 39: return 75;  // SM_CX/YICONSPACING
+    case 40: return 0;            // SM_MENUDROPALIGNMENT
+    case 41: return 0;            // SM_PENWINDOWS
+    case 42: return 0;            // SM_DBCSENABLED
+    case 44: return 0;            // SM_SECURE
+    case 45: case 46: return 2;   // SM_CX/YEDGE
+    case 47: return 154;          // SM_CXMINSPACING
+    case 48: return 28;           // SM_CYMINSPACING
+    case 49: case 50: return 16;  // SM_CX/YSMICON
+    case 51: return 18;           // SM_CYSMCAPTION
+    case 52: case 53: return 18;  // SM_CX/YSMSIZE
+    case 54: case 55: return 18;  // SM_CX/YMENUSIZE
+    case 56: return 8;            // SM_ARRANGE (ARW_BOTTOMLEFT)
+    case 57: return 154;          // SM_CXMINIMIZED
+    case 58: return 28;           // SM_CYMINIMIZED
+    case 63: return 1;            // SM_NETWORK (bit0: present)
+    case 68: case 69: return 4;   // SM_CX/YDRAG
+    case 70: return 0;            // SM_SHOWSOUNDS
+    case 71: case 72: return 15;  // SM_CX/YMENUCHECK
+    case 74: return 0;            // SM_MIDEASTENABLED
+    case 75: return 1;            // SM_MOUSEWHEELPRESENT
+    case 76: case 77: return 0;   // SM_X/YVIRTUALSCREEN
+    case 80: return 1;            // SM_CMONITORS
+    case 81: return 1;            // SM_SAMEDISPLAYFORMAT
+    case 82: return 0;            // SM_IMMENABLED
+    case 83: case 84: return 1;   // SM_CX/YFOCUSBORDER
+    case 86: case 87: case 88: case 89: return 0; // tablet/media/starter/R2
+    case 90: return 0;            // (unused)
+    case 91: return 0;            // SM_MOUSEHORIZONTALWHEELPRESENT
+    case 92: return 4;            // SM_CXPADDEDBORDER
+    case 94: return 0;            // SM_DIGITIZER
+    case 95: return 0;            // SM_MAXIMUMTOUCHES
+    case 97: return 0;            // SM_SHUTTINGDOWN
+    case 98: return 0;            // SM_REMOTECONTROL
+    case 99: return 0;            // SM_CARETBLINKINGENABLED
+    case 100: return 0;           // SM_CONVERTIBLESLATEMODE
+    case 101: return 0;           // SM_SYSTEMDOCKED
     default: return 0;
     }
 }
@@ -2285,6 +2347,7 @@ static W32_API int w32_DrawTextA(void* hdc, const char* text, int length,
     int y = rect->top;
     int i = 0;
     int lines = 0;
+    int max_tw = 0;
     while (i < length) {
         // Find one line: explicit newline or word wrap.
         int line_len = 0;
@@ -2300,6 +2363,7 @@ static W32_API int w32_DrawTextA(void* hdc, const char* text, int length,
             }
         }
         int tw = w32_text_width_scaled(text + i, line_len, fh);
+        if (tw > max_tw) max_tw = tw;
         int tx = rect->left;
         if (format & 0x1) tx = rect->left + (width - tw) / 2; // DT_CENTER
         if (format & 0x2) tx = rect->right - tw;              // DT_RIGHT
@@ -2317,19 +2381,34 @@ static W32_API int w32_DrawTextA(void* hdc, const char* text, int length,
         else if (i < length && text[i] == ' ') ++i;
         if (format & 0x20) break; // DT_SINGLELINE
     }
-    if (format & 0x400) rect->bottom = rect->top + lines * line_h;
+    if (format & 0x400) {
+        // DT_CALCRECT: report the needed width too. Callers size
+        // controls (tray clock, task buttons) from rect.right-left
+        // after passing a zero-width rect; leaving right untouched
+        // made those windows width 0. With DT_WORDBREAK the given
+        // width constrains wrapping, so keep it.
+        if (!(format & 0x10)) rect->right = rect->left + max_tw;
+        rect->bottom = rect->top + lines * line_h;
+        W32_PAINT_TRACE("DrawTextCALCRECT", rect->left, rect->top,
+                        rect->right - rect->left,
+                        rect->bottom - rect->top, format);
+    }
     return lines * line_h;
 }
 static W32_API int w32_DrawTextW(void* hdc, const unsigned short* text,
                                  int length, struct W32Rect* rect,
                                  w32_u32 format) {
-    char buf[1024];
+    // UTF-16 -> UTF-8 (like TextOutW) so kana/fullwidth text
+    // measures and draws as itself instead of '?'.
+    unsigned short wide[512];
+    char buf[1536];
+    if (!text) return 0;
     if (length < 0) length = w32_wstrlen(text);
-    if (length > 1000) length = 1000;
-    for (int i = 0; i < length; ++i)
-        buf[i] = text[i] < 128 ? (char)text[i] : '?';
-    buf[length] = '\0';
-    return w32_DrawTextA(hdc, buf, length, rect, format);
+    if (length > 511) length = 511;
+    for (int i = 0; i < length; ++i) wide[i] = text[i];
+    wide[length] = 0;
+    w32_copy_wstr(buf, (int)sizeof(buf), wide);
+    return w32_DrawTextA(hdc, buf, -1, rect, format);
 }
 static W32_API int w32_FillRect(void* hdc, const struct W32Rect* rect,
                                 void* brush) {
@@ -2348,6 +2427,24 @@ static W32_API int w32_FillRect(void* hdc, const struct W32Rect* rect,
     }
     w32_fill_rect(&c, rect->left, rect->top, rect->right - rect->left,
                   rect->bottom - rect->top, color);
+    return 1;
+}
+// SHFillRectClr (shlwapi ordinal 197, also imported through
+// api-ms-win-shlwapi-winrt-storage-l1-1-1): fill a rect with a
+// COLORREF. Explorer's tray/taskbar WM_PAINT calls it for the
+// background; the unimplemented stub left that fill undone.
+static W32_API int w32_SHFillRectClr(void* hdc,
+                                     const struct W32Rect* rect,
+                                     w32_u32 color) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!dc || !rect) return 0;
+    struct W32Canvas c;
+    if (!w32_dc_canvas(dc, &c)) return 0;
+    W32_PAINT_TRACE("SHFillRectClr", rect->left, rect->top,
+                    rect->right - rect->left,
+                    rect->bottom - rect->top, color);
+    w32_fill_rect(&c, rect->left, rect->top, rect->right - rect->left,
+                  rect->bottom - rect->top, w32_colorref(color));
     return 1;
 }
 static W32_API int w32_FrameRect(void* hdc, const struct W32Rect* rect,
@@ -3524,7 +3621,7 @@ static W32_API w32_i64 w32_SendMessageA(void* hwnd, w32_u32 message,
                                         w32_u64 wparam, w32_i64 lparam) {
     int index = w32_index_of(hwnd);
     { static int n; struct W32Window* win = w32_win(index);
-      if (win && win->parent < 0 && n++ < 80) {
+      if (win && n++ < 250) {
         print("win32 trace: SendMessage class=");
         print(win->class_name);
         print(" msg="); w32_trace_hex32(message);

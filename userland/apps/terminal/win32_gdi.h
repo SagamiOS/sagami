@@ -13,6 +13,47 @@
 // program's image and working set do not fit the old 32/16 MiB
 // split; the heap is a bump allocator, so its size is also the
 // total allocation budget for one program run.
+// Bounded paint-API trace: which drawing calls a real program's
+// WM_PAINT makes, with the caller's RVA in the PE image. This is
+// how the Start/clock/task-list paint paths are identified.
+static int w32_paint_trace_count;
+static void w32_paint_trace(const char* api, int x, int y, int w,
+                            int h, unsigned int extra,
+                            const void* caller) {
+    if (w32_paint_trace_count >= 300) return;
+    ++w32_paint_trace_count;
+    print("win32 trace: paint ");
+    print(api);
+    print(" rect=");
+    // small signed printer (trace helpers live in win32_api.h)
+    int vals[4] = {x, y, w, h};
+    for (int i = 0; i < 4; ++i) {
+        if (i == 1) print(",");
+        if (i == 2) print(" ");
+        if (i == 3) print("x");
+        int v = vals[i];
+        if (v < 0) { print("-"); v = -v; }
+        print_uint((unsigned int)v);
+    }
+    print(" extra=0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        int d = (int)((extra >> shift) & 0xF);
+        char c = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        printn(&c, 1);
+    }
+    unsigned long rva = (unsigned long)caller -
+                        (unsigned long)w32_image_base;
+    print(" caller_rva=0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        int d = (int)((rva >> shift) & 0xF);
+        char c = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        printn(&c, 1);
+    }
+    print("\n");
+}
+#define W32_PAINT_TRACE(api, x, y, w, h, extra) \
+    w32_paint_trace(api, x, y, w, h, (unsigned int)(extra), \
+                    __builtin_return_address(0))
 #define W32_HEAP_ADDRESS ((void*)0x49000000u)
 #define W32_HEAP_SIZE (64 * 1024 * 1024)
 static unsigned char* w32_heap;
@@ -791,7 +832,7 @@ static W32_API int w32_PatBlt(void* hdc, int x, int y, int w, int h,
 }
 static W32_API int w32_BitBlt(void* dst_dc, int dx, int dy, int w, int h,
                               void* src_dc, int sx, int sy, w32_u32 rop) {
-    (void)rop;
+    W32_PAINT_TRACE("BitBlt", dx, dy, w, h, rop);
     struct W32DC* dst = w32_dc_of(dst_dc);
     struct W32DC* src = w32_dc_of(src_dc);
     if (!dst || !src) return 0;
@@ -816,7 +857,7 @@ static W32_API int w32_BitBlt(void* dst_dc, int dx, int dy, int w, int h,
 static W32_API int w32_StretchBlt(void* dst_dc, int dx, int dy, int dw,
                                   int dh, void* src_dc, int sx, int sy,
                                   int sw, int sh, w32_u32 rop) {
-    (void)rop;
+    W32_PAINT_TRACE("StretchBlt", dx, dy, dw, dh, rop);
     struct W32DC* dst = w32_dc_of(dst_dc);
     struct W32DC* src = w32_dc_of(src_dc);
     if (!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 0;
@@ -845,6 +886,7 @@ static W32_API int w32_AlphaBlend(void* dst_dc, int dx, int dy,
                                   int dw, int dh, void* src_dc,
                                   int sx, int sy, int sw, int sh,
                                   w32_u32 blend) {
+    W32_PAINT_TRACE("AlphaBlend", dx, dy, dw, dh, blend);
     struct W32DC* dst = w32_dc_of(dst_dc);
     struct W32DC* src = w32_dc_of(src_dc);
     if (!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
@@ -1067,9 +1109,34 @@ static W32_API int w32_GetObjectA(void* obj, int size, void* buffer) {
     int kind = (int)(v >> 16);
     int index = (int)(v & 0xFFFF) - 1;
     if (index < 0 || index >= W32_MAX_GDI || !w32_gdi[index].used) return 0;
-    if (!buffer) return 32;
+    if (!buffer)
+        return kind == W32_GDI_FONT ? 60 : 32;
     unsigned char* out = (unsigned char*)buffer;
-    for (int i = 0; i < size && i < 64; ++i) out[i] = 0;
+    for (int i = 0; i < size && i < 128; ++i) out[i] = 0;
+    if (kind == W32_GDI_FONT && size >= 28) {
+        // LOGFONTA: height/width/.../weight, flags, face[32].
+        // A zeroed LOGFONT (height 0, empty face) makes callers
+        // that re-create or measure from it size text to 0.
+        int* fields = (int*)buffer;
+        int fh = w32_gdi[index].height;
+        fields[0] = fh > 0 ? -fh : -15; // lfHeight
+        fields[1] = 0;                  // lfWidth (auto)
+        fields[4] = w32_gdi[index].style > 0
+                        ? w32_gdi[index].style : 400; // lfWeight
+        out[20] = (unsigned char)w32_gdi[index].italic;
+        out[21] = (unsigned char)w32_gdi[index].underline;
+        out[22] = (unsigned char)w32_gdi[index].strikeout;
+        out[23] = 1;  // lfCharSet DEFAULT_CHARSET
+        out[26] = 2;  // lfQuality PROOF_QUALITY-ish
+        out[27] = 0;  // lfPitchAndFamily DEFAULT_PITCH
+        const char* face = "Segoe UI";
+        if (size >= 60) {
+            for (int i = 0; face[i] && i < 31; ++i)
+                out[28 + i] = (unsigned char)face[i];
+            return 60;
+        }
+        return size;
+    }
     if (kind == W32_GDI_BITMAP && size >= 24) {
         int* fields = (int*)buffer;
         fields[0] = 0; // bmType
