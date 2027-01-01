@@ -1963,7 +1963,7 @@ static W32_API w32_u32 w32_GetOutlineTextMetricsW(
 // Flat rendering in the runtime's Aero palette instead of
 // .msstyles bitmaps: parts fill/frame with the same colours the
 // built-in controls use, text uses the theme text colour.
-#define W32_MAX_THEMES 32
+#define W32_MAX_THEMES 128 // shell keeps many themes open
 struct W32Theme {
     int used;
     char class_name[64];
@@ -2007,8 +2007,16 @@ static W32_API void* w32_OpenThemeData(void* hwnd,
 }
 static W32_API void* w32_OpenThemeDataForDpi(
     void* hwnd, const unsigned short* class_list, w32_u32 dpi) {
-    (void)hwnd; (void)dpi;
-    return w32_ui_open_theme(class_list);
+    (void)hwnd;
+    void* theme = w32_ui_open_theme(class_list);
+    { static int n; if (n++ < 60) {
+        char narrow[96]; narrow[0] = 0;
+        if (class_list) w32_copy_wstr(narrow, sizeof(narrow), class_list);
+        print("win32 trace: OpenThemeDataForDpi class="); print(narrow);
+        print(" dpi="); print_uint(dpi);
+        print(" result="); w32_trace_int(theme != (void*)0);
+        print("\n"); } }
+    return theme;
 }
 static W32_API w32_hresult w32_CloseThemeData(void* theme) {
     struct W32Theme* t = w32_ui_theme_of(theme);
@@ -2080,10 +2088,16 @@ static w32_u32 w32_ui_theme_text_color(const struct W32Theme* theme,
                                        int part, int state) {
     (void)part;
     if (state == 4) return w32_sys_color(17); // COLOR_GRAYTEXT
-    if (w32_ui_theme_is(theme, "Window") ||
-        w32_ui_theme_is(theme, "Taskbar") ||
-        w32_ui_theme_is(theme, "Start"))
+    if (w32_ui_theme_is(theme, "Window"))
         return 0x00FFFFFF;
+    // Light taskbar (ShouldSystemUseDarkMode answers FALSE):
+    // taskbar/clock text is dark. White here was invisible
+    // on the light strip Explorer paints.
+    if (w32_ui_theme_is(theme, "Taskbar") ||
+        w32_ui_theme_is(theme, "Start") ||
+        w32_ui_theme_is(theme, "Clock") ||
+        w32_ui_theme_is(theme, "TrayNotify"))
+        return 0x00000000;
     if (w32_ui_theme_is(theme, "Menu")) return w32_sys_color(7);
     return w32_sys_color(18); // COLOR_BTNTEXT
 }
@@ -2133,8 +2147,8 @@ static W32_API w32_hresult w32_GetThemeBool(void* theme, int part,
     (void)part; (void)state;
     if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
     switch (property) {
-    case 2203: *value = 1; return W32_S_OK; // TMT_COMPOSITED
-    case 2202: case 2204: case 2205: case 2206: case 2207:
+    case 2204: *value = 1; return W32_S_OK; // TMT_COMPOSITED
+    case 2201: case 2202: case 2203: case 2205: case 2206: case 2207:
     case 2208: case 2209: case 2210: case 2211: case 2212:
     case 2213: case 2214: case 2215: case 2216:
         *value = 0;
@@ -2149,7 +2163,7 @@ static W32_API w32_hresult w32_GetThemeEnumValue(void* theme, int part,
     (void)part; (void)state;
     if (!w32_ui_theme_of(theme) || !value) return W32_E_INVALIDARG;
     switch (property) {
-    case 4001: *value = 0; return W32_S_OK; // TMT_BGTYPE: IMAGEFILE->none
+    case 4001: *value = 1; return W32_S_OK; // TMT_BGTYPE: BT_BORDERFILL
     case 4002: *value = 0; return W32_S_OK; // TMT_BORDERTYPE
     case 4003: *value = 0; return W32_S_OK; // TMT_FILLTYPE
     case 4004: *value = 0; return W32_S_OK; // TMT_SIZINGTYPE
@@ -2294,6 +2308,7 @@ static W32_API w32_hresult w32_DrawThemeBackground(
         print(","); w32_trace_int(c.origin_y);
         print(" "); w32_trace_int(c.width);
         print("x"); w32_trace_int(c.height);
+        print(" bitmap="); w32_trace_int(dc->bitmap);
         print(" clip="); w32_trace_int(c.clip_x0);
         print(","); w32_trace_int(c.clip_y0);
         print("-"); w32_trace_int(c.clip_x1);
@@ -2344,6 +2359,16 @@ static W32_API w32_hresult w32_DrawThemeBackground(
     c.clip_y0 = saved[1];
     c.clip_x1 = saved[2];
     c.clip_y1 = saved[3];
+    if (w32_paint_trace_count < 300) {
+        int nonzero = 0;
+        for (int j = 0; j < c.height; ++j)
+            for (int i = 0; i < c.width; ++i)
+                if (c.pixels[j * c.stride + i]) ++nonzero;
+        print("win32 trace: paint DrawThemeDone bitmap=");
+        w32_trace_int(dc->bitmap);
+        print(" nonzero="); w32_trace_int(nonzero);
+        print("\n");
+    }
     return W32_S_OK;
 }
 struct W32DtBgOptions {
@@ -2453,7 +2478,18 @@ static W32_API w32_hresult w32_DrawThemeTextEx(
     wide[length] = 0;
     w32_copy_wstr(buf, (int)sizeof(buf), wide);
     // DT_CALCRECT (0x400) inside flags is honoured by DrawTextA.
+    int in_w = rect->right - rect->left;
+    int in_h = rect->bottom - rect->top;
     w32_DrawTextA(hdc, buf, -1, rect, flags);
+    { static int n; if (n++ < 60) {
+        print("win32 trace: DrawThemeTextEx theme="); print(t->class_name);
+        print(" part="); print_uint((unsigned int)part);
+        print(" flags="); print_uint(flags);
+        print(" in="); w32_trace_int(in_w);
+        print("x"); w32_trace_int(in_h);
+        print(" out="); w32_trace_int(rect->right - rect->left);
+        print("x"); w32_trace_int(rect->bottom - rect->top);
+        print(" text="); print(buf); print("\n"); } }
     dc->text_color = old;
     dc->bk_mode = old_bk;
     return W32_S_OK;
@@ -2575,6 +2611,71 @@ static W32_API w32_hresult w32_GetThemeTransitionDuration(
     if (!w32_ui_theme_of(theme) || !duration) return W32_E_INVALIDARG;
     *duration = 0; // flat rendering: state changes are instant
     return W32_S_OK;
+}
+
+static W32_API w32_hresult w32_DrawThemeParentBackground(
+    void* hwnd, void* hdc, const struct W32Rect* rect);
+// Theme APIs that were unregistered: the generic import stub
+// returned 0, which for HRESULT APIs reads as S_OK with the
+// output untouched (a NULL bitmap the caller then blits --
+// one way the Start glyph stayed invisible). Answer honestly.
+static W32_API void* w32_OpenThemeDataEx(void* hwnd,
+                                         const unsigned short* class_list,
+                                         w32_u32 flags) {
+    (void)flags;
+    return w32_OpenThemeData(hwnd, class_list);
+}
+static W32_API w32_hresult w32_GetThemeBitmap(void* theme, int part,
+                                              int state, int property,
+                                              w32_u32 flags,
+                                              void** bitmap) {
+    (void)part; (void)state; (void)property; (void)flags;
+    if (!w32_ui_theme_of(theme) || !bitmap) return W32_E_INVALIDARG;
+    *bitmap = (void*)0;
+    // No .msstyles image files behind the flat rendering.
+    return W32_E_PROP_ID_UNSUPPORTED;
+}
+static W32_API w32_hresult w32_GetThemeString(void* theme, int part,
+                                              int state, int property,
+                                              unsigned short* buffer,
+                                              int capacity) {
+    (void)part; (void)state; (void)property;
+    if (!w32_ui_theme_of(theme) || !buffer || capacity <= 0)
+        return W32_E_INVALIDARG;
+    buffer[0] = 0;
+    return W32_E_PROP_ID_UNSUPPORTED;
+}
+static W32_API w32_hresult w32_GetThemePosition(void* theme, int part,
+                                                int state, int property,
+                                                struct W32Point* point) {
+    (void)part; (void)state; (void)property;
+    if (!w32_ui_theme_of(theme) || !point) return W32_E_INVALIDARG;
+    point->x = 0;
+    point->y = 0;
+    return W32_E_PROP_ID_UNSUPPORTED;
+}
+static W32_API w32_hresult w32_GetThemeRect(void* theme, int part,
+                                            int state, int property,
+                                            struct W32Rect* rect) {
+    (void)part; (void)state; (void)property;
+    if (!w32_ui_theme_of(theme) || !rect) return W32_E_INVALIDARG;
+    rect->left = rect->top = rect->right = rect->bottom = 0;
+    return W32_E_PROP_ID_UNSUPPORTED;
+}
+static W32_API w32_hresult w32_GetThemeFilename(void* theme, int part,
+                                                int state, int property,
+                                                unsigned short* buffer,
+                                                int capacity) {
+    (void)part; (void)state; (void)property;
+    if (!w32_ui_theme_of(theme) || !buffer || capacity <= 0)
+        return W32_E_INVALIDARG;
+    buffer[0] = 0;
+    return W32_E_PROP_ID_UNSUPPORTED;
+}
+static W32_API w32_hresult w32_DrawThemeParentBackgroundEx(
+    void* hwnd, void* hdc, w32_u32 flags, const struct W32Rect* rect) {
+    (void)flags;
+    return w32_DrawThemeParentBackground(hwnd, hdc, rect);
 }
 
 // ---- UxTheme: buffered paint -----------------------------------------

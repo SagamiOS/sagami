@@ -333,6 +333,11 @@ W32_M2_API int w32_InjectKeyboardInput(const struct W32M2KeyInput* input,
 }
 W32_M2_API void* w32_CopyImage(void* handle, w32_u32 type, int cx, int cy,
                                w32_u32 flags) {
+    { static int n; if (n++ < 40) {
+        print("win32 trace: CopyImage type="); print_uint(type);
+        print(" cx="); print_uint((unsigned int)cx);
+        print(" cy="); print_uint((unsigned int)cy);
+        print(" flags="); print_uint(flags); print("\n"); } }
     if (!handle || type > 2) {
         w32_last_error = 87;
         return (void*)0;
