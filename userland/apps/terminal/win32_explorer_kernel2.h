@@ -167,43 +167,26 @@ static W32_API int w32_GetDateFormatEx(const unsigned short* locale,
                                        const unsigned short* format,
                                        unsigned short* out, int cap,
                                        const unsigned short* calendar) {
-    (void)locale; (void)flags; (void)date; (void)format; (void)calendar;
+    (void)locale; (void)flags; (void)calendar;
     struct W32SystemTime st;
-    w32_GetLocalTime(&st);
-    char text[32];
-    // yyyy/MM/dd
-    int y = st.year, m = st.month, d = st.day;
-    text[0] = (char)('0' + (y / 1000) % 10);
-    text[1] = (char)('0' + (y / 100) % 10);
-    text[2] = (char)('0' + (y / 10) % 10);
-    text[3] = (char)('0' + y % 10);
-    text[4] = '/';
-    text[5] = (char)('0' + m / 10); text[6] = (char)('0' + m % 10);
-    text[7] = '/';
-    text[8] = (char)('0' + d / 10); text[9] = (char)('0' + d % 10);
-    text[10] = 0;
-    if (!out || cap <= 0) return 11;
-    return w32_copy_to_wstr(out, cap, text) + 1;
+    if (date) st = *(const struct W32SystemTime*)date;
+    else w32_GetLocalTime(&st);
+    return w32_format_datetime(format, &st, out, cap, 0);
 }
 static W32_API int w32_GetTimeFormatEx(const unsigned short* locale,
                                        w32_u32 flags, const void* time,
                                        const unsigned short* format,
                                        unsigned short* out, int cap) {
-    (void)locale; (void)flags; (void)time; (void)format;
+    (void)locale;
     struct W32SystemTime st;
-    w32_GetLocalTime(&st);
-    char text[16];
-    text[0] = (char)('0' + st.hour / 10);
-    text[1] = (char)('0' + st.hour % 10);
-    text[2] = ':';
-    text[3] = (char)('0' + st.minute / 10);
-    text[4] = (char)('0' + st.minute % 10);
-    text[5] = ':';
-    text[6] = (char)('0' + st.second / 10);
-    text[7] = (char)('0' + st.second % 10);
-    text[8] = 0;
-    if (!out || cap <= 0) return 9;
-    return w32_copy_to_wstr(out, cap, text) + 1;
+    if (time) st = *(const struct W32SystemTime*)time;
+    else w32_GetLocalTime(&st);
+    // TIME_NOSECONDS (0x2) with no picture: the locale short time.
+    if (!format && (flags & 0x2u)) {
+        static const unsigned short short_time[] = {'H', ':', 'm', 'm', 0};
+        format = short_time;
+    }
+    return w32_format_datetime(format, &st, out, cap, 1);
 }
 static W32_API int w32_GetCalendarInfoW(w32_u32 locale, w32_u32 calendar,
                                         w32_u32 type, unsigned short* out,

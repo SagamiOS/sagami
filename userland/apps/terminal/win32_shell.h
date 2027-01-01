@@ -5106,21 +5106,22 @@ W32_SHELL_API unsigned short** w32_CommandLineToArgvW(
 }
 
 // ---- registry (advapi32) ----------------------------------------------
-// In-memory tree, reseeded on every program run (w32_shell_reset).
-// Persistence to the VFS is a later phase; within a run, create /
-// set / query / enumerate / delete behave with Windows return
-// codes (ERROR_SUCCESS 0, ERROR_FILE_NOT_FOUND 2,
+// In-memory tree, seeded with Windows-shaped defaults on every
+// program run (w32_shell_reset) and overlaid with the saved tree
+// from the VFS (see w32_reg_save below). Create / set / query /
+// enumerate / delete behave with Windows return codes
+// (ERROR_SUCCESS 0, ERROR_FILE_NOT_FOUND 2,
 // ERROR_INVALID_HANDLE 6, ERROR_MORE_DATA 234,
-// ERROR_NO_MORE_ITEMS 259). Limits: 256 keys, 16 values per key,
-// 64-char names, 512-byte values; exceeding them returns
+// ERROR_NO_MORE_ITEMS 259). Limits: 384 keys, 24 values per key,
+// 128-char names, 512-byte values; exceeding them returns
 // ERROR_INSUFFICIENT_BUFFER (122) / ERROR_OUTOFMEMORY-shaped codes
 // instead of truncating silently. The old 48-key table filled up
 // during real Explorer start-up (seeded shell folders plus the
 // keys Explorer itself creates), after which RegCreateKeyExW
 // failed and Explorer's wil::ThrowIfFailed terminated the process.
-#define W32_REG_MAX_KEYS 256
-#define W32_REG_MAX_VALUES 16
-#define W32_REG_NAME_CAP 64
+#define W32_REG_MAX_KEYS 384
+#define W32_REG_MAX_VALUES 24
+#define W32_REG_NAME_CAP 128
 #define W32_REG_DATA_CAP 512
 struct W32RegValue {
     int used;
@@ -5132,6 +5133,7 @@ struct W32RegValue {
 struct W32RegKey {
     int used;
     int parent; // key index or -1 for a predefined root
+    w32_i64 last_write; // FILETIME of last value/key change
     char name[W32_REG_NAME_CAP];
     struct W32RegValue values[W32_REG_MAX_VALUES];
 };
@@ -5216,6 +5218,8 @@ W32_SHELL_HELPER int w32_reg_new_key(int parent, const char* name) {
         w32_shell_zero(&w32_reg_keys[i], (int)sizeof(w32_reg_keys[i]));
         w32_reg_keys[i].used = 1;
         w32_reg_keys[i].parent = parent;
+        w32_reg_keys[i].last_write =
+            134000000000000000ll + (w32_i64)w32_now_ms() * 10000ll;
         w32_copy_str(w32_reg_keys[i].name, W32_REG_NAME_CAP, name);
         if (parent >= 0) w32_reg_notify_change(parent, 1u);
         return i;
@@ -5230,6 +5234,7 @@ W32_SHELL_HELPER int w32_reg_find_child(int parent, const char* name) {
     }
     return -1;
 }
+W32_SHELL_HELPER void w32_reg_save(void);
 W32_SHELL_HELPER int w32_reg_set_value_raw(int key, const char* name,
                                            w32_u32 type,
                                            const void* data,
@@ -5247,12 +5252,15 @@ W32_SHELL_HELPER int w32_reg_set_value_raw(int key, const char* name,
     }
     if (!slot) return 122;
     slot->used = 1;
+    k->last_write =
+        134000000000000000ll + (w32_i64)w32_now_ms() * 10000ll;
     w32_copy_str(slot->name, W32_REG_NAME_CAP, name);
     slot->type = type;
     slot->size = size;
     const unsigned char* src = (const unsigned char*)data;
     for (w32_u32 i = 0; i < size; ++i) slot->data[i] = src ? src[i] : 0;
     w32_reg_notify_change(key, 4u); // REG_NOTIFY_CHANGE_LAST_SET
+    w32_reg_save();
     return 0;
 }
 W32_SHELL_HELPER void w32_reg_seed_sz(int key, const char* name,
@@ -5261,6 +5269,111 @@ W32_SHELL_HELPER void w32_reg_seed_sz(int key, const char* name,
     unsigned short wide[96];
     int units = w32_copy_to_wstr(wide, 96, text);
     w32_reg_set_value_raw(key, name, 1, wide, (w32_u32)(units + 1) * 2);
+}
+// Registry persistence: the in-memory tree is saved to the VFS
+// (/tmp/sagami-registry.bin, this runtime's own versioned format,
+// not a Windows hive) on flush and on mutation, and overlaid on
+// the seeded defaults at the next program run. /tmp does not
+// survive a reboot in this OS, so persistence is within a boot;
+// that limit is stated, not hidden.
+static int w32_reg_loading;
+static int w32_reg_ready;
+W32_SHELL_HELPER int w32_reg_write_all(int fd, const void* data,
+                                       int size) {
+    const char* p = (const char*)data;
+    while (size > 0) {
+        int n = sagami_write(fd, p, size);
+        if (n <= 0) return 0;
+        p += n;
+        size -= n;
+    }
+    return 1;
+}
+W32_SHELL_HELPER int w32_reg_read_all(int fd, void* data, int size) {
+    char* p = (char*)data;
+    while (size > 0) {
+        int n = sagami_read(fd, p, size);
+        if (n <= 0) return 0;
+        p += n;
+        size -= n;
+    }
+    return 1;
+}
+W32_SHELL_HELPER void w32_reg_save(void) {
+    if (w32_reg_loading || !w32_reg_ready) return;
+    int fd = sagami_open("/tmp/sagami-registry.bin", 0100 | 01000);
+    if (fd < 0) return;
+    w32_u32 header[3] = {0x47535253u /* SRSG */, 1,
+                         (w32_u32)W32_REG_MAX_KEYS};
+    int ok = w32_reg_write_all(fd, header, (int)sizeof(header));
+    for (int i = 0; ok && i < W32_REG_MAX_KEYS; ++i) {
+        struct W32RegKey* k = &w32_reg_keys[i];
+        int meta[3] = {k->used, k->parent, 0};
+        ok = w32_reg_write_all(fd, meta, (int)sizeof(meta)) &&
+             w32_reg_write_all(fd, &k->last_write, 8) &&
+             w32_reg_write_all(fd, k->name, W32_REG_NAME_CAP);
+        for (int v = 0; ok && v < W32_REG_MAX_VALUES; ++v) {
+            struct W32RegValue* val = &k->values[v];
+            w32_u32 vmeta[3] = {(w32_u32)val->used, val->type,
+                                val->size};
+            ok = w32_reg_write_all(fd, vmeta, (int)sizeof(vmeta)) &&
+                 w32_reg_write_all(fd, val->name,
+                                   W32_REG_NAME_CAP) &&
+                 w32_reg_write_all(fd, val->data,
+                                   W32_REG_DATA_CAP);
+        }
+    }
+    sagami_close(fd);
+}
+W32_SHELL_HELPER void w32_reg_load(void) {
+    int fd = sagami_open("/tmp/sagami-registry.bin", 0);
+    if (fd < 0) return;
+    w32_u32 header[3];
+    if (!w32_reg_read_all(fd, header, (int)sizeof(header)) ||
+        header[0] != 0x47535253u || header[1] != 1 ||
+        header[2] != (w32_u32)W32_REG_MAX_KEYS) {
+        sagami_close(fd);
+        return;
+    }
+    w32_reg_loading = 1;
+    for (int i = 0; i < W32_REG_MAX_KEYS; ++i) {
+        int meta[3];
+        w32_i64 last_write = 0;
+        char name[W32_REG_NAME_CAP];
+        if (!w32_reg_read_all(fd, meta, (int)sizeof(meta)) ||
+            !w32_reg_read_all(fd, &last_write, 8) ||
+            !w32_reg_read_all(fd, name, W32_REG_NAME_CAP))
+            break;
+        name[W32_REG_NAME_CAP - 1] = 0;
+        struct W32RegKey* k = &w32_reg_keys[i];
+        if (meta[0]) {
+            // Overlay on the seeded tree: keep the saved shape.
+            k->used = 1;
+            k->parent = meta[1];
+            k->last_write = last_write;
+            w32_copy_str(k->name, W32_REG_NAME_CAP, name);
+        }
+        for (int v = 0; v < W32_REG_MAX_VALUES; ++v) {
+            w32_u32 vmeta[3];
+            char vname[W32_REG_NAME_CAP];
+            unsigned char data[W32_REG_DATA_CAP];
+            if (!w32_reg_read_all(fd, vmeta, (int)sizeof(vmeta)) ||
+                !w32_reg_read_all(fd, vname, W32_REG_NAME_CAP) ||
+                !w32_reg_read_all(fd, data, W32_REG_DATA_CAP)) {
+                w32_reg_loading = 0;
+                sagami_close(fd);
+                return;
+            }
+            if (!meta[0] || !vmeta[0]) continue;
+            vname[W32_REG_NAME_CAP - 1] = 0;
+            w32_u32 size = vmeta[2] > W32_REG_DATA_CAP
+                               ? W32_REG_DATA_CAP
+                               : vmeta[2];
+            w32_reg_set_value_raw(i, vname, vmeta[1], data, size);
+        }
+    }
+    w32_reg_loading = 0;
+    sagami_close(fd);
 }
 W32_SHELL_HELPER int w32_reg_ensure_path(int root, const char* path) {
     int current = root;
@@ -5384,6 +5497,8 @@ W32_SHELL_HELPER void w32_reg_seed(void) {
         w32_u32 two = 2; // 2 = search box (0 hidden, 1 icon)
         w32_reg_set_value_raw(search, "SearchboxTaskbarMode", 4, &two, 4);
     }
+    w32_reg_load();
+    w32_reg_ready = 1;
     // No file associations are seeded: there is no associated
     // program to honour them yet, and a fake association would make
     // ShellExecute look more capable than it is.
@@ -5518,9 +5633,9 @@ W32_SHELL_API int w32_RegCloseKey(void* key) {
     return w32_reg_index_of(key) >= 0 ? 0 : 6;
 }
 W32_SHELL_API int w32_RegFlushKey(void* key) {
-    // In-memory registry: nothing to flush, and nothing persists
-    // across runs yet (documented).
-    return w32_reg_index_of(key) >= 0 ? 0 : 6;
+    if (w32_reg_index_of(key) < 0) return 6;
+    w32_reg_save();
+    return 0;
 }
 W32_SHELL_HELPER struct W32RegValue* w32_reg_find_value(int key,
                                                         const char* name) {
@@ -5711,7 +5826,7 @@ W32_SHELL_API int w32_RegEnumKeyExW(void* key, w32_u32 index,
                                     unsigned short* class_name,
                                     w32_u32* class_size,
                                     void* last_write) {
-    (void)reserved; (void)last_write;
+    (void)reserved;
     int parent = w32_reg_index_of(key);
     if (parent < 0) return 6;
     if (!name || !name_size) return 87;
@@ -5732,6 +5847,8 @@ W32_SHELL_API int w32_RegEnumKeyExW(void* key, w32_u32 index,
             class_name[0] = 0;
             *class_size = 0;
         }
+        if (last_write)
+            *(w32_i64*)last_write = w32_reg_keys[i].last_write;
         return 0;
     }
     return 259; // ERROR_NO_MORE_ITEMS
@@ -5817,6 +5934,7 @@ W32_SHELL_API int w32_RegQueryInfoKeyW(void* key, unsigned short* class_name,
     if (max_value_name_len) *max_value_name_len = name_max;
     if (max_value_len) *max_value_len = data_max;
     if (security_descriptor) *security_descriptor = 0;
+    if (last_write) *(w32_i64*)last_write = k->last_write;
     return 0;
 }
 // Token APIs: no security token model yet.
@@ -7069,6 +7187,7 @@ static __attribute__((used)) void w32_shell_reset(void) {
     for (int i = 0; i < W32_REG_MAX_WATCHERS; ++i)
         w32_reg_watchers[i].used = 0;
     w32_reg_seeded = 0;
+    w32_reg_ready = 0;
     w32_reg_seed();
     w32_explorer_server_mode = 0;
     w32_shell_dde_initialised = 0;
