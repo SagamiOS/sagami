@@ -1972,6 +1972,40 @@ W32_M2_API w32_hresult w32_SHTaskPoolQueueTask(void* a, void* b, void* c,
     (void)a; (void)b; (void)c; (void)d;
     return W32_E_NOTIMPL; // no shell task pool / worker threads
 }
+// INI profile strings: no .ini files exist in this runtime,
+// so the caller's default is the honest result (and the
+// documented return when the key/file is absent).
+W32_M2_API w32_u32 w32_GetPrivateProfileStringW(
+    const unsigned short* app, const unsigned short* key,
+    const unsigned short* fallback, unsigned short* out,
+    w32_u32 size, const unsigned short* file) {
+    (void)app; (void)key; (void)file;
+    if (!out || size == 0) return 0;
+    w32_u32 i = 0;
+    if (fallback) {
+        while (fallback[i] && i + 1 < size) {
+            out[i] = fallback[i];
+            ++i;
+        }
+    }
+    out[i] = 0;
+    return i;
+}
+W32_M2_API w32_u32 w32_GetPrivateProfileStringA(
+    const char* app, const char* key, const char* fallback,
+    char* out, w32_u32 size, const char* file) {
+    (void)app; (void)key; (void)file;
+    if (!out || size == 0) return 0;
+    w32_u32 i = 0;
+    if (fallback) {
+        while (fallback[i] && i + 1 < size) {
+            out[i] = fallback[i];
+            ++i;
+        }
+    }
+    out[i] = 0;
+    return i;
+}
 W32_M2_API int w32_GetProfileType(w32_u32* type) {
     if (!type) return w32_m2_fail(87);
     *type = 1; // PT_WORKSTATION

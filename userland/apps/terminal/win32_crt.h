@@ -30,6 +30,14 @@ static void* w32_crt_atexit_table[64];
 static int w32_crt_atexit_count;
 static void* w32_crt_onexit_table[64];
 static int w32_crt_onexit_count;
+// Legacy msvcrt data imports (_wcmdln and friends): the IAT
+// slot holds the address of these cells.
+static unsigned short* w32_crt_wcmdln_cell;
+static char* w32_crt_acmdln_cell;
+static int w32_crt_argc_cell;
+static unsigned short** w32_crt_wargv_cell;
+static unsigned short** w32_crt_wenviron_cell;
+static char w32_crt_acmdln_storage[256];
 
 static void w32_crt_reset(void) {
     w32_crt_errno_cell = 0;
@@ -119,6 +127,12 @@ static int w32_crt_split_wide_argv(void) {
     }
     w32_crt_wide_argv[argc] = (unsigned short*)0;
     w32_crt_wide_argc = argc;
+    w32_crt_wcmdln_cell = w32_crt_wide_cmdline;
+    w32_copy_str(w32_crt_acmdln_storage,
+                 (int)sizeof(w32_crt_acmdln_storage), w32_cmdline);
+    w32_crt_acmdln_cell = w32_crt_acmdln_storage;
+    w32_crt_argc_cell = argc;
+    w32_crt_wargv_cell = w32_crt_wide_argv;
     return argc;
 }
 static W32_API int w32_crt__configure_wide_argv(int mode) {
@@ -140,6 +154,7 @@ static W32_API int w32_crt__initialize_wide_environment(void) {
         ++count;
     }
     w32_crt_wide_env[count] = (unsigned short*)0;
+    w32_crt_wenviron_cell = w32_crt_wide_env;
     if (!w32_crt_wide_argc) w32_crt_split_wide_argv();
     return 0;
 }
@@ -206,6 +221,67 @@ static W32_API int w32_crt__crt_atexit(void* fn) {
 }
 static W32_API int w32_crt_atexit(void* fn) {
     return w32_crt__crt_atexit(fn) == 0 ? 0 : -1;
+}
+// Legacy msvcrt _onexit: registers and returns the function
+// itself (NULL on failure), unlike atexit's 0/-1.
+static W32_API void* w32_crt__onexit(void* fn) {
+    if (!fn || w32_crt_onexit_count >= 64) return (void*)0;
+    w32_crt_onexit_table[w32_crt_onexit_count++] = fn;
+    return fn;
+}
+// Legacy msvcrt __wgetmainargs: fills argc/argv/envp for the
+// CRT startup. Leaving them untouched handed Win7-era programs
+// uninitialised stack values as argv.
+static W32_API int w32_crt___wgetmainargs(int* argc,
+                                          unsigned short*** argv,
+                                          unsigned short*** envp,
+                                          int expand_wildcards,
+                                          void* start_info) {
+    (void)expand_wildcards; (void)start_info;
+    w32_crt__initialize_wide_environment();
+    if (!w32_crt_wide_argc) w32_crt_split_wide_argv();
+    if (argc) *argc = w32_crt_wide_argc;
+    if (argv) *argv = w32_crt_wide_argv;
+    if (envp) *envp = w32_crt_wide_env;
+    return 0;
+}
+// Shift-JIS lead byte test (the runtime's ANSI code page is
+// 932 for Japanese programs).
+static W32_API int w32_crt__ismbblead(unsigned int ch) {
+    ch &= 0xFF;
+    return (ch >= 0x81 && ch <= 0x9F) ||
+           (ch >= 0xE0 && ch <= 0xFC);
+}
+// Narrow twin: __getmainargs fills char** argv/envp.
+static char* w32_crt_narrow_argv[32];
+static char w32_crt_narrow_argv_storage[32][128];
+static char* w32_crt_narrow_env[16];
+static char w32_crt_narrow_env_storage[16][128];
+static W32_API int w32_crt___getmainargs(int* argc, char*** argv,
+                                         char*** envp,
+                                         int expand_wildcards,
+                                         void* start_info) {
+    (void)expand_wildcards; (void)start_info;
+    w32_crt__initialize_wide_environment();
+    if (!w32_crt_wide_argc) w32_crt_split_wide_argv();
+    for (int i = 0; i < w32_crt_wide_argc && i < 31; ++i) {
+        w32_copy_wstr(w32_crt_narrow_argv_storage[i], 128,
+                      w32_crt_wide_argv[i]);
+        w32_crt_narrow_argv[i] = w32_crt_narrow_argv_storage[i];
+    }
+    w32_crt_narrow_argv[w32_crt_wide_argc] = (char*)0;
+    int env_count = 0;
+    for (int i = 0; w32_crt_wide_env[i] && i < 15; ++i) {
+        w32_copy_wstr(w32_crt_narrow_env_storage[i], 128,
+                      w32_crt_wide_env[i]);
+        w32_crt_narrow_env[i] = w32_crt_narrow_env_storage[i];
+        ++env_count;
+    }
+    w32_crt_narrow_env[env_count] = (char*)0;
+    if (argc) *argc = w32_crt_wide_argc;
+    if (argv) *argv = w32_crt_narrow_argv;
+    if (envp) *envp = w32_crt_narrow_env;
+    return 0;
 }
 static W32_API void w32_crt__cexit(void) { w32_crt_run_exit_handlers(); }
 static W32_API void w32_crt__c_exit(void) { w32_crt_run_exit_handlers(); }

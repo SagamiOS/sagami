@@ -807,6 +807,26 @@ static W32_API int w32_crt_o___stdio_common_vsnwprintf_s(
     return w32_crt_o___stdio_common_vswprintf_s(
         options, buffer, size, count, format, locale, args);
 }
+// Legacy msvcrt _vsnwprintf: like vsnwprintf but the buffer is
+// not guaranteed NUL-terminated on truncation in old CRTs;
+// terminate anyway and return the written count or -1.
+static W32_API int w32_crt__vsnwprintf(unsigned short* buffer,
+                                       unsigned long count,
+                                       const unsigned short* format,
+                                       const unsigned long* args) {
+    if (!buffer || count == 0 || !format) return -1;
+    static unsigned short scratch[1024];
+    int written = w32_wsprintfw_impl(scratch, format, args, 16);
+    unsigned long copy = (unsigned long)written;
+    int truncated = 0;
+    if (copy >= count) {
+        copy = count - 1;
+        truncated = 1;
+    }
+    for (unsigned long i = 0; i < copy; ++i) buffer[i] = scratch[i];
+    buffer[copy] = 0;
+    return truncated ? -1 : written;
+}
 static W32_API int w32_crt_o___stdio_common_vsnprintf_s(
     w32_u64 options, char* buffer, unsigned long size,
     unsigned long count, const char* format, void* locale,
