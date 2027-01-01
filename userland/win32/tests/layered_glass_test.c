@@ -9,6 +9,13 @@
 // (the blurred backdrop must follow), raises the layered
 // window's alpha and moves the lens through
 // UpdateLayeredWindowIndirect for a second screenshot.
+// A timer then walks the dynamic-composition phases, one per
+// tick, so the harness can screenshot each: (1) only the
+// backdrop moves and recolours (sunset), (2) only the glass
+// window moves/resizes, (3) the glass window minimises while
+// the layered alpha rises and the lens moves, (4) the glass
+// window restores. The blurred backdrop must follow every
+// step with no stale image left behind.
 // Exit code 0 = PASS (API checks), 2 = closed before passing.
 #include "test_ext.h"
 
@@ -23,6 +30,8 @@
 #define DWM_BB_ENABLE 0x00000001L
 #define SWP_NOZORDER 0x0004
 #define SWP_NOACTIVATE 0x0010
+#define SW_MINIMIZE 6
+#define SW_RESTORE 9
 
 typedef struct { LONG cx; LONG cy; } SIZE;
 typedef struct {
@@ -98,6 +107,7 @@ static HWND g_glass2;
 static HWND g_layered;
 static int g_failures;
 static int g_phase;
+static int g_backdrop_sunset;
 
 static void fill(HDC hdc, int x, int y, int w, int h, unsigned long color) {
     RECT rc = {x, y, x + w, y + h};
@@ -115,9 +125,15 @@ static LRESULT CALLBACK BackdropProc(HWND hwnd, UINT msg, WPARAM wp,
         // Real window content for the glass to blur, not a
         // fixed test pattern.
         for (int y = 0; y < 250; ++y) {
-            int r = 70 + y * 90 / 250;
-            int g = 140 + y * 70 / 250;
-            int b = 225 - y * 30 / 250;
+            // Phase 1 recolours the backdrop (sunset): the glass
+            // above must pick the new colours up, proving the
+            // backdrop is re-acquired, not cached.
+            int r = g_backdrop_sunset ? 200 + y * 55 / 250
+                                      : 70 + y * 90 / 250;
+            int g = g_backdrop_sunset ? 90 + y * 60 / 250
+                                      : 140 + y * 70 / 250;
+            int b = g_backdrop_sunset ? 70 + y * 40 / 250
+                                      : 225 - y * 30 / 250;
             fill(hdc, 0, y, 640, 1, RGB(r, g, b));
         }
         for (int y = 0; y < 90; ++y) { // sun disc
@@ -147,7 +163,9 @@ static LRESULT CALLBACK BackdropProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(255, 255, 255));
-        const char* label = "Pictures - landscape.jpg";
+        const char* label = g_backdrop_sunset
+                                ? "Pictures - sunset.jpg"
+                                : "Pictures - landscape.jpg";
         TextOutA(hdc, 24, 24, label, test_len(label));
         EndPaint(hwnd, &ps);
         return 0;
@@ -173,8 +191,9 @@ static LRESULT CALLBACK GlassProc(HWND hwnd, UINT msg, WPARAM wp,
         fill(hdc, 182, 176, 150, 90, RGB(150, 200, 150));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(10, 40, 90));
-        const char* label = g_phase ? "Aero Glass - moved"
-                                    : "Aero Glass";
+        const char* label = g_phase >= 4 ? "Aero Glass - restored"
+                            : g_phase >= 2 ? "Aero Glass - moved"
+                                           : "Aero Glass";
         TextOutA(hdc, 24, 24, label, test_len(label));
         const char* sub = "The landscape shows through the glass frame, blurred.";
         TextOutA(hdc, 24, 52, sub, test_len(sub));
@@ -189,27 +208,53 @@ static LRESULT CALLBACK GlassProc(HWND hwnd, UINT msg, WPARAM wp,
         return 0;
     }
     if (msg == WM_TIMER) {
-        KillTimer(hwnd, 1);
-        g_phase = 1;
-        if (!SetWindowPos(hwnd, NULL, 280, 190, 500, 320,
-                          SWP_NOZORDER | SWP_NOACTIVATE))
-            ++g_failures;
-        if (!SetLayeredWindowAttributes(g_glass2, 0, 180, LWA_ALPHA))
-            ++g_failures;
-        // Move and repaint the backdrop itself: the glass above
-        // must re-acquire the new background, not keep the old
-        // blurred image (no ghosting after background change).
-        if (!SetWindowPos(g_backdrop, NULL, 90, 70, 640, 440,
-                          SWP_NOZORDER | SWP_NOACTIVATE))
-            ++g_failures;
-        InvalidateRect(g_backdrop, NULL, TRUE);
-        // Move the layered popup through the indirect API.
-        POINT dst = {540, 330};
-        UPDATELAYEREDWINDOWINFO info = {0};
-        info.cbSize = sizeof(info);
-        info.pptDst = &dst;
-        if (!UpdateLayeredWindowIndirect(g_layered, &info))
-            ++g_failures;
+        ++g_phase;
+        if (g_phase == 1) {
+            // Only the backdrop moves and recolours; the glass
+            // windows stay put and must re-acquire the new
+            // background (no stale blurred image).
+            g_backdrop_sunset = 1;
+            if (!SetWindowPos(g_backdrop, NULL, 90, 70, 640, 440,
+                              SWP_NOZORDER | SWP_NOACTIVATE))
+                ++g_failures;
+            InvalidateRect(g_backdrop, NULL, TRUE);
+        } else if (g_phase == 2) {
+            // Only the glass window moves/resizes; its frame
+            // blur must sample the backdrop at the new rect.
+            if (!SetWindowPos(hwnd, NULL, 280, 190, 500, 320,
+                              SWP_NOZORDER | SWP_NOACTIVATE))
+                ++g_failures;
+            InvalidateRect(hwnd, NULL, TRUE);
+        } else if (g_phase == 3) {
+            // Minimise the glass window: the windows below must
+            // show through where it was, with no ghost frame.
+            // Meanwhile the layered alpha rises and the lens
+            // moves through the indirect API.
+            if (!SetLayeredWindowAttributes(g_glass2, 0, 180,
+                                            LWA_ALPHA))
+                ++g_failures;
+            POINT dst = {110, 380};
+            UPDATELAYEREDWINDOWINFO info = {0};
+            info.cbSize = sizeof(info);
+            info.pptDst = &dst;
+            if (!UpdateLayeredWindowIndirect(g_layered, &info))
+                ++g_failures;
+            ShowWindow(hwnd, SW_MINIMIZE);
+        } else if (g_phase == 4) {
+            // Restore: the glass window must repaint over the
+            // current backdrop, not resurrect its old pixels.
+            KillTimer(hwnd, 1);
+            ShowWindow(hwnd, SW_RESTORE);
+            // Restoring activates the glass window, which would
+            // bury the layered window under its client area;
+            // slide the layered window out so both glass
+            // windows are visible overlapping again.
+            if (!SetWindowPos(g_glass2, NULL, 430, 300, 340, 230,
+                              SWP_NOACTIVATE)) // HWND_TOP: front
+                ++g_failures;
+            InvalidateRect(hwnd, NULL, TRUE);
+            InvalidateRect(g_backdrop, NULL, TRUE);
+        }
         UpdateWindow(hwnd);
         return 0;
     }
@@ -349,6 +394,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     UpdateWindow(g_backdrop);
     UpdateWindow(g_glass);
     UpdateWindow(g_glass2);
-    SetTimer(g_glass, 1, 3500, NULL);
+    SetTimer(g_glass, 1, 6000, NULL);
     return test_message_loop();
 }

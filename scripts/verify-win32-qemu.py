@@ -115,10 +115,19 @@ PLANS = {
     # resizes the glass window and the layered popup.
     # Click the sliver of the Win32 client window left of the
     # terminal to raise it, then capture before/after the timer.
+    # Dynamic composition phases, one timer tick (6 s guest)
+    # apart; the click before the minimised shot re-raises the
+    # Win32 client window from the desktop taskbar: backdrop move+recolour,
+    # glass move/resize, minimise, restore. Click the sliver of
+    # the Win32 client window left of the terminal before each
+    # shot to keep it raised.
     "layered_glass_test": [("wait", 5.0), ("click", 260, 620),
                            ("wait", 2.0), ("shot", "glass"),
-                           ("wait", 8.0), ("click", 260, 620),
-                           ("wait", 1.0), ("shot", "moved")],
+                           ("wait", 6.5), ("shot", "backdrop-moved"),
+                           ("wait", 6.5), ("shot", "glass-moved"),
+                           ("wait", 5.5), ("click", 450, 750),
+                           ("wait", 1.0), ("shot", "minimized"),
+                           ("wait", 6.5), ("shot", "restored")],
     # Real Explorer shell: give the tray time to show, then
     # capture. Clicking the terminal title bar would raise the
     # terminal over the Win32 frame, so do not click at all.
