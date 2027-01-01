@@ -660,7 +660,14 @@ static W32_API int w32_GetTextExtentPoint32W(
     for (int i = 0; i < length; ++i) wide[i] = text[i];
     wide[length] = 0;
     w32_copy_wstr(buf, (int)sizeof(buf), wide);
-    return w32_GetTextExtentPoint32A(hdc, buf, -1, size);
+    int ok = w32_GetTextExtentPoint32A(hdc, buf, -1, size);
+    { static int n; if (n++ < 40) {
+        print("win32 trace: GetTextExtent text=");
+        print(buf);
+        print(" cx="); print_uint((unsigned int)size->cx);
+        print(" cy="); print_uint((unsigned int)size->cy);
+        print("\n"); } }
+    return ok;
 }
 static W32_API int w32_Rectangle(void* hdc, int left, int top, int right,
                                  int bottom) {
@@ -1055,7 +1062,8 @@ static W32_API int w32_StretchDIBits(void* hdc, int dx, int dy, int dw,
                                      const void* bits,
                                      const struct W32BitmapInfoHeader* info,
                                      w32_u32 usage, w32_u32 rop) {
-    (void)sx; (void)sy; (void)usage; (void)rop;
+    (void)sx; (void)sy; (void)usage;
+    W32_PAINT_TRACE("StretchDIBits", dx, dy, dw, dh, rop);
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc || !bits || !info) return 0;
     struct W32Canvas c;

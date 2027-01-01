@@ -101,6 +101,7 @@ PLANS = {
     "notepad_api_test": [("wait", 2.0)],  # self-driving checks
     "explorer_cc_test": [("wait", 2.0)],  # self-driving checks
     "winui_activation_test": [("wait", 2.0)],
+    "composition_test": [("wait", 2.0)],
     "shell_view_test": [("wait", 2.0)],
     "explorer_stop_test": [("wait", 2.0)],
     "coop_thread_test": [("wait", 2.0)],

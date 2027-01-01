@@ -1136,6 +1136,7 @@ static W32_API int w32_GetIconInfo(void* handle,
 }
 static W32_API void* w32_CreateIconIndirect(
     const struct W32IconInfo* info) {
+    W32_PAINT_TRACE("CreateIconIndirect", 0, 0, 0, 0, 0);
     if (!info) {
         w32_last_error = 87;
         return (void*)0;
@@ -1205,6 +1206,7 @@ static W32_API int w32_DrawIconEx(void* hdc, int x, int y, void* handle,
                                   int w, int h, w32_u32 step,
                                   void* flicker_brush, w32_u32 flags) {
     (void)step; (void)flicker_brush;
+    W32_PAINT_TRACE("DrawIconEx", x, y, w, h, flags);
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc) return 0;
     int stock_id;
