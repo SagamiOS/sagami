@@ -97,11 +97,15 @@ nothing instead of wrapping. Each layer supports:
 Optimisations: fully transparent layers and pixels are
 skipped, opaque pixels take a direct-store path, and a
 same-format opaque X-format layer copies whole rows.
-`CompositeStats` counts blended / copied / skipped pixels so
-the fast paths are observable in tests. There is **no
-occlusion culling**: layers under an opaque layer are still
-drawn. That costs time, never correctness, and is the main
-known performance limitation.
+Occlusion culling skips pixels under a structurally opaque
+layer above (X format, or pixel alpha ignored, at constant
+alpha 255 with no colour key), since that layer overwrites
+them opaquely later in the same pass. `CompositeStats`
+counts blended / copied / skipped / occluded pixels so the
+fast paths are observable in tests. The host test also
+benchmarks a 1024x768 backdrop plus a blurred glass panel
+and a 50% layered panel and prints the host milliseconds
+per frame; that is a host number, not a guest frame rate.
 
 ## Dirty regions
 

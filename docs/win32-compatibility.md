@@ -118,8 +118,11 @@ shell. The caption can be dragged to move the window.
   fake success.
 
 - **Layered windows and Aero Glass** (`win32_compositor.h`):
-  `WS_EX_LAYERED` windows composite through a per-window
-  offscreen surface. `SetLayeredWindowAttributes` /
+  `WS_EX_LAYERED` and captioned windows composite through an
+  independent, window-sized offscreen surface owned by each
+  window (allocated on first composite, grown on resize,
+  recycled through a free list on destroy, so create/destroy
+  churn does not grow the heap). `SetLayeredWindowAttributes` /
   `GetLayeredWindowAttributes` apply constant alpha and colour
   key for real; `UpdateLayeredWindow` /
   `UpdateLayeredWindowIndirect` take a premultiplied BGRA
@@ -151,6 +154,20 @@ shell. The caption can be dragged to move the window.
   the submitted frame with its alpha intact (transparent areas
   show the wallpaper, not a black rectangle) and scales it
   bilinearly in premultiplied space.
+  Glass colours are measured from a Windows 7 Calculator
+  reference: a near-white pale blue-grey caption, a greyer
+  side-frame band with a light outer edge, pale desaturated
+  caption buttons and a close button that is pale at the top
+  and saturated red through its lower half. Rounded corners
+  are anti-aliased with 4x supersampled coverage. Blend and
+  blur skip pixels under an opaque client area above them
+  (occlusion clipping; glass frame strips are never treated
+  as opaque cover, so backdrop blur still samples the real
+  windows below). Composition cost is measured: the runtime
+  logs average/maximum composite milliseconds, live surface
+  count and blended/occluded pixel counts every 60 frames,
+  and `make test-host-compositor` benchmarks the kernel-side
+  model of the same scene on the host.
   Composition is CPU software rendering; no GPU is
   initialised, and the desktop does not yet do partial
   presents, so dirty regions are tracked but the whole frame
