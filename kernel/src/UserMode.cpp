@@ -2,6 +2,6 @@
 
 namespace sagami::kernel {
 
-// Implemented in arch/x86/user_mode.S.
+// Implemented in arch/x86_64/user_mode.S.
 
 } // namespace sagami::kernel

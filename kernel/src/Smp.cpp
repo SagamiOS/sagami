@@ -7,7 +7,7 @@
 
 #include <stddef.h>
 
-// Trampoline blob and stubs from kernel/arch/x86/ap_trampoline.S.
+// Trampoline blob and stubs from kernel/arch/x86_64/ap_trampoline.S.
 extern "C" uint8_t ap_trampoline_start[];
 extern "C" uint8_t ap_trampoline_end[];
 extern "C" uint8_t ap_trampoline_address[]; // absolute symbol: its

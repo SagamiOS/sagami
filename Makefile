@@ -109,13 +109,13 @@ CXXFLAGS += -DSAGAMI_INTEL_GPU_MMIO_PROBE=1
 endif
 
 KERNEL_ASM_SOURCES := \
-	kernel/arch/x86/boot.S \
-	kernel/arch/x86/ap_trampoline.S \
-	kernel/arch/x86/gdt_load.S \
-	kernel/arch/x86/interrupts.S \
-	kernel/arch/x86/syscall.S \
-	kernel/arch/x86/user_mode.S \
-	kernel/arch/x86/user_test.S
+	kernel/arch/x86_64/boot.S \
+	kernel/arch/x86_64/ap_trampoline.S \
+	kernel/arch/x86_64/gdt_load.S \
+	kernel/arch/x86_64/interrupts.S \
+	kernel/arch/x86_64/syscall.S \
+	kernel/arch/x86_64/user_mode.S \
+	kernel/arch/x86_64/user_test.S
 
 KERNEL_CXX_SOURCES := \
 	kernel/src/Acpi.cpp \
@@ -233,7 +233,7 @@ OBJS := \
 	$(GENERATED_FONT_OBJ) \
 	$(INIT_ELF_OBJ)
 
-vpath %.S kernel/arch/x86
+vpath %.S kernel/arch/x86_64
 vpath %.cpp kernel/src kernel/modules kernel/drivers/Input kernel/drivers/Network kernel/drivers/Storage kernel/drivers/Video kernel/drivers/Usb kernel/drivers/Audio kernel/SagamiCompositor/compositor kernel/SagamiCompositor/surface kernel/SagamiCompositor/blending kernel/SagamiCompositor/blur kernel/SagamiCompositor/shadow kernel/SagamiCompositor/backend
 
 .PHONY: all iso run-qemu run-qemu-uefi test-qemu test-host-gpu test-host-compositor clean
