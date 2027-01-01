@@ -1348,6 +1348,22 @@ static W32_API unsigned short* w32_CharNextW(const unsigned short* text) {
         return (unsigned short*)(text + 2);
     return (unsigned short*)(text + 1);
 }
+static W32_API unsigned short* w32_CharPrevW(
+    const unsigned short* start, const unsigned short* current) {
+    if (!start || !current || current <= start)
+        return (unsigned short*)start;
+    // Step back over a surrogate pair as one character.
+    if (current - start >= 2 && current[-2] >= 0xD800 &&
+        current[-2] <= 0xDBFF && current[-1] >= 0xDC00 &&
+        current[-1] <= 0xDFFF)
+        return (unsigned short*)(current - 2);
+    return (unsigned short*)(current - 1);
+}
+static W32_API char* w32_CharPrevA(const char* start,
+                                   const char* current) {
+    if (!start || !current || current <= start) return (char*)start;
+    return (char*)(current - 1);
+}
 static W32_API unsigned short* w32_CharUpperW(unsigned short* text) {
     if (!text) return text;
     if ((unsigned long)text < 0x10000) {

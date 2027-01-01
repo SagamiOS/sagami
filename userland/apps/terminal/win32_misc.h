@@ -1390,13 +1390,13 @@ int w32_format_into(char* dst, int cap, const char* fmt,
             ++i;
         }
         char conv = fmt[i];
-        char tmp[80];
+        char tmp[512];
         int tlen = 0;
         unsigned long value = argi < arg_count ? args[argi] : 0;
         if (conv == 's') {
             const char* s = (const char*)value;
             if (!s) s = "(null)";
-            while (s[tlen] && tlen < 78 &&
+            while (s[tlen] && tlen < 510 &&
                    (precision < 0 || tlen < precision)) {
                 tmp[tlen] = s[tlen];
                 ++tlen;
@@ -1650,10 +1650,110 @@ __attribute__((used)) int w32_wsprintfw_impl(unsigned short* dst,
     char narrow_out[1024];
     // The format is UTF-8 between the conversions, so Japanese
     // text survives instead of becoming one '?' per code unit.
-    // (%s arguments are still read as narrow strings.)
+    // In wsprintfW (and MSVC wide printf) %s/%ls take a wide
+    // string and %S/%hs a narrow one; reading %s as narrow
+    // truncated "TaskBar" to "T", which broke Explorer's theme
+    // class names ("TaskBar::TaskBar" became "T::T"). Convert
+    // wide string arguments to UTF-8 first and normalise the
+    // specifiers for the narrow formatter. '*' widths are
+    // folded into the format so argument slots stay aligned.
     w32_copy_wstr(narrow_fmt, sizeof(narrow_fmt), fmt);
-    w32_format_into(narrow_out, sizeof(narrow_out), narrow_fmt, args,
-                    arg_count);
+    static char converted[8][512];
+    unsigned long new_args[16];
+    char fixed_fmt[512];
+    int fi = 0, argi = 0, new_argc = 0, conv_used = 0;
+    for (int i = 0; narrow_fmt[i] && fi + 1 < (int)sizeof(fixed_fmt);
+         ++i) {
+        if (narrow_fmt[i] != '%') {
+            fixed_fmt[fi++] = narrow_fmt[i];
+            continue;
+        }
+        int spec_start = i;
+        ++i;
+        if (narrow_fmt[i] == '%') {
+            fixed_fmt[fi++] = '%';
+            fixed_fmt[fi++] = '%';
+            continue;
+        }
+        // flags
+        while (narrow_fmt[i] == '0' || narrow_fmt[i] == '-' ||
+               narrow_fmt[i] == '+' || narrow_fmt[i] == ' ' ||
+               narrow_fmt[i] == '#')
+            ++i;
+        int star_width = 0, star_precision = 0;
+        if (narrow_fmt[i] == '*') { star_width = 1; ++i; }
+        while (narrow_fmt[i] >= '0' && narrow_fmt[i] <= '9') ++i;
+        if (narrow_fmt[i] == '.') {
+            ++i;
+            if (narrow_fmt[i] == '*') { star_precision = 1; ++i; }
+            while (narrow_fmt[i] >= '0' && narrow_fmt[i] <= '9') ++i;
+        }
+        int length_l = 0, length_h = 0;
+        while (narrow_fmt[i] == 'l' || narrow_fmt[i] == 'h' ||
+               narrow_fmt[i] == 'I' || narrow_fmt[i] == '6' ||
+               narrow_fmt[i] == '4' || narrow_fmt[i] == '3' ||
+               narrow_fmt[i] == '2' || narrow_fmt[i] == 'w') {
+            if (narrow_fmt[i] == 'l' || narrow_fmt[i] == 'w')
+                length_l = 1;
+            if (narrow_fmt[i] == 'h') length_h = 1;
+            ++i;
+        }
+        char conv = narrow_fmt[i];
+        if (!conv) break;
+        // Copy the spec, folding '*' values in as numbers.
+        int stars = star_width + star_precision;
+        for (int k = spec_start; k <= i && fi + 1 < (int)sizeof(fixed_fmt);
+             ++k) {
+            if (narrow_fmt[k] == '*') {
+                int v = argi < arg_count ? (int)args[argi] : 0;
+                ++argi;
+                if (v < 0) v = 0;
+                char num[12];
+                int n = 0;
+                if (v == 0) num[n++] = '0';
+                char rev[12];
+                int r = 0;
+                while (v > 0) { rev[r++] = (char)('0' + v % 10); v /= 10; }
+                while (r > 0) num[n++] = rev[--r];
+                for (int m = 0; m < n && fi + 1 < (int)sizeof(fixed_fmt);
+                     ++m)
+                    fixed_fmt[fi++] = num[m];
+            } else if (k == i && (conv == 'S' ||
+                                  (conv == 's' && length_h))) {
+                fixed_fmt[fi++] = 's'; // narrow string for formatter
+            } else if (k == i && conv == 'C') {
+                fixed_fmt[fi++] = 'c';
+            } else {
+                fixed_fmt[fi++] = narrow_fmt[k];
+            }
+        }
+        (void)stars;
+        unsigned long value = argi < arg_count ? args[argi] : 0;
+        ++argi;
+        int wide_string =
+            (conv == 's' && !length_h) || (conv == 'S' && length_l);
+        if (wide_string && value && conv_used < 8) {
+            w32_copy_wstr(converted[conv_used],
+                          sizeof(converted[conv_used]),
+                          (const unsigned short*)value);
+            value = (unsigned long)converted[conv_used++];
+        } else if ((conv == 'c' && !length_h) ||
+                   (conv == 'C' && length_l)) {
+            // Wide character: encode as UTF-8 and print as %s
+            // when it does not fit in one byte.
+            if (value > 127 && conv_used < 8) {
+                unsigned short one[2] = {(unsigned short)value, 0};
+                w32_copy_wstr(converted[conv_used],
+                              sizeof(converted[conv_used]), one);
+                value = (unsigned long)converted[conv_used++];
+                fixed_fmt[fi - 1] = 's';
+            }
+        }
+        if (new_argc < 16) new_args[new_argc++] = value;
+    }
+    fixed_fmt[fi] = '\0';
+    w32_format_into(narrow_out, sizeof(narrow_out), fixed_fmt,
+                    new_args, new_argc);
     return w32_copy_to_wstr(dst, 1024, narrow_out);
 }
 __attribute__((used)) int w32_printf_impl(const char* fmt, const unsigned long* args,

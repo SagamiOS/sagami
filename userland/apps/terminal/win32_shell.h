@@ -6480,6 +6480,17 @@ W32_SHELL_HELPER void* w32_thread_handle_new(void* proc, void* param,
     object->exit_code = exit_code;
     return handle;
 }
+// Field addresses for the cooperative thread queue
+// (win32_kernel.h), which completes the sync object when the
+// queued procedure finishes.
+W32_SHELL_HELPER int w32_thread_handle_fields(void* handle, int** done,
+                                              w32_u32** exit_code) {
+    struct W32SyncObject* object = w32_sync_of(handle);
+    if (!object || object->kind != W32_SYNC_THREAD) return 0;
+    if (done) *done = &object->thread_done;
+    if (exit_code) *exit_code = &object->exit_code;
+    return 1;
+}
 W32_SHELL_API void* w32_shell_CreateEventW(void* security, int manual_reset,
                                            int initial_state,
                                            const unsigned short* name) {
@@ -6598,6 +6609,17 @@ W32_SHELL_API w32_u32 w32_shell_WaitForSingleObject(void* handle,
         return 0;
     }
     if (milliseconds == 0) return 258;
+    // Waiting is a blocking point: run queued thread procedures
+    // (including the one being waited on) like parallel threads
+    // would progress on Windows.
+    if (object->kind == W32_SYNC_THREAD)
+        w32_coop_pump_handle(handle);
+    else
+        w32_coop_pump();
+    if (w32_sync_is_signaled(object)) {
+        w32_sync_consume(object);
+        return 0;
+    }
     // Nothing else can signal it in a single-thread runtime; sleep
     // the requested time (capped like the existing wait) and time
     // out. INFINITE waits would hang forever, so they time out
@@ -6657,6 +6679,7 @@ W32_SHELL_API w32_u32 w32_WaitForMultipleObjects(w32_u32 count,
             }
         }
         if (milliseconds == 0) return 258;
+        w32_coop_pump(); // blocking point, see WaitForSingleObject
         w32_Sleep(milliseconds == 0xFFFFFFFFu || milliseconds > 5000
                       ? 5000
                       : milliseconds);
@@ -7595,6 +7618,35 @@ W32_SHELL_API int w32_RegisterShellHookWindow(void* hwnd) {
     }
     w32_last_error = 8;
     return 0;
+}
+// shell32 ordinal forms (published lists): #181 RegisterShellHook
+// (the pre-RegisterShellHookWindow name), #89
+// SHCloneSpecialIDList, #60 ExitWindowsDialog, #753
+// CheckStagingArea.
+W32_SHELL_API int w32_RegisterShellHook(void* hwnd, w32_u32 flags) {
+    (void)flags;
+    return w32_RegisterShellHookWindow(hwnd);
+}
+W32_SHELL_API void* w32_SHCloneSpecialIDList(void* hwnd, int csidl,
+                                             int create) {
+    (void)create;
+    void* pidl = (void*)0;
+    if (w32_SHGetSpecialFolderLocation(hwnd, csidl, &pidl) < 0)
+        return (void*)0;
+    return pidl;
+}
+W32_SHELL_API int w32_ExitWindowsDialog(void* hwnd) {
+    // No shutdown dialog exists here; report "cancelled" (0)
+    // rather than pretending a shutdown was chosen.
+    (void)hwnd;
+    print("win32 trace: ExitWindowsDialog (no dialog, cancelled)\n");
+    return 0;
+}
+W32_SHELL_API w32_hresult w32_CheckStagingArea(void* reserved) {
+    // Staging-area (recycle staging) check: there is no staging
+    // area in this runtime, so report S_FALSE, not success.
+    (void)reserved;
+    return W32_S_FALSE;
 }
 W32_SHELL_API int w32_DeregisterShellHookWindow(void* hwnd) {
     int index = w32_index_of(hwnd);
