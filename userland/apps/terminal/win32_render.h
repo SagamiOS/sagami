@@ -369,6 +369,9 @@ static w32_u32 w32_image_size; // SizeOfImage of the running PE
 // swap-chain buffers over their windows during compositing, so a
 // repaint does not erase DirectX content.
 static void (*w32_dx_composite_hook)(void);
+// Set by the Windows.UI.Composition layer (win32_winui.h):
+// composites visual trees over their target windows.
+static void (*w32_winui_composite_hook)(void);
 static char w32_cmdline[256];
 static char w32_exe_path[128];
 
@@ -1127,14 +1130,19 @@ static w32_u32 w32_sys_color(int index) {
 // Caption button rects in frame coords: 0 min, 1 max, 2 close.
 static void w32_caption_button_rect(struct W32Window* win, int which,
                                     int* x, int* y, int* w, int* h) {
-    // Measured from a Windows 7 Aero reference window: the three
-    // caption buttons are the same width, inset from the top and
-    // right edges of the glass instead of flush with them.
-    int btn_w = 42, btn_h = 24, gap = 3;
-    *y = win->y + 9;
-    *h = btn_h;
-    *w = btn_w;
-    *x = win->x + win->w - 12 - btn_w - (2 - which) * (btn_w + gap);
+    // Measured from the supplied Windows 7 Aero references: the
+    // close button is wider than minimise/maximise (45 vs 28 px
+    // at 96 DPI), all three are 19 px tall, sit 2 px below the
+    // top glass edge and 8 px in from the right edge, with a
+    // 1 px seam between them.
+    int widths[3] = {28, 28, 45};
+    int gap = 1;
+    *y = win->y + 2;
+    *h = 19;
+    *w = widths[which];
+    int right = win->x + win->w - 8;
+    for (int i = 2; i > which; --i) right -= widths[i] + gap;
+    *x = right - widths[which];
 }
 
 // One row of a caption button: Aero buttons are not a plain
@@ -1213,24 +1221,24 @@ static void w32_draw_caption_button(struct W32Canvas* c, int index,
     for (int pass = 0; pass < 5; ++pass) {
         w32_u32 col = pass == 4 ? glyph : outline;
         int ox = offsets[pass][0], oy = offsets[pass][1];
-        if (which == 0) { // minimize: wide bar below centre
-            w32_fill_rect(c, cx - 7 + ox, cy + 3 + oy, 15, 3, col);
+        if (which == 0) { // minimize: bar below centre
+            w32_fill_rect(c, cx - 5 + ox, cy + 2 + oy, 10, 2, col);
         } else if (which == 1 && win->maximized) { // restore: two squares
-            w32_frame_rect(c, cx - 3 + ox, cy - 7 + oy, 10, 10, col);
-            w32_fill_rect(c, cx - 3 + ox, cy - 7 + oy, 10, 3, col);
-            w32_frame_rect(c, cx - 7 + ox, cy - 3 + oy, 10, 10, col);
-            w32_fill_rect(c, cx - 7 + ox, cy - 3 + oy, 10, 3, col);
+            w32_frame_rect(c, cx - 2 + ox, cy - 5 + oy, 8, 8, col);
+            w32_fill_rect(c, cx - 2 + ox, cy - 5 + oy, 8, 2, col);
+            w32_frame_rect(c, cx - 6 + ox, cy - 2 + oy, 8, 8, col);
+            w32_fill_rect(c, cx - 6 + ox, cy - 2 + oy, 8, 2, col);
         } else if (which == 1) { // maximize: thick square
-            w32_frame_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 13, col);
-            w32_fill_rect(c, cx - 6 + ox, cy - 6 + oy, 13, 3, col);
-            w32_fill_rect(c, cx - 6 + ox, cy + 5 + oy, 13, 2, col);
-            w32_fill_rect(c, cx - 6 + ox, cy - 6 + oy, 2, 13, col);
-            w32_fill_rect(c, cx + 5 + ox, cy - 6 + oy, 2, 13, col);
+            w32_frame_rect(c, cx - 5 + ox, cy - 5 + oy, 10, 10, col);
+            w32_fill_rect(c, cx - 5 + ox, cy - 5 + oy, 10, 2, col);
+            w32_fill_rect(c, cx - 5 + ox, cy + 4 + oy, 10, 2, col);
+            w32_fill_rect(c, cx - 5 + ox, cy - 5 + oy, 2, 10, col);
+            w32_fill_rect(c, cx + 4 + ox, cy - 5 + oy, 2, 10, col);
         } else { // close: bold X
-            w32_line(c, cx - 6 + ox, cy - 6 + oy, cx + 6 + ox,
-                     cy + 6 + oy, col, 3);
-            w32_line(c, cx + 6 + ox, cy - 6 + oy, cx - 6 + ox,
-                     cy + 6 + oy, col, 3);
+            w32_line(c, cx - 4 + ox, cy - 4 + oy, cx + 4 + ox,
+                     cy + 4 + oy, col, 2);
+            w32_line(c, cx + 4 + ox, cy - 4 + oy, cx - 4 + ox,
+                     cy + 4 + oy, col, 2);
         }
     }
 }
@@ -1331,7 +1339,7 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
     int tx = x0 + 34, ty = y0 + 12;
     // Truncate so the title never runs under the caption buttons.
     int title_len = w32_strlen(title);
-    int title_max = fw - 34 - 150;
+    int title_max = fw - 34 - 111;
     while (title_len > 0 &&
            w32_text_width_scaled(title, title_len, 15) > title_max) {
         --title_len;
