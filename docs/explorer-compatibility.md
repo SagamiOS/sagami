@@ -1595,3 +1595,97 @@ Tests (QEMU, exit code 0): new `composition_test`, plus
 Explorer run remains NO-EXIT (message-loop wait, expected)
 with the taskbar strip painting and Start click delivered;
 no start menu opens yet.
+
+## Explorer restart pass: identity, session, GDI alpha (2027-01-01)
+
+Measured baseline before this pass: the genuine Windows 10
+Explorer (10.0.19041.6456, local test copy only) reaches
+Shell_TrayWnd creation, WM_CREATE, real tray layout (Start
+48x30, search 320 wide, Task View, ReBar + MSTaskSwWClass,
+TrayNotify 102x30), paints the taskbar strip, and waits in
+MsgWait without exiting. 1,124 of 1,292 imports are
+implemented; only 8 unimplemented imports were actually
+called (NInput #2506, USER32 #2611, SndVolSSO #1, dwmapi
+#139, PolicyManager_GetPolicyInt, shlwapi-winrt-storage
+#635, SHELL32 #181 and #60). CoCreateInstance succeeded
+18 of 31 times. Progman/WorkerW and CabinetWClass were
+never created (0 occurrences in the serial log), so the
+desktop (Phase 3) and file-manager (Phase 4) windows are
+not reached yet; no fake shell window stands in for them.
+
+Fixes in this pass, each in the shared Win32 runtime:
+
+- Process identity is consistent: QueryFullProcessImageNameW
+  and Process32FirstW answer from the actual program path,
+  and the QEMU harness launches a program under its real
+  install name (Explorer as C:\Windows\explorer.exe).
+- Version answers are consistent (GetVersion, GetVersionEx,
+  RtlGetVersion, RtlVerifyVersionInfo, registry) and
+  VerifyVersionInfoW / RtlVerifyVersionInfo now compare for
+  real instead of always returning TRUE. The reported
+  release stays Windows 7 SP1 (6.1.7601): measured by
+  bisection, reporting Windows 10, or answering IsOS true
+  for Windows 8/8.1/10, makes the genuine Explorer exit
+  with code 1 during startup (right after the
+  ExplorerStartupTraceRecorded registry read, before
+  ExplorerIsShellMutex) instead of building the tray. The
+  modern-shell gate behind that exit is not understood yet.
+  Seeding the Winlogon Shell value also did not change the
+  exit, so it is deliberately not seeded.
+- Session/window-station/desktop APIs answer for the one
+  interactive session: GetProcessWindowStation (WinSta0),
+  GetThreadDesktop / OpenInputDesktop / OpenDesktopW /
+  CreateDesktopW (Default only; other names fail honestly),
+  SwitchDesktop, CloseDesktop / CloseWindowStation,
+  GetUserObjectInformationW (UOI_NAME/TYPE/IO),
+  EnumDesktopsW, EnumWindowStationsW,
+  WTSGetActiveConsoleSessionId = 1.
+- Deferred work runs while waiting: the MsgWait loop pumps
+  thread-pool timers and deferred callbacks;
+  CreateTimerQueueTimer / ChangeTimerQueueTimer /
+  DeleteTimerQueueTimer are really scheduled, QueueUserAPC
+  is queued, and alertable SleepEx delivers APCs with
+  WAIT_IO_COMPLETION.
+- SystemParametersInfoA delegates to the W implementation
+  (it previously returned success without writing anything);
+  SPI_GETDESKWALLPAPER / SPI_SETDESKWALLPAPER,
+  SPI_GETICONMETRICS and SPI_GETICONTITLELOGFONT are
+  answered.
+- GDI transfers honour alpha and ROPs: AlphaBlend no longer
+  double-multiplies premultiplied pixels; BitBlt/StretchBlt
+  implement SRCCOPY/SRCAND/SRCPAINT/SRCINVERT/NOTSRCCOPY/
+  NOTSRCERASE/SRCERASE/DSTINVERT/BLACKNESS/WHITENESS/
+  MERGECOPY/MERGEPAINT, and a fully transparent black
+  source pixel (untouched composition/cache surface) no
+  longer paints opaque black over the taskbar background;
+  TransparentBlt and MaskBlt are implemented;
+  StretchDIBits honours source offset, ROP, 8bpp palette
+  and premultiplied 32bpp alpha (ignoring it painted the
+  Start button and tray areas solid black);
+  BeginBufferedPaint keeps BP_PAINTPARAMS flags/blend,
+  BPPF_ERASE starts transparent, and EndBufferedPaint
+  alpha-composites when a blend is specified.
+
+Verification (QEMU): `make -j4` with no warnings; all 46
+Win32 test PEs build; shell_identity_test (new: identity,
+version comparison, session/station/desktop names,
+SPI A/W agreement, timer-queue/APC delivery in MsgWait,
+AlphaBlend midpoint, SRCAND/SRCPAINT, TransparentBlt,
+BufferedPaint transparency), tray_window_test,
+band_site_test, composition_test and notepad_api_test
+PASS with exit code 0; the genuine Notepad paints its
+window; the genuine Explorer again reaches the taskbar
+strip and waits in MsgWait, with the Start area no longer
+solid black in the captured frame.
+
+Still not reached, stated plainly: Start glyph transfer to
+screen, clock text and task-list contents
+(TrayClockWClass / MSTaskListWClass stay width 0 by
+Explorer's own layout here), start menu (a separate
+process on Windows 10, outside the current one-PE model),
+Progman/WorkerW desktop, CabinetWClass file manager,
+folder listing/navigation/selection. Phase 1 (startup,
+imports, COM) and the visible part of Phase 2 (tray strip,
+Start/search/Task View geometry, click delivery) are
+measured; Phases 3 and 4 remain blocked on the desktop
+creation gate, which is the next stopping cause to trace.
