@@ -1774,3 +1774,51 @@ Explorer itself in the observed run, and the desktop
 (Progman/WorkerW) and file-manager window (CabinetWClass)
 are never created. The start menu remains a separate
 process on Windows 10, outside the current one-PE model.
+
+## Tray clock and task list sizing (2027-01-01)
+
+The tray clock width was 0 because its sample-string
+measurement ran during taskbar creation, before any frame
+surface existed, and DrawText with DT_CALCRECT failed when
+the DC had no canvas. DT_CALCRECT is now pure measurement
+and works without a surface. With that, Explorer measures
+its samples (11:00/23:00, 1990/09/22, the seven weekday
+names), sizes TrayClockWClass to 52x30, and paints the
+system time (observed "15:30" in the QEMU framebuffer).
+The date and weekday are measured but not drawn at the
+current 30px client height; the strip is still sized
+1024x32 by Explorer, so the two-line time+date layout is
+not reached yet.
+
+Supporting fixes measured in the same runs: weekday names
+in GetDateFormat are computed from the civil date (Explorer
+probes 1987/1/1..7 with wDayOfWeek=0), GetLocalTime reports
+the real day of week, GetLocaleInfo constants match the
+documented LOCALE_* values and unknown types fail instead
+of returning empty success, child windows receive
+WM_SIZE/WM_MOVE at creation, MoveWindow sends
+WM_WINDOWPOSCHANGING/CHANGED, DeferWindowPos holds 128
+entries, the theme pool holds 128 themes, unregistered
+theme APIs (GetThemeBitmap and friends) now fail honestly
+instead of returning S_OK with untouched outputs,
+TMT_COMPOSITED/TMT_BGTYPE values are corrected, light
+taskbar theme text is dark, alpha-0-with-colour GDI pixels
+paint opaque (reserved byte) while all-zero pixels stay
+transparent, SaveDC/RestoreDC snapshot the full DC state,
+DeleteDC frees the DC-owned default bitmap (every buffered
+paint leaked one GDI pool slot; the 128-slot pool was
+exhausted within seconds), and the GDI/DC pools are larger.
+
+MSTaskListWClass now receives its parent size (452x30
+observed) after the band layout settles, but no task
+buttons are created yet: there are no pinned items and no
+running-window notifications in this environment, so the
+task list area paints empty. The Start glyph is still not
+visible in the captured frame: Explorer renders the pearl
+into a 16x16 DIB (nonzero pixels confirmed) and copies it
+for hover/pressed, but no AlphaBlend or direct
+DrawThemeBackground into the buffered paint DC is observed
+for the rest state, and the image it StretchDIBits is all
+zero. Start clicks are delivered; the start menu remains
+a separate process. Desktop (Progman/WorkerW) and file
+manager (CabinetWClass) are still not created.
