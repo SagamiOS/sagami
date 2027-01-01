@@ -33,7 +33,10 @@ uintptr_t sysExit(SyscallRegisters& registers) {
     return 0;
 }
 
-constexpr uint32_t kMaxIoLength = 4096;
+// 16 KiB: streaming a megabyte theme file in 4 KiB reads made
+// every chunk re-walk the FAT chain; larger reads plus the
+// FAT sector cache keep that load interactive.
+constexpr uint32_t kMaxIoLength = 16384;
 // Single CPU and syscalls run with interrupts masked, so one shared
 // bounce buffer is enough for user/kernel copies.
 char g_io_buffer[kMaxIoLength];

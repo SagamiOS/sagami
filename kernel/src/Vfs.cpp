@@ -357,6 +357,77 @@ File* openWadFile() {
     return nullptr;
 }
 
+// /disk files are streamed from the FAT32 volume at their
+// current offset instead of being copied into a fixed 2 KiB
+// slot, so large files (theme files, executables) read whole.
+struct DiskFileSlot {
+    File file;
+    char path[128] {};
+    uint32_t size = 0;
+    uint32_t offset = 0;
+    bool used = false;
+};
+constexpr uint32_t kMaxDiskFileSlots = 4;
+DiskFileSlot g_disk_files[kMaxDiskFileSlots];
+
+int32_t diskFileRead(File& file, char* buffer, uint32_t length) {
+    auto* slot = static_cast<DiskFileSlot*>(file.private_data);
+    if (slot == nullptr || buffer == nullptr) return -14;
+    uint32_t count = 0;
+    if (!fat32ReadFileAt(slot->path, slot->offset, buffer, length,
+                         count)) {
+        return -5; // EIO
+    }
+    slot->offset += count;
+    return static_cast<int32_t>(count);
+}
+int32_t diskFileClose(File& file) {
+    auto* slot = static_cast<DiskFileSlot*>(file.private_data);
+    if (slot != nullptr) {
+        slot->used = false;
+        slot->offset = 0;
+        slot->size = 0;
+        slot->path[0] = '\0';
+    }
+    return 0;
+}
+int32_t diskFileSeek(File& file, int32_t offset, uint32_t whence) {
+    auto* slot = static_cast<DiskFileSlot*>(file.private_data);
+    if (slot == nullptr) return -14;
+    int64_t base = whence == 1 ? slot->offset
+                   : whence == 2 ? slot->size
+                                 : 0;
+    if (whence > 2) return -22;
+    const int64_t target = base + offset;
+    if (target < 0) return -22;
+    slot->offset = target > slot->size
+                       ? slot->size
+                       : static_cast<uint32_t>(target);
+    return static_cast<int32_t>(slot->offset);
+}
+const FileOps g_disk_file_ops {
+    .read = diskFileRead,
+    .close = diskFileClose,
+    .seek = diskFileSeek,
+};
+
+File* openDiskFile(const char* subpath, uint32_t size) {
+    for (uint32_t i = 0; i < kMaxDiskFileSlots; ++i) {
+        if (!g_disk_files[i].used) {
+            g_disk_files[i] = {};
+            g_disk_files[i].used = true;
+            g_disk_files[i].size = size;
+            copyString(g_disk_files[i].path,
+                       sizeof(g_disk_files[i].path), subpath);
+            g_disk_files[i].file.ops = &g_disk_file_ops;
+            g_disk_files[i].file.private_data = &g_disk_files[i];
+            g_disk_files[i].file.close_on_close = true;
+            return &g_disk_files[i].file;
+        }
+    }
+    return nullptr;
+}
+
 VirtualFileSlot* allocateVirtualFileSlot() {
     for (uint32_t i = 0; i < kMaxVirtualFileSlots; ++i) {
         if (!g_virtual_files[i].used) {
@@ -705,17 +776,7 @@ File* vfsOpen(const char* path, uint32_t flags) {
             return nullptr;
         }
 
-        VirtualFileSlot* slot = allocateVirtualFileSlot();
-        if (slot == nullptr) {
-            return nullptr;
-        }
-
-        if (!fat32ReadFile(subpath, slot->content, sizeof(slot->content) - 1, slot->length)) {
-            slot->used = false;
-            return nullptr;
-        }
-        slot->content[slot->length] = '\0';
-        return &slot->file;
+        return openDiskFile(subpath, size);
     }
 
     return nullptr;
