@@ -1328,16 +1328,22 @@ static W32_API void* w32_SetClipboardData(w32_u32 format, void* data) {
     return (void*)0;
 }
 static W32_API w32_u32 w32_GetDoubleClickTime(void) { return 500; }
+static W32_API int w32_SystemParametersInfoW(w32_u32 action, w32_u32 param,
+                                     void* value, w32_u32 ini);
 static W32_API int w32_SystemParametersInfoA(w32_u32 action, w32_u32 param,
                                              void* value, w32_u32 ini) {
-    (void)param; (void)ini;
-    if (!value) return 1;
-    if (action == 0x0030) { // SPI_GETWORKAREA
-        struct W32Rect* rect = (struct W32Rect*)value;
-        w32_appbar_work_area(&rect->left, &rect->top, &rect->right,
-                             &rect->bottom);
+    // Same answers as the W form. The old A form returned success
+    // without writing anything for most actions, leaving callers
+    // reading uninitialised buffers.
+    if (action == 0x0073) { // SPI_GETDESKWALLPAPER (ANSI string)
+        if (!value || param == 0) {
+            w32_last_error = 87;
+            return 0;
+        }
+        ((char*)value)[0] = '\0'; // no wallpaper file; see W form
+        return 1;
     }
-    return 1;
+    return w32_SystemParametersInfoW(action, param, value, ini);
 }
 
 // ---- wsprintf / CRT ---------------------------------------------------

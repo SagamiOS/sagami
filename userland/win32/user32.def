@@ -304,3 +304,7 @@ EnumPropsExW
 SendMessageTimeoutW
 GetWindowCompositionAttribute
 GetTouchInputInfo
+GetProcessWindowStation
+GetThreadDesktop
+GetUserObjectInformationW
+SystemParametersInfoW

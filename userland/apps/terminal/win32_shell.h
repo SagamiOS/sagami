@@ -5409,16 +5409,25 @@ W32_SHELL_HELPER void w32_reg_seed(void) {
     w32_reg_new_key(-1, "HKEY_USERS");
     w32_reg_new_key(-1, "HKEY_CURRENT_CONFIG");
     (void)hkcr;
-    // Consistent with kernel32 GetVersion: Windows 7 SP1, 6.1.7601.
+    // Consistent with kernel32 GetVersion: Windows 7 SP1,
+    // 6.1.7601 (see GetVersion for the measured reason).
     int version = w32_reg_ensure_path(
         hklm, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     if (version >= 0) {
         w32_reg_seed_sz(version, "ProductName", "Windows 7 Professional");
         w32_reg_seed_sz(version, "CurrentVersion", "6.1");
         w32_reg_seed_sz(version, "CurrentBuild", "7601");
+        w32_reg_seed_sz(version, "CurrentBuildNumber", "7601");
+        w32_reg_seed_sz(version, "EditionID", "Professional");
         w32_reg_seed_sz(version, "SystemRoot", "C:\\Windows");
         w32_reg_seed_sz(version, "RegisteredOwner", "user");
     }
+    // Winlogon is deliberately not seeded: measured with the
+    // genuine Windows 10 Explorer, creating the Winlogon key
+    // makes it read the Shell value and exit with code 1
+    // (missing or seeded, full path or bare name), while
+    // without the key it proceeds as the shell and builds the
+    // tray. The gate behind that is not understood yet.
     int shell_folders = w32_reg_ensure_path(
         hkcu,
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"

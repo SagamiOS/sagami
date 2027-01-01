@@ -373,6 +373,8 @@ static W32_API int w32_SendNotifyMessageW(void* hwnd, w32_u32 message,
                                           w32_u64 wparam, w32_i64 lparam) {
     return w32_SendNotifyMessageA(hwnd, message, wparam, lparam);
 }
+static void w32_tp_timers_pump(void); // win32_notepad.h
+static void w32_deferred_pump(void);  // win32_explorer_kernel2.h
 static W32_API w32_u32 w32_MsgWaitForMultipleObjects(
     w32_u32 count, void** handles, int wait_all, w32_u32 timeout,
     w32_u32 wake_mask) {
@@ -384,6 +386,12 @@ static W32_API w32_u32 w32_MsgWaitForMultipleObjects(
                         ? -1
                         : w32_now_ms() + (long)timeout;
     for (;;) {
+        // Deferred initialisation (threadpool timers, timer-queue
+        // timers, APCs) must fire while the shell waits here, or
+        // work scheduled for "later" never runs: the message loop
+        // is exactly where a shell spends its life.
+        w32_tp_timers_pump();
+        w32_deferred_pump();
         // Input first, like QS_* wakeups.
         w32_poll_input();
         if (w32_queue_head != w32_queue_tail)

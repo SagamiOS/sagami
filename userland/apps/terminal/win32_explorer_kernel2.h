@@ -278,14 +278,84 @@ static W32_API int w32_CheckElevationEnabled(int* enabled) {
     if (enabled) *enabled = 0; // UAC not present
     return 0;
 }
-static W32_API int w32_VerifyVersionInfoW(void* info, w32_u32 type_mask,
+struct W32OsVersionInfoExW {
+    w32_u32 size, major, minor, build, platform;
+    unsigned short csd[128];
+    unsigned short sp_major, sp_minor;
+    w32_u32 suite_mask;
+    unsigned char product_type, reserved;
+};
+static int w32_verify_field(w32_u32 actual, w32_u32 wanted,
+                            int condition) {
+    switch (condition) {
+    case 1: return actual == wanted;
+    case 2: return actual > wanted;
+    case 3: return actual >= wanted;
+    case 4: return actual < wanted;
+    case 5: return actual <= wanted;
+    case 6: return (actual & wanted) == wanted;
+    case 7: return (actual & wanted) != 0;
+    default: return 1;
+    }
+}
+static W32_API int w32_VerifyVersionInfoW(void* info_ptr,
+                                          w32_u32 type_mask,
                                           w32_u64 condition) {
-    (void)info; (void)type_mask; (void)condition;
-    return 1; // runtime reports 6.1; shell checks are advisory here
+    // Real comparison against the reported 6.1.7601, the same
+    // fields RtlVerifyVersionInfo checks. The old unconditional
+    // TRUE made ">= 10" and "<= 6.1" both pass, a combination no
+    // real Windows produces.
+    const struct W32OsVersionInfoExW* info =
+        (const struct W32OsVersionInfoExW*)info_ptr;
+    if (!info) { w32_last_error = 87; return 0; }
+    struct { w32_u32 type; int shift; w32_u32 actual, wanted; }
+    fields[8] = {
+        {0x0000001, 0, 1, info->minor},
+        {0x0000002, 3, 6, info->major},
+        {0x0000004, 6, 7601, info->build},
+        {0x0000008, 9, 2, info->platform},
+        {0x0000010, 12, 0, info->sp_minor},
+        {0x0000020, 15, 1, info->sp_major},
+        {0x0000040, 18, 0x00000100, info->suite_mask},
+        {0x0000080, 21, 1, info->product_type},
+    };
+    if ((type_mask & 0x3) == 0x3 &&
+        ((condition >> 0) & 7) == 3 &&
+        ((condition >> 3) & 7) == 3) {
+        if (6 < info->major ||
+            (6 == info->major && 1 < info->minor)) {
+            w32_last_error = 1150; // ERROR_OLD_WIN_VERSION
+            return 0;
+        }
+        type_mask &= ~0x3u;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (!(type_mask & fields[i].type)) continue;
+        int cond = (int)((condition >> fields[i].shift) & 7);
+        if (!w32_verify_field(fields[i].actual, fields[i].wanted,
+                              cond)) {
+            w32_last_error = 1150;
+            return 0;
+        }
+    }
+    return 1;
 }
 static W32_API int w32_IsOS(w32_u32 os) {
-    // OS_WINDOWS (0), OS_NT (1) are true; domain/member/server false.
-    return os == 0 || os == 1;
+    // OS_WINDOWS 0, OS_NT 1, and the "or greater" family up to
+    // Windows 7 are true for 6.1; server/domain/member and the
+    // Windows 8/8.1/10 flags are false, matching GetVersion.
+    // Measured: answering the Windows 8+ flags true makes the
+    // genuine Windows 10 Explorer exit during startup.
+    // OS_WIN95ORGREATER 5, OS_WIN98ORGREATER 7, OS_WIN2000ORGREATER
+    // 11, OS_WINXPORGREATER 17, OS_WINVISTAORGREATER 22,
+    // OS_WIN7ORGREATER 26.
+    switch (os) {
+    case 0: case 1: case 5: case 7: case 11: case 17: case 22:
+    case 26:
+        return 1;
+    default:
+        return 0;
+    }
 }
 static W32_API int w32_GetProductInfo(w32_u32 major, w32_u32 minor,
                                       w32_u32 sp_major, w32_u32 sp_minor,
@@ -385,7 +455,13 @@ static W32_API int w32_Process32FirstW(void* snapshot,
     entry->parent_pid = 0;
     entry->priority = 8;
     entry->flags = 0;
-    w32_copy_to_wstr(entry->exe, 260, "explorer.exe");
+    {
+        const char* base = w32_exe_path;
+        for (int i = 0; w32_exe_path[i]; ++i)
+            if (w32_exe_path[i] == '\\') base = w32_exe_path + i + 1;
+        w32_copy_to_wstr(entry->exe, 260,
+                         base[0] ? base : "program.exe");
+    }
     return 1;
 }
 static W32_API int w32_Process32NextW(void* snapshot,
@@ -400,14 +476,146 @@ static W32_API int w32_ProcessIdToSessionId(w32_u32 pid, w32_u32* session) {
     *session = 1;
     return 1;
 }
+// ---- session / window station / desktop --------------------------
+// One interactive session (1), one window station (WinSta0), one
+// desktop (Default). These used to be unimplemented stubs
+// returning NULL, which reads as "non-interactive" to shell code
+// deciding whether to create the desktop windows.
+#define W32_HWINSTA ((void*)(unsigned long)0x57A001)
+#define W32_HDESK ((void*)(unsigned long)0xDE5001)
+static W32_API void* w32_GetProcessWindowStation(void) {
+    return W32_HWINSTA;
+}
+static W32_API int w32_SetProcessWindowStation(void* station) {
+    if (station != W32_HWINSTA) { w32_last_error = 6; return 0; }
+    return 1;
+}
+static W32_API void* w32_GetThreadDesktop(w32_u32 thread_id) {
+    (void)thread_id; // one thread, on the Default desktop
+    return W32_HDESK;
+}
+static W32_API int w32_SetThreadDesktop(void* desktop) {
+    if (desktop != W32_HDESK) { w32_last_error = 6; return 0; }
+    return 1;
+}
+static W32_API void* w32_OpenInputDesktop(w32_u32 flags, int inherit,
+                                          w32_u32 access) {
+    (void)flags; (void)inherit; (void)access;
+    return W32_HDESK;
+}
+static W32_API void* w32_OpenDesktopW(const unsigned short* name,
+                                      w32_u32 flags, int inherit,
+                                      w32_u32 access) {
+    (void)flags; (void)inherit; (void)access;
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    if (w32_streq_ci(narrow, "Default")) return W32_HDESK;
+    w32_last_error = 2; // ERROR_FILE_NOT_FOUND: no other desktops
+    return (void*)0;
+}
+static W32_API void* w32_CreateDesktopW(const unsigned short* name,
+                                        const unsigned short* device,
+                                        void* devmode, w32_u32 flags,
+                                        w32_u32 access,
+                                        void* security) {
+    (void)device; (void)devmode; (void)flags; (void)access;
+    (void)security;
+    char narrow[64];
+    w32_copy_wstr(narrow, sizeof(narrow), name);
+    if (w32_streq_ci(narrow, "Default")) return W32_HDESK;
+    w32_last_error = 120; // only the Default desktop exists here
+    return (void*)0;
+}
+static W32_API int w32_SwitchDesktop(void* desktop) {
+    if (desktop != W32_HDESK) { w32_last_error = 6; return 0; }
+    return 1; // already the input desktop
+}
+static W32_API int w32_CloseDesktop(void* desktop) {
+    if (desktop != W32_HDESK) { w32_last_error = 6; return 0; }
+    return 1;
+}
+static W32_API int w32_CloseWindowStation(void* station) {
+    if (station != W32_HWINSTA) { w32_last_error = 6; return 0; }
+    return 1;
+}
+static W32_API int w32_GetUserObjectInformationW(
+    void* object, int index, void* info, w32_u32 length,
+    w32_u32* needed) {
+    const char* name = (const char*)0;
+    if (object == W32_HWINSTA) name = "WinSta0";
+    else if (object == W32_HDESK) name = "Default";
+    if (!name) { w32_last_error = 6; return 0; }
+    if (index == 2) { // UOI_NAME
+        int chars = w32_strlen(name) + 1;
+        if (needed) *needed = (w32_u32)chars * 2;
+        if (!info || length < (w32_u32)chars * 2) {
+            w32_last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        w32_copy_to_wstr((unsigned short*)info, chars, name);
+        return 1;
+    }
+    if (index == 1) { // UOI_TYPE
+        const char* type =
+            object == W32_HWINSTA ? "WindowStation" : "Desktop";
+        int chars = w32_strlen(type) + 1;
+        if (needed) *needed = (w32_u32)chars * 2;
+        if (!info || length < (w32_u32)chars * 2) {
+            w32_last_error = 122;
+            return 0;
+        }
+        w32_copy_to_wstr((unsigned short*)info, chars, type);
+        return 1;
+    }
+    if (index == 6) { // UOI_IO: interactive
+        if (needed) *needed = 4;
+        if (!info || length < 4) {
+            w32_last_error = 122;
+            return 0;
+        }
+        *(w32_u32*)info = 1;
+        return 1;
+    }
+    w32_last_error = 87;
+    return 0;
+}
+typedef int (*W32EnumDesktopProc)(const unsigned short*, long)
+    __attribute__((ms_abi));
+static W32_API int w32_EnumDesktopsW(void* station,
+                                     W32EnumDesktopProc callback,
+                                     long param) {
+    if (station && station != W32_HWINSTA) {
+        w32_last_error = 6;
+        return 0;
+    }
+    if (!callback) { w32_last_error = 87; return 0; }
+    unsigned short name[16];
+    w32_copy_to_wstr(name, 16, "Default");
+    callback(name, param);
+    return 1;
+}
+typedef int (*W32EnumWindowStationProc)(const unsigned short*, long)
+    __attribute__((ms_abi));
+static W32_API int w32_EnumWindowStationsW(
+    W32EnumWindowStationProc callback, long param) {
+    if (!callback) { w32_last_error = 87; return 0; }
+    unsigned short name[16];
+    w32_copy_to_wstr(name, 16, "WinSta0");
+    callback(name, param);
+    return 1;
+}
+static W32_API w32_u32 w32_WTSGetActiveConsoleSessionId(void) {
+    return 1; // the one interactive session
+}
 static W32_API int w32_QueryFullProcessImageNameW(void* process,
                                                   w32_u32 flags,
                                                   unsigned short* buffer,
                                                   w32_u32* size) {
     (void)process; (void)flags;
     if (!buffer || !size) return 0;
-    int written = w32_copy_to_wstr(buffer, (int)*size,
-                                   "C:\\Windows\\explorer.exe");
+    int written = w32_copy_to_wstr(
+        buffer, (int)*size,
+        w32_exe_path[0] ? w32_exe_path : "C:\\program.exe");
     *size = (w32_u32)written;
     return 1;
 }
@@ -623,34 +831,126 @@ static W32_API int w32_UnregisterWaitEx(void* wait, void* event) {
 }
 typedef void (*W32TimerCallback)(void*, unsigned char)
     __attribute__((ms_abi));
+// Timer-queue timers and APCs, delivered from the wait pumps
+// (MsgWait / SleepEx alertable). A due>0 timer used to be
+// accepted and never fire, which silently stalls any deferred
+// initialisation scheduled through the timer queue.
+#define W32_MAX_TIMER_QUEUE 32
+struct W32TimerQueueEntry {
+    int used;
+    W32TimerCallback callback;
+    void* param;
+    long due_ms;
+    w32_u32 period_ms;
+};
+static struct W32TimerQueueEntry w32_timer_queue[W32_MAX_TIMER_QUEUE];
+#define W32_MAX_APCS 32
+typedef void (*W32ApcCallback)(unsigned long)
+    __attribute__((ms_abi));
+struct W32ApcEntry {
+    int used;
+    W32ApcCallback callback;
+    unsigned long data;
+};
+static struct W32ApcEntry w32_apcs[W32_MAX_APCS];
+static void w32_deferred_pump(void) {
+    long now = w32_now_ms();
+    for (int i = 0; i < W32_MAX_TIMER_QUEUE; ++i) {
+        struct W32TimerQueueEntry* e = &w32_timer_queue[i];
+        if (!e->used || now < e->due_ms) continue;
+        if (e->period_ms)
+            e->due_ms = now + (long)e->period_ms;
+        else
+            e->used = 0;
+        if (e->callback) e->callback(e->param, 1);
+    }
+    for (int i = 0; i < W32_MAX_APCS; ++i) {
+        if (!w32_apcs[i].used) continue;
+        w32_apcs[i].used = 0;
+        if (w32_apcs[i].callback)
+            w32_apcs[i].callback(w32_apcs[i].data);
+    }
+}
 static W32_API int w32_CreateTimerQueueTimer(void** timer, void* queue,
                                              W32TimerCallback callback,
                                              void* param, w32_u32 due,
                                              w32_u32 period, w32_u32 flags) {
-    (void)queue; (void)period; (void)flags;
-    if (timer) *timer = (void*)(unsigned long)0x71AE;
-    if (due == 0 && callback) callback(param, 1);
-    return 1;
+    (void)queue; (void)flags;
+    if (!callback) { w32_last_error = 87; return 0; }
+    for (int i = 0; i < W32_MAX_TIMER_QUEUE; ++i) {
+        if (w32_timer_queue[i].used) continue;
+        w32_timer_queue[i].used = 1;
+        w32_timer_queue[i].callback = callback;
+        w32_timer_queue[i].param = param;
+        w32_timer_queue[i].due_ms =
+            w32_now_ms() + (due == 0xFFFFFFFFu ? 3600000L : (long)due);
+        w32_timer_queue[i].period_ms = period;
+        if (timer)
+            *timer = (void*)(unsigned long)(0x71AE00 + i);
+        if (due == 0) w32_deferred_pump();
+        return 1;
+    }
+    w32_last_error = 8;
+    return 0;
+}
+static int w32_timer_queue_index(void* timer) {
+    unsigned long v = (unsigned long)timer;
+    if (v < 0x71AE00 || v >= 0x71AE00 + W32_MAX_TIMER_QUEUE)
+        return -1;
+    return (int)(v - 0x71AE00);
 }
 static W32_API int w32_ChangeTimerQueueTimer(void* queue, void* timer,
                                              w32_u32 due, w32_u32 period) {
-    (void)queue; (void)timer; (void)due; (void)period;
+    (void)queue;
+    int i = w32_timer_queue_index(timer);
+    if (i < 0 || !w32_timer_queue[i].used) {
+        w32_last_error = 6;
+        return 0;
+    }
+    w32_timer_queue[i].due_ms =
+        w32_now_ms() + (due == 0xFFFFFFFFu ? 3600000L : (long)due);
+    w32_timer_queue[i].period_ms = period;
     return 1;
 }
 static W32_API int w32_DeleteTimerQueueTimer(void* queue, void* timer,
                                              void* event) {
-    (void)queue; (void)timer; (void)event;
+    (void)queue;
+    int i = w32_timer_queue_index(timer);
+    if (i < 0) { w32_last_error = 6; return 0; }
+    w32_timer_queue[i].used = 0;
+    if (event && event != (void*)(unsigned long)-1)
+        w32_sync_signal_event(event);
     return 1;
 }
 static W32_API w32_u32 w32_SleepEx(w32_u32 ms, int alertable) {
-    (void)alertable;
-    w32_Sleep(ms);
-    return 0;
+    long end = w32_now_ms() + (long)ms;
+    for (;;) {
+        w32_poll_input();
+        w32_tp_timers_pump();
+        if (alertable) {
+            int had_apc = 0;
+            for (int i = 0; i < W32_MAX_APCS; ++i)
+                if (w32_apcs[i].used) had_apc = 1;
+            w32_deferred_pump();
+            if (had_apc) return 0xC0; // WAIT_IO_COMPLETION
+        }
+        if (w32_now_ms() >= end) return 0;
+        sagami_sleep(2);
+        sagami_yield();
+    }
 }
 static W32_API int w32_QueueUserAPC(void* callback, void* thread,
                                     unsigned long data) {
-    (void)callback; (void)thread; (void)data;
-    w32_last_error = 120; // no APC delivery on the single thread
+    (void)thread; // one thread: the APC is for this thread
+    if (!callback) { w32_last_error = 87; return 0; }
+    for (int i = 0; i < W32_MAX_APCS; ++i) {
+        if (w32_apcs[i].used) continue;
+        w32_apcs[i].used = 1;
+        w32_apcs[i].callback = (W32ApcCallback)callback;
+        w32_apcs[i].data = data;
+        return 1;
+    }
+    w32_last_error = 8;
     return 0;
 }
 

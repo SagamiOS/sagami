@@ -2380,6 +2380,52 @@ W32_M2_API int w32_SystemParametersInfoW(w32_u32 action, w32_u32 param,
             w32_m2_put_u32(at + 500, 4);    // iPaddedBorderWidth
         return 1;
     }
+    if (action == 0x0073) { // SPI_GETDESKWALLPAPER
+        if (!value || param == 0) return w32_m2_fail(87);
+        // No wallpaper file in this runtime: the desktop paints
+        // its own background, so the honest answer is empty.
+        ((unsigned short*)value)[0] = 0;
+        return 1;
+    }
+    if (action == 0x0014) { // SPI_SETDESKWALLPAPER: accepted, no file
+        return 1;
+    }
+    if (action == 0x002D) { // SPI_GETICONMETRICS (W form)
+        if (!value || param < 32) return w32_m2_fail(87);
+        unsigned char* at = (unsigned char*)value;
+        w32_u32 size = param < 124 ? param : 124;
+        w32_m2_zero(at, (int)size);
+        w32_m2_put_u32(at + 0, size);   // cbSize
+        w32_m2_put_u32(at + 4, 75);     // iHorzSpacing
+        w32_m2_put_u32(at + 8, 75);     // iVertSpacing
+        w32_m2_put_u32(at + 12, 1);     // iTitleWrap
+        if (size >= 124) {              // lfFont at +32, LOGFONTW
+            w32_m2_put_u32(at + 32, (w32_u32)-12);
+            w32_m2_put_u32(at + 32 + 16, 400);
+            at[32 + 23] = 1;
+            at[32 + 26] = 5;
+            w32_copy_to_wstr((unsigned short*)(at + 32 + 28), 32,
+                             "Segoe UI");
+        }
+        return 1;
+    }
+    if (action == 0x001F) { // SPI_GETICONTITLELOGFONT (LOGFONTW)
+        if (!value || param < 92) return w32_m2_fail(87);
+        unsigned char* at = (unsigned char*)value;
+        w32_m2_zero(at, 92);
+        w32_m2_put_u32(at + 0, (w32_u32)-12);
+        w32_m2_put_u32(at + 16, 400);
+        at[23] = 1;
+        at[26] = 5;
+        w32_copy_to_wstr((unsigned short*)(at + 28), 32, "Segoe UI");
+        return 1;
+    }
+    if (action == 0x000D || action == 0x0018) {
+        // SPI_GETICONHORIZONTALSPACING / VERTICALSPACING
+        if (!value) return w32_m2_fail(87);
+        *(w32_u32*)value = 75;
+        return 1;
+    }
     if (action == 0x0003) { // SPI_GETMOUSE: threshold x/y, acceleration
         if (!value) return w32_m2_fail(87);
         int* fields = (int*)value;

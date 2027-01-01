@@ -2285,8 +2285,8 @@ static W32_API int w32_RtlRunOnceExecuteOnce(void** once,
     return W32_STATUS_SUCCESS;
 }
 // Version answers stay consistent with GetVersion/GetVersionEx:
-// Windows 7 SP1 (6.1 build 7601), not a newer release the rest
-// of the runtime does not claim to be.
+// Windows 7 SP1 (6.1 build 7601); see GetVersion for why the
+// runtime does not claim Windows 10 yet.
 struct W32EcrtOsVersion {
     w32_u32 size;
     w32_u32 major, minor, build, platform;

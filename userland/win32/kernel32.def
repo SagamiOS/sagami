@@ -302,3 +302,10 @@ WaitForThreadpoolWaitCallbacks
 RegisterWaitForSingleObject
 UnregisterWaitEx
 CreateEventW
+VerifyVersionInfoW
+VerSetConditionMask
+IsOS
+QueryFullProcessImageNameW
+WTSGetActiveConsoleSessionId
+CreateTimerQueueTimer
+QueueUserAPC

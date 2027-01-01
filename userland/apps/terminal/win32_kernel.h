@@ -228,7 +228,13 @@ static W32_API w32_u32 w32_GetCurrentThreadId(void) {
     return (w32_u32)sagami_getpid();
 }
 static W32_API w32_u32 w32_GetVersion(void) {
-    // Windows 7 SP1: 6.1 build 7601.
+    // Windows 7 SP1: 6.1 build 7601, consistently from every
+    // version source. Measured: reporting Windows 10 (or
+    // IsOS for Windows 8+) makes the genuine Windows 10
+    // Explorer exit with code 1 during startup instead of
+    // building the tray; the modern shell gate behind that is
+    // not understood yet, so the runtime reports the release
+    // whose shell path it actually implements.
     return (7601u << 16) | (1u << 8) | 6u;
 }
 struct W32OsVersionInfoA {
