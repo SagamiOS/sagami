@@ -389,6 +389,7 @@ static int w32_locale_text(w32_u32 type, unsigned short* buffer,
     case 0x0000005A: text = "JP"; break;            // SISO3166CTRYNAME
     case 0x0000005C: text = "Japanese"; break;      // SLANGUAGEDISPLAYNAME
     case 0x0000006B: text = "Japanese (Japan)"; break; // SLOCALIZEDDISPLAYNAME
+    case 0x0000006C: text = "Japanese"; break; // localized language name
     case 0x0000000B: text = "1"; number = 1; break; // IMEASURE (metric)
     case 0x0000000C: text = ","; break;             // STHOUSAND
     case 0x0000000D: text = "2"; number = 2; break; // IDIGITS

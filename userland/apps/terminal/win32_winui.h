@@ -22,6 +22,7 @@ static int w32_winui_logged_count;
 struct W32WinuiObject;
 static void w32_winui_clear_objects(void);
 static void w32_comp_reset(void);
+static void w32_comp_init_interop_vtable(void);
 static int w32_comp_qi(struct W32WinuiObject* object,
                        const unsigned char* iid, void** out,
                        w32_hresult* hr);
@@ -115,7 +116,7 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
     static const unsigned char interop_iids[2][16] = {
         {0xFA, 0x91, 0xE6, 0x29, 0x67, 0x45, 0xCA, 0x4D,
          0xB3, 0x19, 0xD0, 0xF2, 0x07, 0xEB, 0x68, 0x07},
-        {0x5C, 0x5D, 0x29, 0x25, 0xD4, 0x3A, 0x4C, 0x4C,
+        {0x5C, 0x7D, 0x29, 0x25, 0xD4, 0x3A, 0x9C, 0x4C,
          0xB5, 0xCF, 0xE3, 0x6A, 0x38, 0x51, 0x23, 0x30}};
     int is_interop = 0;
     for (int k = 0; k < 2; ++k) {
@@ -186,6 +187,28 @@ W32_WINUI_VTBL w32_hresult w32_winui_qi(void* self, const void* iid,
     {
         w32_hresult comp_hr;
         if (w32_comp_qi(object, g, out, &comp_hr)) return comp_hr;
+    }
+    if (object->comp_state &&
+        streq(object->class_name,
+              "Windows.UI.Composition.CompositionDrawingSurface")) {
+        // Do not fake success for an interface the surface does
+        // not implement (the old fallback handed back the
+        // IInspectable vtable, so BeginDraw silently did nothing).
+        static const unsigned char unknown_iid[16] = {
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+        static const unsigned char inspectable_iid[16] = {
+            0xE0, 0xE2, 0x86, 0xAF, 0x2D, 0xB1, 0x6A, 0x4C,
+            0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90};
+        int known = 1;
+        for (int i = 0; i < 16; ++i)
+            if (g[i] != unknown_iid[i]) known = 0;
+        if (!known) {
+            known = 1;
+            for (int i = 0; i < 16; ++i)
+                if (g[i] != inspectable_iid[i]) known = 0;
+        }
+        if (!known) return (w32_hresult)0x80004002u;
     }
     ++object->ref_count;
     *out = self;
@@ -359,7 +382,8 @@ enum {
     W32_IFACE_TARGET, W32_IFACE_SURFACE_BRUSH,
     W32_IFACE_COLOR_BRUSH, W32_IFACE_GRAPHICS_DEVICE,
     W32_IFACE_DRAWING_SURFACE, W32_IFACE_COMPOSITION_OBJECT,
-    W32_IFACE_SURFACE, W32_IFACE_BRUSH
+    W32_IFACE_SURFACE, W32_IFACE_BRUSH,
+    W32_IFACE_DRAWING_SURFACE_INTEROP
 };
 #define W32_COMP_MAX_STATES 128
 #define W32_COMP_MAX_CHILDREN 16
@@ -386,6 +410,13 @@ struct W32CompState {
     w32_u32 pixel_format;
     w32_u32 alpha_mode;
 };
+// Set by the Direct2D layer (win32_dx.h, included later):
+// creates an ID2D1DeviceContext rasterising into the given
+// premultiplied AARRGGBB pixels (stride in pixels).
+static void* (*w32_comp_d2d_context_hook)(w32_u32* pixels, int stride,
+                                          int w, int h, int ox,
+                                          int oy);
+static void* w32_comp_drawing_surface_interop_vtable[9];
 static struct W32CompState w32_comp_states[W32_COMP_MAX_STATES];
 static w32_u32 w32_comp_surface_pixels[W32_COMP_SURFACES]
     [W32_COMP_SURFACE_MAX * W32_COMP_SURFACE_MAX];
@@ -764,6 +795,12 @@ W32_WINUI_HELPER int w32_comp_slot(int slot, void* self, void* a,
                 (w32_u32)(packed >> 32));
             surf->pixel_format = (w32_u32)(unsigned long)b;
             surf->alpha_mode = (w32_u32)(unsigned long)c;
+            if (surf->surf_w <= 0 || surf->surf_h <= 0 ||
+                surf->surf_w > W32_COMP_SURFACE_MAX ||
+                surf->surf_h > W32_COMP_SURFACE_MAX) {
+                *hr = W32_E_INVALIDARG;
+                return 1;
+            }
             for (int i = 0; i < W32_COMP_SURFACES; ++i) {
                 if (w32_comp_surface_used[i]) continue;
                 w32_comp_surface_used[i] = 1;
@@ -774,6 +811,10 @@ W32_WINUI_HELPER int w32_comp_slot(int slot, void* self, void* a,
                      ++j)
                     w32_comp_surface_pixels[i][j] = 0;
                 break;
+            }
+            if (surf->surf_slot < 0) {
+                *hr = W32_E_OUTOFMEMORY;
+                return 1;
             }
             w32_comp_log("CreateDrawingSurface", surf);
             *hr = w32_comp_out((void**)d, surf,
@@ -1020,8 +1061,129 @@ W32_WINUI_HELPER void w32_comp_reset(void) {
     for (int i = 0; i < W32_COMP_SURFACES; ++i)
         w32_comp_surface_used[i] = 0;
     w32_winui_composite_hook = w32_comp_composite;
+    w32_comp_init_interop_vtable();
 }
 
+// ICompositionDrawingSurfaceInterop methods.
+W32_WINUI_VTBL w32_hresult w32_comp_surface_begin_draw(
+    void* self, const int* update_rect, const unsigned char* iid,
+    void** update_object, int* update_offset) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    struct W32CompState* st = object ? object->comp_state : (void*)0;
+    if (!update_object || !iid) return W32_E_POINTER;
+    *update_object = (void*)0;
+    if (!st || st->kind != W32_COMP_DRAWING_SURFACE ||
+        st->surf_slot < 0)
+        return W32_E_INVALIDARG;
+    int ox = 0, oy = 0, w = st->surf_w, h = st->surf_h;
+    if (update_rect) {
+        ox = update_rect[0]; oy = update_rect[1];
+        w = update_rect[2] - ox; h = update_rect[3] - oy;
+    }
+    if (ox < 0) { w += ox; ox = 0; }
+    if (oy < 0) { h += oy; oy = 0; }
+    if (ox + w > st->surf_w) w = st->surf_w - ox;
+    if (oy + h > st->surf_h) h = st->surf_h - oy;
+    if (w <= 0 || h <= 0) return W32_E_INVALIDARG;
+    if (update_offset) {
+        update_offset[0] = ox;
+        update_offset[1] = oy;
+    }
+    // ID2D1DeviceContext {E8F7FE7A-191C-466D-AD95-975678BDA9E3}
+    static const unsigned char d2d_context_iid[16] = {
+        0x7A, 0xFE, 0xF7, 0xE8, 0x1C, 0x19, 0x6D, 0x46,
+        0xAD, 0x95, 0x97, 0x56, 0x78, 0xBD, 0xA9, 0xE3};
+    int is_d2d = 1;
+    for (int i = 0; i < 16; ++i)
+        if (iid[i] != d2d_context_iid[i]) is_d2d = 0;
+    print("win32 trace: DrawingSurfaceInterop BeginDraw ");
+    print_uint((unsigned int)w); print("x");
+    print_uint((unsigned int)h);
+    print(is_d2d ? " d2d\n" : " unsupported-iid\n");
+    if (!is_d2d || !w32_comp_d2d_context_hook)
+        return (w32_hresult)0x80004002u; // E_NOINTERFACE
+    *update_object = w32_comp_d2d_context_hook(
+        w32_comp_surface_pixels[st->surf_slot], W32_COMP_SURFACE_MAX,
+        st->surf_w, st->surf_h, ox, oy);
+    return *update_object ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_WINUI_VTBL w32_hresult w32_comp_surface_end_draw(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+W32_WINUI_VTBL w32_hresult w32_comp_surface_resize(void* self,
+                                                   unsigned long size) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    struct W32CompState* st = object ? object->comp_state : (void*)0;
+    if (!st || st->kind != W32_COMP_DRAWING_SURFACE)
+        return W32_E_INVALIDARG;
+    int w = (int)w32_comp_float_bits((w32_u32)size);
+    int h = (int)w32_comp_float_bits((w32_u32)(size >> 32));
+    if (w <= 0 || h <= 0 || w > W32_COMP_SURFACE_MAX ||
+        h > W32_COMP_SURFACE_MAX)
+        return W32_E_INVALIDARG;
+    st->surf_w = w;
+    st->surf_h = h;
+    return W32_S_OK;
+}
+W32_WINUI_VTBL w32_hresult w32_comp_surface_resume(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+W32_WINUI_VTBL w32_hresult w32_comp_surface_scroll(
+    void* self, const int* scroll_rect, const int* scroll_offset) {
+    struct W32WinuiObject* object = (struct W32WinuiObject*)self;
+    struct W32CompState* st = object ? object->comp_state : (void*)0;
+    if (!st || st->surf_slot < 0 || !scroll_rect || !scroll_offset)
+        return W32_E_INVALIDARG;
+    w32_u32* px = w32_comp_surface_pixels[st->surf_slot];
+    int x0 = scroll_rect[0], y0 = scroll_rect[1];
+    int x1 = scroll_rect[2], y1 = scroll_rect[3];
+    int dx = scroll_offset[0], dy = scroll_offset[1];
+    // Copy in an order that does not overwrite unread source.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int y = y0; y < y1; ++y) {
+            int sy = dy > 0 ? (y1 - 1 - (y - y0)) : y;
+            int ty = sy + dy;
+            if (ty < 0 || ty >= st->surf_h) continue;
+            for (int x = x0; x < x1; ++x) {
+                int sx = dx > 0 ? (x1 - 1 - (x - x0)) : x;
+                int tx = sx + dx;
+                if (tx < 0 || tx >= st->surf_w) continue;
+                if (pass == 0)
+                    px[ty * W32_COMP_SURFACE_MAX + tx] =
+                        px[sy * W32_COMP_SURFACE_MAX + sx];
+            }
+        }
+        break;
+    }
+    return W32_S_OK;
+}
+W32_WINUI_VTBL w32_hresult w32_comp_surface_suspend(void* self) {
+    (void)self;
+    return W32_S_OK;
+}
+static void w32_comp_init_interop_vtable(void) {
+    if (w32_comp_drawing_surface_interop_vtable[0]) return;
+    w32_comp_drawing_surface_interop_vtable[0] =
+        (void*)w32_winui_qi;
+    w32_comp_drawing_surface_interop_vtable[1] =
+        (void*)w32_winui_addref;
+    w32_comp_drawing_surface_interop_vtable[2] =
+        (void*)w32_winui_release;
+    w32_comp_drawing_surface_interop_vtable[3] =
+        (void*)w32_comp_surface_begin_draw;
+    w32_comp_drawing_surface_interop_vtable[4] =
+        (void*)w32_comp_surface_end_draw;
+    w32_comp_drawing_surface_interop_vtable[5] =
+        (void*)w32_comp_surface_resize;
+    w32_comp_drawing_surface_interop_vtable[6] =
+        (void*)w32_comp_surface_resume;
+    w32_comp_drawing_surface_interop_vtable[7] =
+        (void*)w32_comp_surface_scroll;
+    w32_comp_drawing_surface_interop_vtable[8] =
+        (void*)w32_comp_surface_suspend;
+}
 W32_WINUI_HELPER int w32_comp_qi(struct W32WinuiObject* object,
                                  const unsigned char* iid,
                                  void** out, w32_hresult* hr) {
@@ -1069,6 +1231,31 @@ W32_WINUI_HELPER int w32_comp_qi(struct W32WinuiObject* object,
           0xB5,0x68,0xB6,0x0A,0x6B,0xD1,0xFB,0x46},
          W32_IFACE_BRUSH},
     };
+    // ICompositionDrawingSurfaceInterop
+    // {FD04E6E3-FE0C-4C3C-AB19-A07601A576EE}: a classic IUnknown
+    // interface, so it needs its own vtable (BeginDraw at slot 3),
+    // not the IInspectable one.
+    static const unsigned char interop_iid[16] = {
+        0xE3, 0xE6, 0x04, 0xFD, 0x0C, 0xFE, 0x3C, 0x4C,
+        0xAB, 0x19, 0xA0, 0x76, 0x01, 0xA5, 0x76, 0xEE};
+    int is_interop = 1;
+    for (int i = 0; i < 16; ++i)
+        if (iid[i] != interop_iid[i]) is_interop = 0;
+    if (is_interop) {
+        if (object->comp_state->kind != W32_COMP_DRAWING_SURFACE) {
+            *out = (void*)0;
+            *hr = (w32_hresult)0x80004002u; // E_NOINTERFACE
+            return 1;
+        }
+        struct W32WinuiObject* wrap = (struct W32WinuiObject*)
+            w32_comp_wrap(object->comp_state,
+                          W32_IFACE_DRAWING_SURFACE_INTEROP);
+        if (!wrap) { *hr = W32_E_OUTOFMEMORY; return 1; }
+        wrap->vtable = w32_comp_drawing_surface_interop_vtable;
+        *out = wrap;
+        *hr = W32_S_OK;
+        return 1;
+    }
     for (int k = 0; k < (int)(sizeof(table) / sizeof(table[0]));
          ++k) {
         int match = 1;

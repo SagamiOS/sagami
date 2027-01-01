@@ -187,7 +187,11 @@ enum W32DxKind {
     W32_DX_D2D_FACTORY,
     W32_DX_D2D_DEVICE,
     W32_DX_D2D_CONTEXT,
+    W32_DX_D2D_BITMAP,
+    W32_DX_D2D_BRUSH,
+    W32_DX_D2D_SVG,
     W32_DX_DWRITE_FACTORY,
+    W32_DX_DWRITE_OBJECT,
 };
 struct W32DxState {
     int kind;
@@ -235,6 +239,17 @@ struct W32DxState {
     w32_u32 topology;
     float viewport[6];
     int viewport_set;
+    // Direct2D context target / bitmap / brush. Target pixels
+    // are premultiplied AARRGGBB; bitmaps own their storage in
+    // data (same layout, stride = width).
+    w32_u32* d2d_pixels;
+    int d2d_stride;
+    int d2d_offset_x, d2d_offset_y;
+    int d2d_clip_x, d2d_clip_y, d2d_clip_w, d2d_clip_h;
+    struct W32DxState* d2d_target;
+    float d2d_color[4]; // brush colour, straight RGBA
+    float d2d_opacity;
+    int d2d_drawing;
     // dcomp
     struct W32DxState* content; // visual -> swap chain
     struct W32DxState* root;    // target -> visual
@@ -269,7 +284,10 @@ static void* w32_dx_dcomp_visual_vtbl[20];
 static void* w32_dx_d2d_factory_vtbl[40];
 static void* w32_dx_d2d_device_vtbl[20];
 static void* w32_dx_d2d_context_vtbl[140];
+static void* w32_dx_d2d_bitmap_vtbl[20];
+static void* w32_dx_d2d_brush_vtbl[20];
 static void* w32_dx_dwrite_factory_vtbl[40];
+static void* w32_dx_dwrite_object_vtbl[80];
 static int w32_dx_vtbls_ready;
 static void w32_dx_init_vtbls(void);
 
@@ -322,7 +340,11 @@ static void** w32_dx_vtbl_for(struct W32DxState* st,
     case W32_DX_D2D_FACTORY: return w32_dx_d2d_factory_vtbl;
     case W32_DX_D2D_DEVICE: return w32_dx_d2d_device_vtbl;
     case W32_DX_D2D_CONTEXT: return w32_dx_d2d_context_vtbl;
+    case W32_DX_D2D_BITMAP: return w32_dx_d2d_bitmap_vtbl;
+    case W32_DX_D2D_BRUSH: return w32_dx_d2d_brush_vtbl;
+    case W32_DX_D2D_SVG: return w32_dx_d2d_bitmap_vtbl;
     case W32_DX_DWRITE_FACTORY: return w32_dx_dwrite_factory_vtbl;
+    case W32_DX_DWRITE_OBJECT: return w32_dx_dwrite_object_vtbl;
     default: return w32_dx_factory_vtbl;
     }
 }
@@ -411,7 +433,11 @@ static int w32_dx_iid_supported(struct W32DxState* st,
     case W32_DX_D2D_FACTORY:
     case W32_DX_D2D_DEVICE:
     case W32_DX_D2D_CONTEXT:
+    case W32_DX_D2D_BITMAP:
+    case W32_DX_D2D_BRUSH:
+    case W32_DX_D2D_SVG:
     case W32_DX_DWRITE_FACTORY:
+    case W32_DX_DWRITE_OBJECT:
         return 1; // versioned factory/device interfaces share the vtbl
     default:
         return 0;
@@ -463,7 +489,10 @@ W32_DX_API w32_u32 w32_dx_release(void* self) {
     return refs > 0 ? (w32_u32)refs : 0;
 }
 W32_DX_API w32_hresult w32_dx_notimpl(void* self) {
-    (void)self;
+    struct W32DxState* st = w32_dx_state_of(self);
+    print("win32 trace: DX unimplemented slot kind=");
+    print_uint(st ? (unsigned int)st->kind : 0);
+    print("\n");
     return W32_E_NOTIMPL;
 }
 // IDXGIObject private data is not stored; report absence honestly.
@@ -587,7 +616,11 @@ static void w32_dx_composite(void) {
         if (w32_dx_presented[i])
             w32_dx_blit_swapchain(w32_dx_presented[i]);
 }
+static void* w32_dx_d2d_context_for_surface(w32_u32* pixels,
+                                            int stride, int w, int h,
+                                            int ox, int oy);
 static void w32_dx_reset(void) {
+    w32_comp_d2d_context_hook = w32_dx_d2d_context_for_surface;
     for (int i = 0; i < W32_DX_MAX_PRESENTED; ++i)
         w32_dx_presented[i] = (struct W32DxState*)0;
     w32_dx_composite_hook = w32_dx_composite;
@@ -2244,10 +2277,678 @@ W32_DX_API w32_hresult w32_D3DCompile(const void* src,
     return W32_E_NOTIMPL;
 }
 
+static void w32_dx_d2d_blend(struct W32DxState* ctx, int x, int y,
+                             w32_u32 src_premul, float opacity);
+// ID2D1DeviceContext5::CreateSvgDocument / DrawSvgDocument.
+// The document keeps the XML bytes; drawing rasterises the
+// shapes this runtime understands (rect, circle, ellipse and
+// polygonal path fills with a fill colour) into the context
+// target, scaled from the viewport to the target size. Other
+// SVG features are not rendered (documented limitation), but
+// the shapes that are present really paint.
+W32_DX_API w32_hresult w32_dx_d2d_create_svg(
+    void* self, void* stream, unsigned long viewport, void** doc) {
+    (void)self;
+    if (!doc) return W32_E_POINTER;
+    *doc = (void*)0;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_SVG);
+    if (!st) return W32_E_OUTOFMEMORY;
+    union { w32_u32 u; float f; } vw, vh;
+    vw.u = (w32_u32)viewport;
+    vh.u = (w32_u32)(viewport >> 32);
+    st->width = vw.f > 0 ? (int)vw.f : 16;
+    st->height = vh.f > 0 ? (int)vh.f : 16;
+    st->data = (unsigned char*)w32_alloc(65536, 1);
+    if (!st->data) return W32_E_OUTOFMEMORY;
+    st->data_size = 0;
+    if (stream) {
+        // IStream::Read (slot 3), Seek (slot 5) back to start.
+        typedef w32_hresult (*SeekFn)(void*, long long, w32_u32,
+                                      unsigned long long*)
+            __attribute__((ms_abi));
+        typedef w32_hresult (*ReadFn)(void*, void*, w32_u32,
+                                      w32_u32*)
+            __attribute__((ms_abi));
+        void** vtbl = *(void***)stream;
+        ((SeekFn)vtbl[5])(stream, 0, 0, (void*)0);
+        for (;;) {
+            w32_u32 got = 0;
+            int room = 65535 - st->data_size;
+            if (room <= 0) break;
+            w32_hresult hr = ((ReadFn)vtbl[3])(
+                stream, st->data + st->data_size, (w32_u32)room,
+                &got);
+            if (hr != W32_S_OK || got == 0) break;
+            st->data_size += (int)got;
+        }
+        st->data[st->data_size] = 0;
+    }
+    print("win32 trace: D2D CreateSvgDocument bytes=");
+    print_uint((unsigned int)st->data_size);
+    print("\n");
+    *doc = w32_dx_wrap(st, (void*)0);
+    return *doc ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+static int w32_dx_svg_attr(const char* tag, const char* name,
+                           float* out) {
+    int n = 0;
+    while (name[n]) ++n;
+    for (int i = 0; tag[i] && tag[i] != '>'; ++i) {
+        int match = 1;
+        for (int j = 0; j < n; ++j)
+            if (tag[i + j] != name[j]) match = 0;
+        if (!match) continue;
+        const char* q = tag + i + n;
+        while (*q == ' ' || *q == '=') ++q;
+        if (*q == '"' || *q == '\'') ++q;
+        int neg = 0;
+        if (*q == '-') { neg = 1; ++q; }
+        float value = 0, frac = 0.1f;
+        int any = 0;
+        while (*q >= '0' && *q <= '9') {
+            value = value * 10 + (*q - '0');
+            ++q; any = 1;
+        }
+        if (*q == '.') {
+            ++q;
+            while (*q >= '0' && *q <= '9') {
+                value += (*q - '0') * frac;
+                frac *= 0.1f;
+                ++q; any = 1;
+            }
+        }
+        if (any) { *out = neg ? -value : value; return 1; }
+    }
+    return 0;
+}
+static w32_u32 w32_dx_svg_fill(const char* tag, w32_u32 fallback) {
+    const char* names[2] = {"fill=\"#", "fill:#"};
+    for (int k = 0; k < 2; ++k) {
+        const char* name = names[k];
+        int n = 0;
+        while (name[n]) ++n;
+        for (int i = 0; tag[i] && tag[i] != '>'; ++i) {
+            int match = 1;
+            for (int j = 0; j < n; ++j)
+                if (tag[i + j] != name[j]) match = 0;
+            if (!match) continue;
+            const char* q = tag + i + n;
+            int v = 0, digits = 0;
+            while (digits < 6) {
+                char ch = q[digits];
+                int d = ch >= '0' && ch <= '9' ? ch - '0'
+                        : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+                        : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
+                                                 : -1;
+                if (d < 0) break;
+                v = v * 16 + d;
+                ++digits;
+            }
+            if (digits == 6)
+                return 0xFF000000u | (w32_u32)v;
+            if (digits == 3) {
+                int r = (v >> 8) & 15, g = (v >> 4) & 15,
+                    b = v & 15;
+                return 0xFF000000u | ((w32_u32)(r * 17) << 16) |
+                       ((w32_u32)(g * 17) << 8) | (w32_u32)(b * 17);
+            }
+        }
+    }
+    return fallback;
+}
+W32_DX_API void w32_dx_d2d_draw_svg(void* self, void* doc_obj) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    struct W32DxState* doc = w32_dx_state_of(doc_obj);
+    if (!ctx || !doc || !doc->data || !ctx->d2d_pixels) return;
+    const char* xml = (const char*)doc->data;
+    float sx = ctx->width > 0 && doc->width > 0
+        ? (float)ctx->width / (float)doc->width : 1.0f;
+    float sy = ctx->height > 0 && doc->height > 0
+        ? (float)ctx->height / (float)doc->height : 1.0f;
+    w32_u32 fill = 0xFF000000u;
+    for (int i = 0; xml[i]; ++i) {
+        if (xml[i] != '<') continue;
+        const char* tag = xml + i + 1;
+        int is_rect = tag[0] == 'r' && tag[1] == 'e' &&
+                      tag[2] == 'c' && tag[3] == 't';
+        int is_circle = tag[0] == 'c' && tag[1] == 'i' &&
+                        tag[2] == 'r' && tag[3] == 'c';
+        int is_ellipse = tag[0] == 'e' && tag[1] == 'l' &&
+                         tag[2] == 'l' && tag[3] == 'i';
+        int is_path = tag[0] == 'p' && tag[1] == 'a' &&
+                      tag[2] == 't' && tag[3] == 'h';
+        int is_g = tag[0] == 'g' &&
+                   (tag[1] == ' ' || tag[1] == '>');
+        if (is_g) fill = w32_dx_svg_fill(tag, fill);
+        if (!is_rect && !is_circle && !is_ellipse && !is_path)
+            continue;
+        w32_u32 color = w32_dx_svg_fill(tag, fill);
+        if (is_rect) {
+            float x = 0, y = 0, w = 0, h = 0;
+            w32_dx_svg_attr(tag, "x", &x);
+            w32_dx_svg_attr(tag, "y", &y);
+            w32_dx_svg_attr(tag, "width", &w);
+            w32_dx_svg_attr(tag, "height", &h);
+            for (int py = (int)(y * sy); py < (int)((y + h) * sy);
+                 ++py)
+                for (int px = (int)(x * sx);
+                     px < (int)((x + w) * sx); ++px)
+                    w32_dx_d2d_blend(ctx, px, py, color, 1.0f);
+        } else if (is_circle || is_ellipse) {
+            float cx = 0, cy = 0, rx = 0, ry = 0;
+            w32_dx_svg_attr(tag, "cx", &cx);
+            w32_dx_svg_attr(tag, "cy", &cy);
+            if (is_circle) {
+                w32_dx_svg_attr(tag, "r", &rx);
+                ry = rx;
+            } else {
+                w32_dx_svg_attr(tag, "rx", &rx);
+                w32_dx_svg_attr(tag, "ry", &ry);
+            }
+            if (rx <= 0 || ry <= 0) continue;
+            for (int py = (int)((cy - ry) * sy);
+                 py < (int)((cy + ry) * sy); ++py)
+                for (int px = (int)((cx - rx) * sx);
+                     px < (int)((cx + rx) * sx); ++px) {
+                    float dx = (px / sx - cx) / rx;
+                    float dy = (py / sy - cy) / ry;
+                    if (dx * dx + dy * dy <= 1.0f)
+                        w32_dx_d2d_blend(ctx, px, py, color, 1.0f);
+                }
+        } else if (is_path) {
+            // Polygonal path: M/L/H/V/Z absolute commands.
+            const char* d = (void*)0;
+            for (int j = 0; tag[j] && tag[j] != '>'; ++j)
+                if (tag[j] == 'd' && tag[j + 1] == '=' &&
+                    (tag[j + 2] == '"' || tag[j + 2] == '\''))
+                    d = tag + j + 3;
+            if (!d) continue;
+            float pts[128][2];
+            int count = 0;
+            float cx = 0, cy = 0;
+            char cmd = 0;
+            const char* q = d;
+            while (*q && *q != '"' && *q != '\'' &&
+                   count < 128) {
+                if ((*q >= 'A' && *q <= 'Z') ||
+                    (*q >= 'a' && *q <= 'z')) {
+                    cmd = *q++;
+                    if (cmd == 'Z' || cmd == 'z') break;
+                    continue;
+                }
+                if (*q == ' ' || *q == ',') { ++q; continue; }
+                float vals[2] = {0, 0};
+                int got = 0;
+                for (int k = 0; k < 2; ++k) {
+                    while (*q == ' ' || *q == ',') ++q;
+                    int neg = 0;
+                    if (*q == '-') { neg = 1; ++q; }
+                    if (*q == '+') ++q;
+                    float v = 0, frac = 0.1f;
+                    int any = 0;
+                    while (*q >= '0' && *q <= '9') {
+                        v = v * 10 + (*q - '0');
+                        ++q; any = 1;
+                    }
+                    if (*q == '.') {
+                        ++q;
+                        while (*q >= '0' && *q <= '9') {
+                            v += (*q - '0') * frac;
+                            frac *= 0.1f;
+                            ++q; any = 1;
+                        }
+                    }
+                    if (!any) break;
+                    vals[k] = neg ? -v : v;
+                    ++got;
+                    if (cmd == 'H' || cmd == 'h' || cmd == 'V' ||
+                        cmd == 'v')
+                        break;
+                }
+                if (!got) { ++q; continue; }
+                if (cmd == 'M' || cmd == 'L') {
+                    cx = vals[0]; cy = vals[1];
+                } else if (cmd == 'm' || cmd == 'l') {
+                    cx += vals[0]; cy += vals[1];
+                } else if (cmd == 'H') cx = vals[0];
+                else if (cmd == 'h') cx += vals[0];
+                else if (cmd == 'V') cy = vals[0];
+                else if (cmd == 'v') cy += vals[0];
+                else continue;
+                pts[count][0] = cx * sx;
+                pts[count][1] = cy * sy;
+                ++count;
+                if (cmd == 'M') cmd = 'L';
+                if (cmd == 'm') cmd = 'l';
+            }
+            if (count < 3) continue;
+            int min_y = (int)pts[0][1], max_y = min_y;
+            for (int k = 1; k < count; ++k) {
+                if ((int)pts[k][1] < min_y) min_y = (int)pts[k][1];
+                if ((int)pts[k][1] > max_y) max_y = (int)pts[k][1];
+            }
+            for (int py = min_y; py <= max_y; ++py) {
+                float nodes[32];
+                int nn = 0;
+                for (int k = 0; k < count && nn < 32; ++k) {
+                    float x0 = pts[k][0], y0 = pts[k][1];
+                    float x1 = pts[(k + 1) % count][0];
+                    float y1 = pts[(k + 1) % count][1];
+                    if ((y0 <= py && y1 > py) ||
+                        (y1 <= py && y0 > py))
+                        nodes[nn++] = x0 + (py - y0) /
+                            (y1 - y0) * (x1 - x0);
+                }
+                for (int a = 0; a < nn; ++a)
+                    for (int b = a + 1; b < nn; ++b)
+                        if (nodes[b] < nodes[a]) {
+                            float t = nodes[a];
+                            nodes[a] = nodes[b];
+                            nodes[b] = t;
+                        }
+                for (int a = 0; a + 1 < nn; a += 2)
+                    for (int px = (int)nodes[a];
+                         px < (int)nodes[a + 1]; ++px)
+                        w32_dx_d2d_blend(ctx, px, py, color, 1.0f);
+            }
+        }
+    }
+}
+W32_DX_API w32_hresult w32_dx_d2d_create_color_context(
+    void* self, w32_u32 space, void** context) {
+    (void)self; (void)space;
+    if (!context) return W32_E_POINTER;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_BRUSH);
+    *context = st ? w32_dx_wrap(st, (void*)0) : (void*)0;
+    return *context ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+// DirectWrite minimal object model: text formats/layouts keep
+// their string and font size, metrics are measured with the
+// runtime font, and D2D DrawText paints through the canvas
+// text renderer. Font collections are empty (no installed
+// font files are exposed); family-name queries answer the
+// requested family.
+static struct W32DxState* w32_dx_dwrite_new(const unsigned short* text,
+                                            int length, float size) {
+    struct W32DxState* st = w32_dx_state_new(W32_DX_DWRITE_OBJECT);
+    if (!st) return (void*)0;
+    st->d2d_color[0] = size > 0 ? size : 12.0f;
+    st->data = (unsigned char*)w32_alloc(4096, 1);
+    if (st->data && text) {
+        int n = length;
+        if (n < 0) { n = 0; while (text[n]) ++n; }
+        if (n > 2000) n = 2000;
+        for (int i = 0; i < n; ++i) {
+            unsigned short ch = text[i];
+            st->data[i] = ch < 128 ? (unsigned char)ch : '?';
+        }
+        st->data[n] = 0;
+        st->data_size = n;
+    }
+    return st;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_create_format(
+    void* self, const unsigned short* family, void* collection,
+    w32_u32 weight, w32_u32 style, w32_u32 stretch, float size,
+    const unsigned short* locale, void** format) {
+    (void)self; (void)collection; (void)weight; (void)style;
+    (void)stretch; (void)locale;
+    if (!format) return W32_E_POINTER;
+    struct W32DxState* st = w32_dx_dwrite_new(family, -1, size);
+    *format = st ? w32_dx_wrap(st, (void*)0) : (void*)0;
+    return *format ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_create_layout(
+    void* self, const unsigned short* text, w32_u32 length,
+    void* format, float max_w, float max_h, void** layout) {
+    (void)self;
+    if (!layout) return W32_E_POINTER;
+    struct W32DxState* fmt = w32_dx_state_of(format);
+    float size = fmt ? fmt->d2d_color[0] : 12.0f;
+    struct W32DxState* st =
+        w32_dx_dwrite_new(text, (int)length, size);
+    if (!st) return W32_E_OUTOFMEMORY;
+    st->width = (int)max_w;
+    st->height = (int)max_h;
+    *layout = w32_dx_wrap(st, (void*)0);
+    return *layout ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_create_generic(
+    void* self, void** out) {
+    (void)self;
+    if (!out) return W32_E_POINTER;
+    struct W32DxState* st = w32_dx_dwrite_new((void*)0, 0, 12.0f);
+    *out = st ? w32_dx_wrap(st, (void*)0) : (void*)0;
+    return *out ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_create_generic2(
+    void* self, void* arg, void** out) {
+    (void)arg;
+    return w32_dx_dwrite_create_generic(self, out);
+}
+W32_DX_API float w32_dx_dwrite_get_font_size(void* self) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    return st ? st->d2d_color[0] : 12.0f;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_set_font_size(
+    void* self, float size, w32_u32 start, w32_u32 length) {
+    (void)start; (void)length;
+    struct W32DxState* st = w32_dx_state_of(self);
+    if (st && size > 0) st->d2d_color[0] = size;
+    return W32_S_OK;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_get_metrics(void* self,
+                                                  float* metrics) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    if (!metrics) return W32_E_POINTER;
+    // DWRITE_TEXT_METRICS: left, top, width, widthIncluding-
+    // TrailingWhitespace, height, layoutWidth, layoutHeight,
+    // maxBidiReorderingDepth, lineCount.
+    float size = st ? st->d2d_color[0] : 12.0f;
+    int len = st ? st->data_size : 0;
+    float width = (float)len * size * 0.5f;
+    metrics[0] = 0; metrics[1] = 0;
+    metrics[2] = width; metrics[3] = width;
+    metrics[4] = size * 1.25f;
+    metrics[5] = st && st->width > 0 ? (float)st->width : width;
+    metrics[6] = st && st->height > 0 ? (float)st->height
+                                      : size * 1.25f;
+    ((w32_u32*)metrics)[7] = 0;
+    ((w32_u32*)metrics)[8] = 1;
+    return W32_S_OK;
+}
+W32_DX_API w32_hresult w32_dx_dwrite_determine_min_width(
+    void* self, float* width) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    if (!width) return W32_E_POINTER;
+    float size = st ? st->d2d_color[0] : 12.0f;
+    *width = (float)(st ? st->data_size : 0) * size * 0.5f;
+    return W32_S_OK;
+}
 // ---- vtable assembly ---------------------------------------------------
+// Per-slot E_NOTIMPL stubs so the serial log names the exact
+// interface slot a program needed (kind + slot), instead of a
+// bare failure.
+W32_DX_API w32_hresult w32_dx_notimpl_3(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=3\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_4(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=4\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_5(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=5\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_6(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=6\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_7(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=7\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_8(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=8\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_9(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=9\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_10(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=10\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_11(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=11\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_12(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=12\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_13(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=13\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_14(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=14\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_15(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=15\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_16(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=16\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_17(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=17\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_18(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=18\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_19(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=19\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_20(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=20\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_21(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=21\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_22(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=22\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_23(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=23\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_24(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=24\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_25(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=25\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_26(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=26\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_27(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=27\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_28(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=28\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_29(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=29\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_30(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=30\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_31(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=31\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_32(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=32\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_33(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=33\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_34(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=34\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_35(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=35\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_36(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=36\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_37(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=37\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_38(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=38\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_39(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=39\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_40(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=40\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_41(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=41\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_42(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=42\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_43(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=43\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_44(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=44\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_45(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=45\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_46(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=46\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_47(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=47\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_48(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=48\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_49(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=49\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_50(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=50\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_51(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=51\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_52(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=52\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_53(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=53\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_54(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=54\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_55(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=55\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_56(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=56\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_57(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=57\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_58(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=58\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_59(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=59\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_60(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=60\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_61(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=61\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_62(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=62\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_63(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=63\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_64(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=64\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_65(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=65\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_66(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=66\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_67(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=67\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_68(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=68\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_69(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=69\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_70(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=70\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_71(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=71\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_72(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=72\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_73(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=73\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_74(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=74\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_75(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=75\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_76(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=76\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_77(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=77\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_78(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=78\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_79(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=79\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_80(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=80\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_81(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=81\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_82(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=82\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_83(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=83\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_84(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=84\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_85(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=85\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_86(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=86\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_87(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=87\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_88(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=88\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_89(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=89\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_90(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=90\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_91(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=91\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_92(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=92\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_93(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=93\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_94(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=94\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_95(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=95\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_96(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=96\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_97(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=97\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_98(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=98\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_99(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=99\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_100(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=100\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_101(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=101\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_102(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=102\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_103(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=103\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_104(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=104\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_105(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=105\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_106(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=106\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_107(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=107\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_108(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=108\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_109(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=109\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_110(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=110\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_111(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=111\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_112(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=112\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_113(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=113\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_114(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=114\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_115(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=115\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_116(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=116\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_117(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=117\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_118(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=118\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_119(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=119\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_120(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=120\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_121(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=121\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_122(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=122\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_123(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=123\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_124(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=124\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_125(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=125\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_126(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=126\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_127(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=127\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_128(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=128\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_129(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=129\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_130(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=130\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_131(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=131\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_132(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=132\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_133(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=133\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_134(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=134\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_135(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=135\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_136(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=136\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_137(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=137\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_138(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=138\n"); return W32_E_NOTIMPL; }
+W32_DX_API w32_hresult w32_dx_notimpl_139(void* self) { struct W32DxState* st = w32_dx_state_of(self); print("win32 trace: DX unimplemented kind="); print_uint(st ? (unsigned int)st->kind : 0); print(" slot=139\n"); return W32_E_NOTIMPL; }
+static void* w32_dx_notimpl_slots[137] = {
+    (void*)w32_dx_notimpl_3,
+    (void*)w32_dx_notimpl_4,
+    (void*)w32_dx_notimpl_5,
+    (void*)w32_dx_notimpl_6,
+    (void*)w32_dx_notimpl_7,
+    (void*)w32_dx_notimpl_8,
+    (void*)w32_dx_notimpl_9,
+    (void*)w32_dx_notimpl_10,
+    (void*)w32_dx_notimpl_11,
+    (void*)w32_dx_notimpl_12,
+    (void*)w32_dx_notimpl_13,
+    (void*)w32_dx_notimpl_14,
+    (void*)w32_dx_notimpl_15,
+    (void*)w32_dx_notimpl_16,
+    (void*)w32_dx_notimpl_17,
+    (void*)w32_dx_notimpl_18,
+    (void*)w32_dx_notimpl_19,
+    (void*)w32_dx_notimpl_20,
+    (void*)w32_dx_notimpl_21,
+    (void*)w32_dx_notimpl_22,
+    (void*)w32_dx_notimpl_23,
+    (void*)w32_dx_notimpl_24,
+    (void*)w32_dx_notimpl_25,
+    (void*)w32_dx_notimpl_26,
+    (void*)w32_dx_notimpl_27,
+    (void*)w32_dx_notimpl_28,
+    (void*)w32_dx_notimpl_29,
+    (void*)w32_dx_notimpl_30,
+    (void*)w32_dx_notimpl_31,
+    (void*)w32_dx_notimpl_32,
+    (void*)w32_dx_notimpl_33,
+    (void*)w32_dx_notimpl_34,
+    (void*)w32_dx_notimpl_35,
+    (void*)w32_dx_notimpl_36,
+    (void*)w32_dx_notimpl_37,
+    (void*)w32_dx_notimpl_38,
+    (void*)w32_dx_notimpl_39,
+    (void*)w32_dx_notimpl_40,
+    (void*)w32_dx_notimpl_41,
+    (void*)w32_dx_notimpl_42,
+    (void*)w32_dx_notimpl_43,
+    (void*)w32_dx_notimpl_44,
+    (void*)w32_dx_notimpl_45,
+    (void*)w32_dx_notimpl_46,
+    (void*)w32_dx_notimpl_47,
+    (void*)w32_dx_notimpl_48,
+    (void*)w32_dx_notimpl_49,
+    (void*)w32_dx_notimpl_50,
+    (void*)w32_dx_notimpl_51,
+    (void*)w32_dx_notimpl_52,
+    (void*)w32_dx_notimpl_53,
+    (void*)w32_dx_notimpl_54,
+    (void*)w32_dx_notimpl_55,
+    (void*)w32_dx_notimpl_56,
+    (void*)w32_dx_notimpl_57,
+    (void*)w32_dx_notimpl_58,
+    (void*)w32_dx_notimpl_59,
+    (void*)w32_dx_notimpl_60,
+    (void*)w32_dx_notimpl_61,
+    (void*)w32_dx_notimpl_62,
+    (void*)w32_dx_notimpl_63,
+    (void*)w32_dx_notimpl_64,
+    (void*)w32_dx_notimpl_65,
+    (void*)w32_dx_notimpl_66,
+    (void*)w32_dx_notimpl_67,
+    (void*)w32_dx_notimpl_68,
+    (void*)w32_dx_notimpl_69,
+    (void*)w32_dx_notimpl_70,
+    (void*)w32_dx_notimpl_71,
+    (void*)w32_dx_notimpl_72,
+    (void*)w32_dx_notimpl_73,
+    (void*)w32_dx_notimpl_74,
+    (void*)w32_dx_notimpl_75,
+    (void*)w32_dx_notimpl_76,
+    (void*)w32_dx_notimpl_77,
+    (void*)w32_dx_notimpl_78,
+    (void*)w32_dx_notimpl_79,
+    (void*)w32_dx_notimpl_80,
+    (void*)w32_dx_notimpl_81,
+    (void*)w32_dx_notimpl_82,
+    (void*)w32_dx_notimpl_83,
+    (void*)w32_dx_notimpl_84,
+    (void*)w32_dx_notimpl_85,
+    (void*)w32_dx_notimpl_86,
+    (void*)w32_dx_notimpl_87,
+    (void*)w32_dx_notimpl_88,
+    (void*)w32_dx_notimpl_89,
+    (void*)w32_dx_notimpl_90,
+    (void*)w32_dx_notimpl_91,
+    (void*)w32_dx_notimpl_92,
+    (void*)w32_dx_notimpl_93,
+    (void*)w32_dx_notimpl_94,
+    (void*)w32_dx_notimpl_95,
+    (void*)w32_dx_notimpl_96,
+    (void*)w32_dx_notimpl_97,
+    (void*)w32_dx_notimpl_98,
+    (void*)w32_dx_notimpl_99,
+    (void*)w32_dx_notimpl_100,
+    (void*)w32_dx_notimpl_101,
+    (void*)w32_dx_notimpl_102,
+    (void*)w32_dx_notimpl_103,
+    (void*)w32_dx_notimpl_104,
+    (void*)w32_dx_notimpl_105,
+    (void*)w32_dx_notimpl_106,
+    (void*)w32_dx_notimpl_107,
+    (void*)w32_dx_notimpl_108,
+    (void*)w32_dx_notimpl_109,
+    (void*)w32_dx_notimpl_110,
+    (void*)w32_dx_notimpl_111,
+    (void*)w32_dx_notimpl_112,
+    (void*)w32_dx_notimpl_113,
+    (void*)w32_dx_notimpl_114,
+    (void*)w32_dx_notimpl_115,
+    (void*)w32_dx_notimpl_116,
+    (void*)w32_dx_notimpl_117,
+    (void*)w32_dx_notimpl_118,
+    (void*)w32_dx_notimpl_119,
+    (void*)w32_dx_notimpl_120,
+    (void*)w32_dx_notimpl_121,
+    (void*)w32_dx_notimpl_122,
+    (void*)w32_dx_notimpl_123,
+    (void*)w32_dx_notimpl_124,
+    (void*)w32_dx_notimpl_125,
+    (void*)w32_dx_notimpl_126,
+    (void*)w32_dx_notimpl_127,
+    (void*)w32_dx_notimpl_128,
+    (void*)w32_dx_notimpl_129,
+    (void*)w32_dx_notimpl_130,
+    (void*)w32_dx_notimpl_131,
+    (void*)w32_dx_notimpl_132,
+    (void*)w32_dx_notimpl_133,
+    (void*)w32_dx_notimpl_134,
+    (void*)w32_dx_notimpl_135,
+    (void*)w32_dx_notimpl_136,
+    (void*)w32_dx_notimpl_137,
+    (void*)w32_dx_notimpl_138,
+    (void*)w32_dx_notimpl_139
+};
 static void w32_dx_fill_vtbl(void** vtbl, int count) {
     for (int i = 0; i < count; ++i)
-        vtbl[i] = (void*)w32_dx_notimpl;
+        vtbl[i] = i >= 3 && i < 140 ? w32_dx_notimpl_slots[i - 3]
+                                    : (void*)w32_dx_notimpl;
     vtbl[0] = (void*)w32_dx_query_interface;
     vtbl[1] = (void*)w32_dx_add_ref;
     vtbl[2] = (void*)w32_dx_release;
@@ -2285,13 +2986,65 @@ W32_DX_API void w32_dx_unregister_device_removed(void* self,
     (void)self; (void)cookie;
 }
 
-// Direct2D / DirectWrite minimal object model: factory, device
-// and device-context objects with real refcounts. Drawing calls
-// are accepted (S_OK) but do not rasterise yet; that limit is
-// documented in docs/explorer-compatibility.md.
+// Direct2D software rasteriser (narrow but real): bitmaps keep
+// their pixels, solid brushes keep their colour, and a device
+// context draws into its target -- either a bitmap set with
+// SetTarget, a DXGI surface, or a Composition drawing surface
+// handed over through ICompositionDrawingSurfaceInterop.
+// Implemented: CreateBitmap (initial data), CreateSolidColorBrush,
+// Clear, FillRectangle, DrawRectangle, DrawBitmap (both
+// ID2D1RenderTarget and ID2D1DeviceContext forms), BeginDraw /
+// EndDraw, SetTarget/GetTarget, GetSize/GetPixelSize. Other
+// slots return E_NOTIMPL instead of discarding work with S_OK.
 W32_DX_API w32_hresult w32_dx_ok(void* self) {
     (void)self;
     return W32_S_OK;
+}
+static int w32_dx_d2d_clamp255(float v) {
+    int i = (int)(v * 255.0f + 0.5f);
+    return i < 0 ? 0 : i > 255 ? 255 : i;
+}
+static w32_u32 w32_dx_d2d_premul(float r, float g, float b, float a) {
+    int ai = w32_dx_d2d_clamp255(a);
+    int ri = w32_dx_d2d_clamp255(r) * ai / 255;
+    int gi = w32_dx_d2d_clamp255(g) * ai / 255;
+    int bi = w32_dx_d2d_clamp255(b) * ai / 255;
+    return ((w32_u32)ai << 24) | ((w32_u32)ri << 16) |
+           ((w32_u32)gi << 8) | (w32_u32)bi;
+}
+static void w32_dx_d2d_blend(struct W32DxState* ctx, int x, int y,
+                             w32_u32 src_premul, float opacity) {
+    if (!ctx->d2d_pixels) return;
+    x += ctx->d2d_offset_x;
+    y += ctx->d2d_offset_y;
+    if (x < ctx->d2d_clip_x || y < ctx->d2d_clip_y ||
+        x >= ctx->d2d_clip_x + ctx->d2d_clip_w ||
+        y >= ctx->d2d_clip_y + ctx->d2d_clip_h)
+        return;
+    int sa = (int)(src_premul >> 24);
+    if (opacity < 1.0f) {
+        if (opacity <= 0.0f) return;
+        int scale = w32_dx_d2d_clamp255(opacity);
+        sa = sa * scale / 255;
+        int r = (int)((src_premul >> 16) & 0xFF) * scale / 255;
+        int g = (int)((src_premul >> 8) & 0xFF) * scale / 255;
+        int b = (int)(src_premul & 0xFF) * scale / 255;
+        src_premul = ((w32_u32)sa << 24) | ((w32_u32)r << 16) |
+                     ((w32_u32)g << 8) | (w32_u32)b;
+    }
+    if (sa <= 0) return;
+    w32_u32* dst = &ctx->d2d_pixels[y * ctx->d2d_stride + x];
+    if (sa >= 255) { *dst = src_premul; return; }
+    int inv = 255 - sa;
+    int r = (int)((src_premul >> 16) & 0xFF) +
+            (int)((*dst >> 16) & 0xFF) * inv / 255;
+    int g = (int)((src_premul >> 8) & 0xFF) +
+            (int)((*dst >> 8) & 0xFF) * inv / 255;
+    int b = (int)(src_premul & 0xFF) +
+            (int)(*dst & 0xFF) * inv / 255;
+    int a = sa + (int)(*dst >> 24) * inv / 255;
+    *dst = ((w32_u32)a << 24) | ((w32_u32)r << 16) |
+           ((w32_u32)g << 8) | (w32_u32)b;
 }
 W32_DX_API void w32_dx_d2d_get_factory(void* self, void** factory) {
     (void)self;
@@ -2299,11 +3052,16 @@ W32_DX_API void w32_dx_d2d_get_factory(void* self, void** factory) {
     struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_FACTORY);
     *factory = st ? w32_dx_wrap(st, (void*)0) : (void*)0;
 }
+static struct W32DxState* w32_dx_d2d_context_new(void) {
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_CONTEXT);
+    if (st) st->d2d_opacity = 1.0f;
+    return st;
+}
 W32_DX_API w32_hresult w32_dx_d2d_create_context(
     void* self, w32_u32 options, void** context) {
     (void)self; (void)options;
     if (!context) return W32_E_POINTER;
-    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_CONTEXT);
+    struct W32DxState* st = w32_dx_d2d_context_new();
     if (!st) return W32_E_OUTOFMEMORY;
     *context = w32_dx_wrap(st, (void*)0);
     return *context ? W32_S_OK : W32_E_OUTOFMEMORY;
@@ -2322,12 +3080,260 @@ W32_DX_API w32_hresult w32_D2D1CreateDevice(void* dxgi_device,
 }
 W32_DX_API w32_hresult w32_D2D1CreateDeviceContext(
     void* surface, const void* properties, void** context) {
-    (void)surface; (void)properties;
+    (void)properties;
     if (!context) return W32_E_POINTER;
-    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_CONTEXT);
+    struct W32DxState* st = w32_dx_d2d_context_new();
     if (!st) return W32_E_OUTOFMEMORY;
+    struct W32DxState* surf = w32_dx_state_of(surface);
+    if (surf && surf->data && surf->width > 0 && surf->height > 0) {
+        st->d2d_pixels = (w32_u32*)surf->data;
+        st->d2d_stride = surf->width;
+        st->d2d_clip_w = surf->width;
+        st->d2d_clip_h = surf->height;
+        st->width = surf->width;
+        st->height = surf->height;
+    }
     *context = w32_dx_wrap(st, (void*)0);
     return *context ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+// Composition drawing-surface hook (win32_winui.h).
+static void* w32_dx_d2d_context_for_surface(w32_u32* pixels,
+                                            int stride, int w, int h,
+                                            int ox, int oy) {
+    struct W32DxState* st = w32_dx_d2d_context_new();
+    if (!st) return (void*)0;
+    st->d2d_pixels = pixels;
+    st->d2d_stride = stride;
+    st->d2d_offset_x = ox;
+    st->d2d_offset_y = oy;
+    st->d2d_clip_x = ox;
+    st->d2d_clip_y = oy;
+    st->d2d_clip_w = w - ox;
+    st->d2d_clip_h = h - oy;
+    st->width = w;
+    st->height = h;
+    return w32_dx_wrap(st, (void*)0);
+}
+W32_DX_API w32_hresult w32_dx_d2d_create_bitmap(
+    void* self, unsigned long size, const void* src_data,
+    w32_u32 pitch, const void* properties, void** bitmap) {
+    (void)self;
+    if (!bitmap) return W32_E_POINTER;
+    *bitmap = (void*)0;
+    int w = (int)(size & 0xFFFFFFFFu);
+    int h = (int)(size >> 32);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192)
+        return W32_E_INVALIDARG;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_BITMAP);
+    if (!st) return W32_E_OUTOFMEMORY;
+    st->width = w;
+    st->height = h;
+    st->data = (unsigned char*)w32_alloc(w * h * 4, 1);
+    if (!st->data) return W32_E_OUTOFMEMORY;
+    st->data_size = w * h * 4;
+    st->bytes_per_pixel = 4;
+    w32_u32 format = properties
+        ? *(const w32_u32*)properties : 87; // B8G8R8A8
+    st->format = format;
+    if (src_data) {
+        const unsigned char* src = (const unsigned char*)src_data;
+        int row = pitch ? (int)pitch : w * 4;
+        w32_u32* dst = (w32_u32*)st->data;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const unsigned char* q = src + y * row + x * 4;
+                int a = q[3], r, g, b;
+                if (format == 28 || format == 29) { // R8G8B8A8
+                    r = q[0]; g = q[1]; b = q[2];
+                } else { // B8G8R8A8 and friends
+                    b = q[0]; g = q[1]; r = q[2];
+                }
+                dst[y * w + x] = ((w32_u32)a << 24) |
+                                 ((w32_u32)r << 16) |
+                                 ((w32_u32)g << 8) | (w32_u32)b;
+            }
+        }
+    }
+    *bitmap = w32_dx_wrap(st, (void*)0);
+    return *bitmap ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API w32_hresult w32_dx_d2d_create_brush(
+    void* self, const float* color, const void* properties,
+    void** brush) {
+    (void)self; (void)properties;
+    if (!brush) return W32_E_POINTER;
+    *brush = (void*)0;
+    struct W32DxState* st = w32_dx_state_new(W32_DX_D2D_BRUSH);
+    if (!st) return W32_E_OUTOFMEMORY;
+    st->d2d_opacity = 1.0f;
+    if (color) {
+        st->d2d_color[0] = color[0];
+        st->d2d_color[1] = color[1];
+        st->d2d_color[2] = color[2];
+        st->d2d_color[3] = color[3];
+    }
+    *brush = w32_dx_wrap(st, (void*)0);
+    return *brush ? W32_S_OK : W32_E_OUTOFMEMORY;
+}
+W32_DX_API void w32_dx_d2d_brush_set_color(void* self,
+                                           const float* color) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    if (!st || !color) return;
+    st->d2d_color[0] = color[0];
+    st->d2d_color[1] = color[1];
+    st->d2d_color[2] = color[2];
+    st->d2d_color[3] = color[3];
+}
+W32_DX_API void w32_dx_d2d_brush_set_opacity(void* self, float opacity) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    if (st) st->d2d_opacity = opacity;
+}
+W32_DX_API void w32_dx_d2d_clear(void* self, const float* color) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    if (!ctx || !ctx->d2d_pixels) return;
+    w32_u32 px = color
+        ? w32_dx_d2d_premul(color[0], color[1], color[2], color[3])
+        : 0;
+    for (int y = 0; y < ctx->d2d_clip_h; ++y)
+        for (int x = 0; x < ctx->d2d_clip_w; ++x)
+            ctx->d2d_pixels[(ctx->d2d_clip_y + y) * ctx->d2d_stride +
+                            ctx->d2d_clip_x + x] = px;
+}
+static void w32_dx_d2d_fill_rect_impl(struct W32DxState* ctx,
+                                      const float* rect, void* brush,
+                                      int outline, float stroke) {
+    if (!ctx || !rect) return;
+    struct W32DxState* br = w32_dx_state_of(brush);
+    if (!br || br->kind != W32_DX_D2D_BRUSH) return;
+    int x0 = (int)rect[0], y0 = (int)rect[1];
+    int x1 = (int)(rect[2] + 0.5f), y1 = (int)(rect[3] + 0.5f);
+    int sw = stroke > 0.5f ? (int)(stroke + 0.5f) : 1;
+    w32_u32 px = w32_dx_d2d_premul(br->d2d_color[0], br->d2d_color[1],
+                                   br->d2d_color[2], br->d2d_color[3]);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            if (outline && x >= x0 + sw && x < x1 - sw &&
+                y >= y0 + sw && y < y1 - sw)
+                continue;
+            w32_dx_d2d_blend(ctx, x, y, px, br->d2d_opacity);
+        }
+}
+W32_DX_API void w32_dx_d2d_fill_rectangle(void* self,
+                                          const float* rect,
+                                          void* brush) {
+    w32_dx_d2d_fill_rect_impl(w32_dx_state_of(self), rect, brush, 0,
+                              0.0f);
+}
+W32_DX_API void w32_dx_d2d_draw_rectangle(void* self,
+                                          const float* rect,
+                                          void* brush, float stroke,
+                                          void* style) {
+    (void)style;
+    w32_dx_d2d_fill_rect_impl(w32_dx_state_of(self), rect, brush, 1,
+                              stroke);
+}
+W32_DX_API void w32_dx_d2d_draw_bitmap(void* self, void* bitmap,
+                                       const float* dest, float opacity,
+                                       w32_u32 interpolation,
+                                       const float* src_rect,
+                                       const void* perspective) {
+    (void)interpolation; (void)perspective;
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    struct W32DxState* bmp = w32_dx_state_of(bitmap);
+    if (!ctx || !bmp || bmp->kind != W32_DX_D2D_BITMAP || !bmp->data)
+        return;
+    float dx0 = 0, dy0 = 0, dx1 = (float)bmp->width;
+    float dy1 = (float)bmp->height;
+    if (dest) {
+        dx0 = dest[0]; dy0 = dest[1]; dx1 = dest[2]; dy1 = dest[3];
+    }
+    float sx0 = 0, sy0 = 0, sx1 = (float)bmp->width;
+    float sy1 = (float)bmp->height;
+    if (src_rect) {
+        sx0 = src_rect[0]; sy0 = src_rect[1];
+        sx1 = src_rect[2]; sy1 = src_rect[3];
+    }
+    int dw = (int)(dx1 - dx0 + 0.5f), dh = (int)(dy1 - dy0 + 0.5f);
+    int sw = (int)(sx1 - sx0 + 0.5f), sh = (int)(sy1 - sy0 + 0.5f);
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    const w32_u32* pixels = (const w32_u32*)bmp->data;
+    for (int y = 0; y < dh; ++y) {
+        int sy = (int)sy0 + y * sh / dh;
+        if (sy < 0 || sy >= bmp->height) continue;
+        for (int x = 0; x < dw; ++x) {
+            int sx = (int)sx0 + x * sw / dw;
+            if (sx < 0 || sx >= bmp->width) continue;
+            w32_dx_d2d_blend(ctx, (int)dx0 + x, (int)dy0 + y,
+                             pixels[sy * bmp->width + sx], opacity);
+        }
+    }
+}
+W32_DX_API void w32_dx_d2d_begin_draw(void* self) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    if (ctx) ctx->d2d_drawing = 1;
+}
+W32_DX_API w32_hresult w32_dx_d2d_end_draw(void* self, w32_u64* tag1,
+                                           w32_u64* tag2) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    if (tag1) *tag1 = 0;
+    if (tag2) *tag2 = 0;
+    if (ctx) ctx->d2d_drawing = 0;
+    return W32_S_OK;
+}
+W32_DX_API void w32_dx_d2d_set_target(void* self, void* target) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    if (!ctx) return;
+    struct W32DxState* bmp = w32_dx_state_of(target);
+    ctx->d2d_target = bmp;
+    if (bmp && bmp->data && bmp->width > 0) {
+        ctx->d2d_pixels = (w32_u32*)bmp->data;
+        ctx->d2d_stride = bmp->width;
+        ctx->d2d_offset_x = 0;
+        ctx->d2d_offset_y = 0;
+        ctx->d2d_clip_x = 0;
+        ctx->d2d_clip_y = 0;
+        ctx->d2d_clip_w = bmp->width;
+        ctx->d2d_clip_h = bmp->height;
+        ctx->width = bmp->width;
+        ctx->height = bmp->height;
+    } else if (!target) {
+        ctx->d2d_pixels = (w32_u32*)0;
+    }
+}
+W32_DX_API void w32_dx_d2d_get_target(void* self, void** target) {
+    struct W32DxState* ctx = w32_dx_state_of(self);
+    if (!target) return;
+    *target = ctx && ctx->d2d_target
+        ? w32_dx_wrap(ctx->d2d_target, (void*)0) : (void*)0;
+}
+W32_DX_API unsigned long w32_dx_d2d_get_size(void* self) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    float w = st ? (float)st->width : 0.0f;
+    float h = st ? (float)st->height : 0.0f;
+    union { float f; w32_u32 u; } a, b;
+    a.f = w; b.f = h;
+    return ((unsigned long)b.u << 32) | a.u;
+}
+W32_DX_API unsigned long w32_dx_d2d_get_pixel_size(void* self) {
+    struct W32DxState* st = w32_dx_state_of(self);
+    unsigned long w = st && st->width > 0 ? (unsigned long)st->width : 0;
+    unsigned long h = st && st->height > 0 ? (unsigned long)st->height : 0;
+    return (h << 32) | w;
+}
+W32_DX_API w32_hresult w32_dx_d2d_create_bitmap_dxgi(
+    void* self, void* surface, const void* properties,
+    void** bitmap) {
+    (void)self; (void)properties;
+    if (!bitmap) return W32_E_POINTER;
+    *bitmap = (void*)0;
+    struct W32DxState* surf = w32_dx_state_of(surface);
+    if (!surf || !surf->data || surf->width <= 0 || surf->height <= 0)
+        return W32_E_INVALIDARG;
+    unsigned long size = ((unsigned long)surf->height << 32) |
+                         (unsigned long)surf->width;
+    return w32_dx_d2d_create_bitmap(self, size, surf->data,
+                                    (w32_u32)(surf->width * 4),
+                                    properties, bitmap);
 }
 static void w32_dx_init_vtbls(void) {
     if (w32_dx_vtbls_ready) return;
@@ -2386,18 +3392,84 @@ static void w32_dx_init_vtbls(void) {
     w32_dx_fill_vtbl(w32_dx_d2d_device_vtbl, 20);
     w32_dx_fill_vtbl(w32_dx_d2d_context_vtbl, 140);
     w32_dx_fill_vtbl(w32_dx_dwrite_factory_vtbl, 40);
-    for (int i = 3; i < 40; ++i) {
-        w32_dx_d2d_factory_vtbl[i] = (void*)w32_dx_ok;
-        w32_dx_dwrite_factory_vtbl[i] = (void*)w32_dx_ok;
-    }
-    for (int i = 3; i < 20; ++i)
-        w32_dx_d2d_device_vtbl[i] = (void*)w32_dx_ok;
-    for (int i = 3; i < 140; ++i)
-        w32_dx_d2d_context_vtbl[i] = (void*)w32_dx_ok;
-    // ID2D1Resource::GetFactory, ID2D1Device::CreateDeviceContext
+    w32_dx_fill_vtbl(w32_dx_dwrite_object_vtbl, 80);
+    // IDWriteFactory slots.
+    w32_dx_dwrite_factory_vtbl[3] =
+        (void*)w32_dx_dwrite_create_generic2;
+    w32_dx_dwrite_factory_vtbl[10] =
+        (void*)w32_dx_dwrite_create_generic;
+    w32_dx_dwrite_factory_vtbl[11] =
+        (void*)w32_dx_dwrite_create_generic2;
+    w32_dx_dwrite_factory_vtbl[12] =
+        (void*)w32_dx_dwrite_create_generic;
+    w32_dx_dwrite_factory_vtbl[15] =
+        (void*)w32_dx_dwrite_create_format;
+    w32_dx_dwrite_factory_vtbl[16] =
+        (void*)w32_dx_dwrite_create_generic;
+    w32_dx_dwrite_factory_vtbl[17] =
+        (void*)w32_dx_dwrite_create_generic;
+    w32_dx_dwrite_factory_vtbl[18] =
+        (void*)w32_dx_dwrite_create_layout;
+    w32_dx_dwrite_factory_vtbl[20] =
+        (void*)w32_dx_dwrite_create_generic2;
+    w32_dx_dwrite_factory_vtbl[21] =
+        (void*)w32_dx_dwrite_create_generic;
+    // IDWriteTextFormat/TextLayout slots used by shell text.
+    w32_dx_dwrite_object_vtbl[25] =
+        (void*)w32_dx_dwrite_get_font_size;
+    w32_dx_dwrite_object_vtbl[35] =
+        (void*)w32_dx_dwrite_set_font_size;
+    w32_dx_dwrite_object_vtbl[50] =
+        (void*)w32_dx_dwrite_get_font_size;
+    w32_dx_dwrite_object_vtbl[60] =
+        (void*)w32_dx_dwrite_get_metrics;
+    w32_dx_dwrite_object_vtbl[63] =
+        (void*)w32_dx_dwrite_determine_min_width;
+    // Factory/DirectWrite slots stay E_NOTIMPL until implemented.
+    w32_dx_fill_vtbl(w32_dx_d2d_bitmap_vtbl, 20);
+    w32_dx_fill_vtbl(w32_dx_d2d_brush_vtbl, 20);
+    // ID2D1Resource::GetFactory, ID2D1Device::CreateDeviceContext.
+    // Unimplemented D2D slots stay E_NOTIMPL (fill_vtbl default).
     w32_dx_d2d_device_vtbl[3] = (void*)w32_dx_d2d_get_factory;
     w32_dx_d2d_device_vtbl[4] = (void*)w32_dx_d2d_create_context;
+    // ID2D1Device::Set/GetMaximumTextureMemory, ClearResources;
+    // ID2D1Device1::CreateDeviceContext (slot 8).
+    w32_dx_d2d_device_vtbl[5] = (void*)w32_dx_ok;
+    w32_dx_d2d_device_vtbl[6] = (void*)w32_dx_ok;
+    w32_dx_d2d_device_vtbl[7] = (void*)w32_dx_ok;
+    w32_dx_d2d_device_vtbl[8] = (void*)w32_dx_d2d_create_context;
     w32_dx_d2d_context_vtbl[3] = (void*)w32_dx_d2d_get_factory;
+    w32_dx_d2d_context_vtbl[4] = (void*)w32_dx_d2d_create_bitmap;
+    w32_dx_d2d_context_vtbl[8] = (void*)w32_dx_d2d_create_brush;
+    w32_dx_d2d_context_vtbl[16] = (void*)w32_dx_d2d_draw_rectangle;
+    w32_dx_d2d_context_vtbl[17] = (void*)w32_dx_d2d_fill_rectangle;
+    w32_dx_d2d_context_vtbl[26] = (void*)w32_dx_d2d_draw_bitmap;
+    w32_dx_d2d_context_vtbl[47] = (void*)w32_dx_d2d_clear;
+    w32_dx_d2d_context_vtbl[48] = (void*)w32_dx_d2d_begin_draw;
+    w32_dx_d2d_context_vtbl[49] = (void*)w32_dx_d2d_end_draw;
+    w32_dx_d2d_context_vtbl[53] = (void*)w32_dx_d2d_get_size;
+    w32_dx_d2d_context_vtbl[54] = (void*)w32_dx_d2d_get_pixel_size;
+    // ID2D1DeviceContext additions.
+    w32_dx_d2d_context_vtbl[57] = (void*)w32_dx_d2d_create_bitmap;
+    w32_dx_d2d_context_vtbl[62] =
+        (void*)w32_dx_d2d_create_bitmap_dxgi;
+    w32_dx_d2d_context_vtbl[74] = (void*)w32_dx_d2d_set_target;
+    w32_dx_d2d_context_vtbl[75] = (void*)w32_dx_d2d_get_target;
+    w32_dx_d2d_context_vtbl[85] = (void*)w32_dx_d2d_draw_bitmap;
+    // ID2D1DeviceContext5 SVG document slots.
+    w32_dx_d2d_context_vtbl[115] = (void*)w32_dx_d2d_create_svg;
+    w32_dx_d2d_context_vtbl[116] = (void*)w32_dx_d2d_draw_svg;
+    w32_dx_d2d_context_vtbl[117] =
+        (void*)w32_dx_d2d_create_color_context;
+    w32_dx_d2d_context_vtbl[118] =
+        (void*)w32_dx_d2d_create_color_context;
+    // ID2D1Bitmap / ID2D1SolidColorBrush.
+    w32_dx_d2d_bitmap_vtbl[3] = (void*)w32_dx_d2d_get_factory;
+    w32_dx_d2d_bitmap_vtbl[4] = (void*)w32_dx_d2d_get_size;
+    w32_dx_d2d_bitmap_vtbl[5] = (void*)w32_dx_d2d_get_pixel_size;
+    w32_dx_d2d_brush_vtbl[3] = (void*)w32_dx_d2d_get_factory;
+    w32_dx_d2d_brush_vtbl[4] = (void*)w32_dx_d2d_brush_set_opacity;
+    w32_dx_d2d_brush_vtbl[6] = (void*)w32_dx_d2d_brush_set_color;
     // ID3D11Device
     w32_dx_fill_vtbl(w32_dx_device_vtbl, 90);
     w32_dx_device_vtbl[3] = (void*)w32_dx_create_buffer;
