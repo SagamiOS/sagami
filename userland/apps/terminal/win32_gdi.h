@@ -669,6 +669,40 @@ static W32_API int w32_GetTextExtentPoint32W(
         print("\n"); } }
     return ok;
 }
+static W32_API int w32_GetTextExtentExPointA(
+    void* hdc, const char* text, int length, int max_width,
+    int* fit, int* dx, struct W32Size* size) {
+    struct W32DC* dc = w32_dc_of(hdc);
+    if (!size || !text) return 0;
+    if (length < 0) { length = 0; while (text[length]) ++length; }
+    int fh = dc ? w32_dc_font_height(dc) : 15;
+    int fitted = 0;
+    for (int i = 1; i <= length; ++i) {
+        int w = w32_text_width_scaled(text, i, fh);
+        if (dx) dx[i - 1] = w;
+        if (max_width <= 0 || w <= max_width) fitted = i;
+    }
+    if (fit) *fit = max_width > 0 ? fitted : length;
+    size->cx = w32_text_width_scaled(text, length, fh);
+    size->cy = fh;
+    return 1;
+}
+static W32_API int w32_GetTextExtentExPointW(
+    void* hdc, const unsigned short* text, int length,
+    int max_width, int* fit, int* dx, struct W32Size* size) {
+    if (!text || !size) return 0;
+    if (length < 0) length = w32_wstrlen(text);
+    unsigned short wide[512];
+    if (length > 511) length = 511;
+    for (int i = 0; i < length; ++i) wide[i] = text[i];
+    wide[length] = 0;
+    char buf[1536];
+    w32_copy_wstr(buf, (int)sizeof(buf), wide);
+    int narrow_len = 0;
+    while (buf[narrow_len]) ++narrow_len;
+    return w32_GetTextExtentExPointA(hdc, buf, narrow_len,
+                                     max_width, fit, dx, size);
+}
 static W32_API int w32_Rectangle(void* hdc, int left, int top, int right,
                                  int bottom) {
     struct W32DC* dc = w32_dc_of(hdc);

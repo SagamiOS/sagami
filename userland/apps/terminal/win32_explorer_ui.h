@@ -2466,6 +2466,29 @@ static W32_API w32_hresult w32_DrawThemeText(
                                flags, &copy,
                                (const struct W32DttOptions*)0);
 }
+static W32_API w32_hresult w32_GetThemeTextExtent(
+    void* theme, void* hdc, int part, int state,
+    const unsigned short* text, int length, w32_u32 flags,
+    const struct W32Rect* bounding, struct W32Rect* extent) {
+    (void)part; (void)state;
+    struct W32Theme* t = w32_ui_theme_of(theme);
+    if (!t || !hdc || !text || !extent) return W32_E_INVALIDARG;
+    if (length < 0) length = w32_wstrlen(text);
+    unsigned short wide[512];
+    if (length > 511) length = 511;
+    for (int i = 0; i < length; ++i) wide[i] = text[i];
+    wide[length] = 0;
+    char buf[1024];
+    w32_copy_wstr(buf, (int)sizeof(buf), wide);
+    struct W32Rect rect = bounding ? *bounding
+                                  : (struct W32Rect){0, 0, 0, 0};
+    // Measure with DT_CALCRECT; a zero-width bounding rect means
+    // "natural width", so widen it before measuring.
+    if (rect.right - rect.left <= 0) rect.right = rect.left + 4096;
+    w32_DrawTextA(hdc, buf, -1, &rect, flags | 0x400u);
+    *extent = rect;
+    return W32_S_OK;
+}
 static W32_API w32_hresult w32_DrawThemeParentBackground(
     void* hwnd, void* hdc, const struct W32Rect* rect) {
     struct W32DC* dc = w32_dc_of(hdc);

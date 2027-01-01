@@ -1599,8 +1599,14 @@ static W32_API int w32_MoveWindow(void* hwnd, int x, int y, int w, int h,
         w32_invalidate_all_tops();
         w32_present_full();
     } else {
-        w32_invalidate(w32_top_ancestor(index));
-        w32_present_full();
+        // Children receive WM_MOVE/WM_SIZE too (Windows does);
+        // without this a child laid out from WM_SIZE keeps its
+        // initial 0 size forever when the parent uses MoveWindow.
+        w32_notify_rect_changed(index, ox, oy, ow, oh);
+        if (w32_win(index)) {
+            w32_invalidate(w32_top_ancestor(index));
+            w32_present_full();
+        }
     }
     return 1;
 }
@@ -3628,8 +3634,18 @@ static W32_API w32_i64 w32_SendMessageA(void* hwnd, w32_u32 message,
         print(" msg="); w32_trace_hex32(message);
         print(" wparam="); w32_trace_hex32((w32_u32)wparam);
         print("\n"); } }
+    if ((unsigned long)hwnd == 0xFFFFul) {
+        // HWND_BROADCAST: deliver to every top-level window
+        // (TaskbarCreated and friends).
+        w32_i64 result = 0;
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+            struct W32Window* top = w32_win(i);
+            if (top && top->parent < 0)
+                result = w32_send(i, message, wparam, lparam);
+        }
+        return result;
+    }
     if (index < 0) return 0;
-    // Broadcast (HWND_BROADCAST = 0xFFFF) is not modelled.
     return w32_send(index, message, wparam, lparam);
 }
 static W32_API w32_i64 w32_SendMessageW(void* hwnd, w32_u32 message,
@@ -3663,6 +3679,14 @@ static W32_API int w32_PostMessageA(void* hwnd, w32_u32 message,
         print(" msg="); w32_trace_hex32(message);
         print(" wparam="); w32_trace_hex32((w32_u32)wparam);
         print("\n"); } }
+    if ((unsigned long)hwnd == 0xFFFFul) {
+        for (int i = 0; i < W32_MAX_WINDOWS; ++i) {
+            struct W32Window* top = w32_win(i);
+            if (top && top->parent < 0)
+                w32_post(i, message, wparam, lparam);
+        }
+        return 1;
+    }
     if (index < 0) index = w32_top_index;
     w32_post(index, message, wparam, lparam);
     return 1;
