@@ -2270,10 +2270,71 @@ static W32_API w32_hresult w32_DrawThemeBackground(
     }
     int w = rect->right - rect->left;
     int h = rect->bottom - rect->top;
-    w32_fill_rect(&c, rect->left, rect->top, w, h,
-                  w32_colorref(w32_ui_theme_fill_color(t, part, state)));
-    w32_frame_rect(&c, rect->left, rect->top, w, h,
-                   w32_rgb(160, 160, 160));
+    if (w32_paint_trace_count < 300) {
+        print("win32 trace: paint DrawThemeBackground theme=");
+        print(t->class_name);
+        print(" part="); print_uint((unsigned int)part);
+        print(" state="); print_uint((unsigned int)state);
+        print("\n");
+    }
+    W32_PAINT_TRACE("DrawThemeBackground", rect->left, rect->top,
+                    w, h, (unsigned int)part);
+    if (w32_paint_trace_count < 300) {
+        print("win32 trace: paint DrawThemeDC win=");
+        w32_trace_int(dc->window_index);
+        print(" origin="); w32_trace_int(dc->origin_x);
+        print(","); w32_trace_int(dc->origin_y);
+        print(" viewport="); w32_trace_int(dc->viewport_org_x);
+        print(","); w32_trace_int(dc->viewport_org_y);
+        print(" windoworg="); w32_trace_int(dc->window_org_x);
+        print(","); w32_trace_int(dc->window_org_y);
+        print(" canvas="); w32_trace_int(c.origin_x);
+        print(","); w32_trace_int(c.origin_y);
+        print(" "); w32_trace_int(c.width);
+        print("x"); w32_trace_int(c.height);
+        print(" clip="); w32_trace_int(c.clip_x0);
+        print(","); w32_trace_int(c.clip_y0);
+        print("-"); w32_trace_int(c.clip_x1);
+        print(","); w32_trace_int(c.clip_y1);
+        print("\n");
+    }
+    if (clip && w32_paint_trace_count < 300)
+        W32_PAINT_TRACE("DrawThemeClip", clip->left, clip->top,
+                        clip->right - clip->left,
+                        clip->bottom - clip->top, 0);
+    if (w32_ui_theme_is(t, "TaskbarPearl")) {
+        // The Start pearl: a four-pane window glyph on a
+        // transparent ground (the taskbar shows through), white
+        // at rest and brighter on the accent when hot/pressed.
+        // Filling the rect with a button face and framing it --
+        // the generic part drawing -- is not the pearl.
+        if (state >= 2)
+            w32_fill_rect(&c, rect->left - 14, rect->top - 7,
+                          w + 28, h + 14,
+                          state >= 3 ? w32_rgb(0, 90, 158)
+                                     : w32_rgb(43, 43, 43));
+        int gap = w >= 14 ? 2 : 1;
+        int left_w = (w - gap) * 42 / 100;
+        int right_w = w - gap - left_w;
+        int top_h = (h - gap) * 46 / 100;
+        int bottom_h = h - gap - top_h;
+        w32_u32 glyph = state >= 2 ? w32_rgb(255, 255, 255)
+                                   : w32_rgb(242, 242, 242);
+        w32_fill_rect(&c, rect->left, rect->top, left_w, top_h, glyph);
+        w32_fill_rect(&c, rect->left + left_w + gap, rect->top,
+                      right_w, top_h, glyph);
+        w32_fill_rect(&c, rect->left, rect->top + top_h + gap,
+                      left_w, bottom_h, glyph);
+        w32_fill_rect(&c, rect->left + left_w + gap,
+                      rect->top + top_h + gap, right_w, bottom_h,
+                      glyph);
+    } else {
+        w32_fill_rect(&c, rect->left, rect->top, w, h,
+                      w32_colorref(w32_ui_theme_fill_color(t, part,
+                                                           state)));
+        w32_frame_rect(&c, rect->left, rect->top, w, h,
+                       w32_rgb(160, 160, 160));
+    }
     c.clip_x0 = saved[0];
     c.clip_y0 = saved[1];
     c.clip_x1 = saved[2];
@@ -2529,6 +2590,8 @@ static W32_API void* w32_BeginBufferedPaint(
         return (void*)0;
     int w = rect->right - rect->left;
     int h = rect->bottom - rect->top;
+    W32_PAINT_TRACE("BeginBufferedPaint", rect->left, rect->top,
+                    w, h, (unsigned int)format);
     if (w <= 0 || h <= 0) return (void*)0;
     for (int i = 0; i < W32_MAX_BUFFERED_PAINTS; ++i) {
         if (w32_buffered[i].used) continue;

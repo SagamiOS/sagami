@@ -1029,6 +1029,32 @@ static W32_API int w32_CombineRgn(void* dst, void* src1, void* src2,
     return 1;
 }
 static W32_API int w32_GetObjectW(void* obj, int size, void* buffer) {
+    unsigned long v = (unsigned long)obj;
+    int kind = (int)(v >> 16);
+    int index = (int)(v & 0xFFFF) - 1;
+    if (kind == W32_GDI_FONT && index >= 0 && index < W32_MAX_GDI &&
+        w32_gdi[index].used) {
+        if (!buffer) return 92; // sizeof(LOGFONTW)
+        if (size < 28) return 0;
+        unsigned char* out = (unsigned char*)buffer;
+        for (int i = 0; i < size && i < 92; ++i) out[i] = 0;
+        int* fields = (int*)buffer;
+        int fh = w32_gdi[index].height;
+        fields[0] = fh > 0 ? -fh : -15;
+        fields[4] = w32_gdi[index].style > 0
+                        ? w32_gdi[index].style : 400;
+        out[20] = (unsigned char)w32_gdi[index].italic;
+        out[21] = (unsigned char)w32_gdi[index].underline;
+        out[22] = (unsigned char)w32_gdi[index].strikeout;
+        out[23] = 1;
+        out[26] = 2;
+        if (size >= 92) {
+            w32_copy_to_wstr((unsigned short*)(out + 28), 32,
+                             "Segoe UI");
+            return 92;
+        }
+        return size;
+    }
     return w32_GetObjectA(obj, size, buffer);
 }
 

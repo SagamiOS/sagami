@@ -754,6 +754,57 @@ W32_M2_API w32_hresult w32_IUnknown_Exec(void* unknown,
     return hr;
 }
 
+// SHSetWindowBits (shlwapi #165): set/clear masked bits of a
+// window long, returning TRUE when the value changed.
+W32_M2_API int w32_SHSetWindowBits(void* hwnd, int index,
+                                   w32_u32 mask, w32_u32 value) {
+    long old = w32_GetWindowLongW(hwnd, index);
+    long next = (long)(((w32_u32)old & ~mask) | (value & mask));
+    if (next == old) return 0;
+    w32_SetWindowLongW(hwnd, index, next);
+    return 1;
+}
+// IUnknown_TranslateAcceleratorIO / UIActivateIO / HasFocusIO
+// (shlwapi #478/#479/#481): QI IInputObject and forward.
+static const W32Guid w32_m2_iid_input_object = {
+    0x68284FAAu, 0x6A48, 0x11D0,
+    {0x8C, 0x78, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xB4}};
+W32_M2_API w32_hresult w32_IUnknown_TranslateAcceleratorIO(
+    void* unknown, void* msg) {
+    void* io = (void*)0;
+    w32_hresult hr = w32_m2_qi(unknown, &w32_m2_iid_input_object, &io);
+    if (hr < 0) return hr;
+    typedef w32_hresult (*Fn)(void*, void*) __attribute__((ms_abi));
+    void** vtbl = w32_m2_vtbl_of(io);
+    hr = vtbl && vtbl[3] ? ((Fn)vtbl[3])(io, msg) : W32_E_NOTIMPL;
+    w32_m2_release(io);
+    return hr;
+}
+W32_M2_API w32_hresult w32_IUnknown_HasFocusIO(void* unknown) {
+    void* io = (void*)0;
+    w32_hresult hr = w32_m2_qi(unknown, &w32_m2_iid_input_object, &io);
+    if (hr < 0) return hr;
+    typedef w32_hresult (*Fn)(void*) __attribute__((ms_abi));
+    void** vtbl = w32_m2_vtbl_of(io);
+    hr = vtbl && vtbl[4] ? ((Fn)vtbl[4])(io) : W32_E_NOTIMPL;
+    w32_m2_release(io);
+    return hr;
+}
+W32_M2_API w32_hresult w32_IUnknown_UIActivateIO(void* unknown,
+                                                 int activate,
+                                                 void* msg) {
+    void* io = (void*)0;
+    w32_hresult hr = w32_m2_qi(unknown, &w32_m2_iid_input_object, &io);
+    if (hr < 0) return hr;
+    typedef w32_hresult (*Fn)(void*, int, void*)
+        __attribute__((ms_abi));
+    void** vtbl = w32_m2_vtbl_of(io);
+    hr = vtbl && vtbl[5] ? ((Fn)vtbl[5])(io, activate, msg)
+                         : W32_E_NOTIMPL;
+    w32_m2_release(io);
+    return hr;
+}
+
 // ---- registry (advapi32 / shlwapi) ---------------------------------------
 W32_M2_API int w32_RegNotifyChangeKeyValue(void* key, int watch_subtree,
                                            w32_u32 filter, void* event,
@@ -883,6 +934,11 @@ W32_M2_API int w32_RegGetValueW(void* key, const unsigned short* sub_key,
                                 w32_u32* type, void* data, w32_u32* size) {
     int status = w32_m2_reg_get_value(key, sub_key, value, flags, type,
                                       data, size);
+    { static int n; if (n++ < 120) {
+        char narrow[128]; narrow[0] = 0;
+        if (value) w32_copy_wstr(narrow, sizeof(narrow), value);
+        print("win32 trace: RegGetValue name="); print(narrow);
+        print(" status="); w32_trace_int(status); print("\n"); } }
     if (status != 0 && data && size && (flags & 0x20000000u))
         w32_m2_zero(data, (int)*size); // RRF_ZEROONFAILURE
     return status;
@@ -2284,21 +2340,44 @@ W32_M2_API int w32_SystemParametersInfoW(w32_u32 action, w32_u32 param,
                              &rect->bottom);
         return 1;
     }
-    if (action == 0x0029) { // SPI_GETNONCLIENTMETRICS
+    if (action == 0x0029) { // SPI_GETNONCLIENTMETRICS (W form)
+        // NONCLIENTMETRICSW: the LOGFONTW fields sit between the
+        // size fields, so iSmCaptionWidth is at +116, not +24.
+        // Writing sizes at the packed offsets (and leaving every
+        // LOGFONT zeroed) fed callers height-0 fonts.
         if (!value || param < 40) return w32_m2_fail(87);
         unsigned char* at = (unsigned char*)value;
-        w32_u32 size = param < 500 ? param : 500;
+        w32_u32 size = param < 504 ? param : 504;
         w32_m2_zero(at, (int)size);
         w32_m2_put_u32(at + 0, size);       // cbSize
         w32_m2_put_u32(at + 4, 1);          // iBorderWidth
         w32_m2_put_u32(at + 8, 17);         // iScrollWidth
         w32_m2_put_u32(at + 12, 17);        // iScrollHeight
-        w32_m2_put_u32(at + 16, 19);        // iCaptionWidth
-        w32_m2_put_u32(at + 20, 19);        // iCaptionHeight
-        w32_m2_put_u32(at + 24, 15);        // iSmCaptionWidth
-        w32_m2_put_u32(at + 28, 15);        // iSmCaptionHeight
-        w32_m2_put_u32(at + 32, 19);        // iMenuWidth
-        w32_m2_put_u32(at + 36, 19);        // iMenuHeight
+        w32_m2_put_u32(at + 16, 36);        // iCaptionWidth
+        w32_m2_put_u32(at + 20, 23);        // iCaptionHeight
+        // lfCaptionFont +24, lfSmCaptionFont +124,
+        // lfMenuFont +224, lfStatusFont +316, lfMessageFont +408
+        static const int font_offsets[5] = {24, 124, 224, 316, 408};
+        for (int f = 0; f < 5; ++f) {
+            int off = font_offsets[f];
+            if (off + 92 > (int)size) break;
+            w32_m2_put_u32(at + off, (w32_u32)-12); // lfHeight 9pt
+            w32_m2_put_u32(at + off + 16, 400);     // lfWeight
+            at[off + 23] = 1;                       // DEFAULT_CHARSET
+            at[off + 26] = 5;                       // CLEARTYPE_QUALITY
+            w32_copy_to_wstr((unsigned short*)(at + off + 28), 32,
+                             "Segoe UI");
+        }
+        if (size > 120) {
+            w32_m2_put_u32(at + 116, 18);   // iSmCaptionWidth
+            w32_m2_put_u32(at + 120, 18);   // iSmCaptionHeight
+        }
+        if (size > 220) {
+            w32_m2_put_u32(at + 216, 19);   // iMenuWidth
+            w32_m2_put_u32(at + 220, 19);   // iMenuHeight
+        }
+        if (size > 500)
+            w32_m2_put_u32(at + 500, 4);    // iPaddedBorderWidth
         return 1;
     }
     if (action == 0x0003) { // SPI_GETMOUSE: threshold x/y, acceleration

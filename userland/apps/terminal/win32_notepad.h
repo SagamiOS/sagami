@@ -362,25 +362,106 @@ static W32_API int w32_IsValidCodePage(w32_u32 code_page) {
 }
 static int w32_locale_text(w32_u32 type, unsigned short* buffer,
                            int capacity) {
-    // LOCALE_* answers for the fixed ja-JP locale.
+    // LOCALE_* answers for the fixed ja-JP locale. The type may
+    // carry LOCALE_RETURN_NUMBER (0x20000000) / LOCALE_USE_CP_ACP
+    // flags; masking them off matters, otherwise every such
+    // query answered "" and shell layout treated the clock /
+    // date strings as empty.
+    static int trace_count;
+    if (trace_count < 40) {
+        ++trace_count;
+        print("win32 trace: GetLocaleInfo type=");
+        w32_trace_hex32(type);
+        print("\n");
+    }
+    int numeric = (type & 0x20000000u) != 0;
+    type &= ~0xF0000000u;
     const char* text = "";
+    int number = 0;
     switch (type) {
-    case 0x00000001: text = "0411"; break;   // IDEFAULTLANGUAGE
-    case 0x00000002: text = "Japanese"; break; // SLANGUAGE
-    case 0x00000003: text = "JPN"; break;    // SABBREVLANGNAME
-    case 0x00000059: text = "ja-JP"; break;  // SNAME
-    case 0x0000005C: text = "ja"; break;     // SLANGUAGEDISPLAYNAME
-    case 0x0000000C: text = ","; break;      // STHOUSAND
-    case 0x0000000E: text = "."; break;      // SDECIMAL
-    case 0x0000001D: text = "yyyy/MM/dd"; break; // SSHORTDATE
-    case 0x00000020: text = "yyyy'year'M'onth'd'ay'"; break;
-    case 0x00001003: text = "H:mm:ss"; break; // STIMEFORMAT
-    case 0x00000023: text = "AM"; break;     // S1159
-    case 0x00000024: text = "PM"; break;     // S2359
-    case 0x00000014: text = "JPY"; break;    // SCURRENCY (code form)
-    case 0x0000000F: text = "3"; break;      // IGROUPING
-    case 0x0000000D: text = "2"; break;      // IDIGITS
+    case 0x00000001: text = "0411"; number = 0x0411; break;
+    case 0x00000002: text = "Japanese"; break;      // SLANGUAGE
+    case 0x00000003: text = "JPN"; break;           // SABBREVLANGNAME
+    case 0x00000004: text = "ja"; break;            // SISO639LANGNAME
+    case 0x00000005: text = "Japan"; break;         // SCOUNTRY
+    case 0x00000006: text = "JPN"; break;           // SABBREVCTRYNAME
+    case 0x00000059: text = "ja-JP"; break;         // SNAME
+    case 0x0000005A: text = "JP"; break;            // SISO3166CTRYNAME
+    case 0x0000005C: text = "Japanese"; break;      // SLANGUAGEDISPLAYNAME
+    case 0x0000006B: text = "Japanese (Japan)"; break; // SLOCALIZEDDISPLAYNAME
+    case 0x0000000B: text = "1"; number = 1; break; // IMEASURE (metric)
+    case 0x0000000C: text = ","; break;             // STHOUSAND
+    case 0x0000000D: text = "2"; number = 2; break; // IDIGITS
+    case 0x0000000E: text = "."; break;             // SDECIMAL
+    case 0x0000000F: text = "3"; number = 3; break; // IGROUPING
+    case 0x00000010: text = "0"; number = 0; break; // ILZERO
+    case 0x00000011: text = "1"; number = 1; break; // INEGNUMBER
+    case 0x00000012: text = "-"; break;             // SNEGATIVESIGN
+    case 0x00000013: text = "+"; break;             // SPOSITIVESIGN
+    case 0x00000014: text = "\xC2\xA5"; break;    // SCURRENCY (yen sign, UTF-8)
+    case 0x00000015: text = "JPY"; break;           // SINTLSYMBOL
+    case 0x00000016: text = ","; break;             // SMONTHOUSANDSEP
+    case 0x00000017: text = "."; break;             // SMONDECIMALSEP
+    case 0x00000018: text = "0"; number = 0; break; // ICURRDIGITS
+    case 0x00000019: text = "0"; number = 0; break; // IINTLCURRDIGITS
+    case 0x0000001A: text = "0"; number = 0; break; // ICURRENCY
+    case 0x0000001B: text = "0"; number = 0; break; // INEGCURR
+    case 0x0000001C: text = "/"; break;             // SDATE
+    case 0x0000001D: text = ":"; break;             // STIME
+    case 0x0000001F: text = "yyyy/MM/dd"; break;    // SSHORTDATE
+    case 0x00000020: text = "yyyy/MM/dd"; break;    // SLONGDATE
+    case 0x00000021: text = "0"; number = 0; break; // IDATE (MDY=0? ja: YMD=2)
+    case 0x00000022: text = "1"; number = 1; break; // ILDATE
+    case 0x00000023: text = "AM"; break;            // S1159
+    case 0x00000024: text = "PM"; break;            // S2359
+    case 0x00000025: text = "1"; number = 1; break; // ITIME (24h)
+    case 0x00000026: text = "1"; number = 1; break; // ITIMEMARKPOSN
+    case 0x00000027: text = "1"; number = 1; break; // ICENTURY
+    case 0x00000028: text = "1"; number = 1; break; // ITLZERO
+    case 0x00000029: text = "0"; number = 0; break; // IDAYLZERO
+    case 0x0000002A: text = "0"; number = 0; break; // IMONLZERO
+    case 0x0000002B: text = "AM"; break;            // SAM (approx)
+    case 0x0000002C: text = "PM"; break;
+    case 0x00000030: text = "0"; number = 0; break; // IOPTIONALCALENDAR
+    case 0x00000031: text = "6"; number = 6; break; // IFIRSTDAYOFWEEK (Sun=6)
+    case 0x00000032: text = "0"; number = 0; break; // IFIRSTWEEKOFYEAR
+    case 0x00000033: text = "Sunday"; break;        // SDAYNAME1
+    case 0x00000034: text = "Monday"; break;
+    case 0x00000035: text = "Tuesday"; break;
+    case 0x00000036: text = "Wednesday"; break;
+    case 0x00000037: text = "Thursday"; break;
+    case 0x00000038: text = "Friday"; break;
+    case 0x00000039: text = "Saturday"; break;
+    case 0x0000003A: text = "Sun"; break;           // SABBREVDAYNAME1
+    case 0x0000003B: text = "Mon"; break;
+    case 0x0000003C: text = "Tue"; break;
+    case 0x0000003D: text = "Wed"; break;
+    case 0x0000003E: text = "Thu"; break;
+    case 0x0000003F: text = "Fri"; break;
+    case 0x00000040: text = "Sat"; break;
+    case 0x00000041: text = "1"; break;             // SMONTHNAME1 (ja numeric)
+    case 0x00000042: text = "2"; break;
+    case 0x00000043: text = "3"; break;
+    case 0x00000044: text = "4"; break;
+    case 0x00000045: text = "5"; break;
+    case 0x00000046: text = "6"; break;
+    case 0x00000047: text = "7"; break;
+    case 0x00000048: text = "8"; break;
+    case 0x00000049: text = "9"; break;
+    case 0x0000004A: text = "10"; break;
+    case 0x0000004B: text = "11"; break;
+    case 0x0000004C: text = "12"; break;
+    case 0x00001003: text = "H:mm:ss"; break;       // STIMEFORMAT
+    case 0x0000007F: text = "H:mm"; break;          // SSHORTTIME
+    case 0x0000100B: text = "H:mm:ss"; break;       // SLONGTIME? approx
     default: break;
+    }
+    if (type == 0x21) { text = "2"; number = 2; }   // IDATE: YMD
+    if (numeric) {
+        if (!buffer || capacity < 2) return 2;
+        w32_u32* out = (w32_u32*)buffer;
+        *out = (w32_u32)number;
+        return 2; // sizeof(DWORD)/sizeof(WCHAR)
     }
     if (!buffer || capacity <= 0) {
         int n = 0;
