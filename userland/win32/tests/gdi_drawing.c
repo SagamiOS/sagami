@@ -81,6 +81,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
         if (GetPixel(hdc, 320, 144) == CLR_INVALID) ++g_failures;
 
+        // GetObjectA on a bitmap must report the full BITMAP
+        // (32 bytes on x64) including a usable bmBits pointer:
+        // shell code tints cached glyph DIBs in place through
+        // it and abandons painting when it is NULL.
+        HBITMAP dib = CreateBitmap(16, 16, 1, 32, NULL);
+        if (!dib) ++g_failures;
+        BITMAP bm = {0};
+        if (dib && GetObjectA(dib, sizeof(bm), &bm) !=
+                       (int)sizeof(bm))
+            ++g_failures;
+        if (bm.bmWidth != 16 || bm.bmHeight != 16 ||
+            bm.bmBitsPixel != 32 || !bm.bmBits)
+            ++g_failures;
+        if (bm.bmBits) {
+            ((unsigned int*)bm.bmBits)[0] = 0xFF112233u;
+            BITMAP again = {0};
+            if (GetObjectA(dib, sizeof(again), &again) !=
+                    (int)sizeof(again) ||
+                again.bmBits != bm.bmBits ||
+                ((unsigned int*)again.bmBits)[0] != 0xFF112233u)
+                ++g_failures;
+        }
+        if (dib) DeleteObject(dib);
+
         SetTextColor(hdc, RGB(0, 0, 0));
         char status[96];
         if (g_failures) {

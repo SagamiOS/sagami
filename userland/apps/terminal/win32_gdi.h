@@ -1426,14 +1426,35 @@ static W32_API int w32_GetObjectA(void* obj, int size, void* buffer) {
         return size;
     }
     if (kind == W32_GDI_BITMAP && size >= 24) {
+        // BITMAP (x64): four LONGs, two WORDs, padding, then
+        // LPVOID bmBits at offset 24; sizeof is 32. Leaving
+        // bmBits zero made callers that tint a DIB in place
+        // (Explorer's Start pearl cache) fail before painting.
         int* fields = (int*)buffer;
         fields[0] = 0; // bmType
         fields[1] = w32_gdi[index].width;
         fields[2] = w32_gdi[index].height;
         fields[3] = w32_gdi[index].width * 4;
-        ((unsigned short*)buffer)[8] = 1;
-        ((unsigned short*)buffer)[9] = 32;
-        return 24;
+        ((unsigned short*)buffer)[8] = 1;  // bmPlanes
+        ((unsigned short*)buffer)[9] = 32; // bmBitsPixel
+        if (size < 32) return size;
+        *(void**)((unsigned char*)buffer + 24) =
+            (void*)w32_gdi[index].pixels; // bmBits
+        if (size >= 72) {
+            // DIBSECTION: dsBmih follows the BITMAP.
+            int* bih = (int*)((unsigned char*)buffer + 32);
+            bih[0] = 40; // biSize
+            bih[1] = w32_gdi[index].width;
+            bih[2] = w32_gdi[index].x ? w32_gdi[index].height
+                                      : -w32_gdi[index].height;
+            ((unsigned short*)bih)[6] = 1;  // biPlanes
+            ((unsigned short*)bih)[7] = 32; // biBitCount
+            bih[4] = 0;                     // biCompression BI_RGB
+            bih[5] = w32_gdi[index].width *
+                     w32_gdi[index].height * 4; // biSizeImage
+            if (size >= 104) return 104;
+        }
+        return 32;
     }
     if (kind == W32_GDI_BRUSH && size >= 16) {
         int* fields = (int*)buffer;
