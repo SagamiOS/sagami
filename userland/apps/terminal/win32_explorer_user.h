@@ -794,6 +794,13 @@ static W32_API void* w32_CreateDIBSection(
     // GDI drawing into the bitmap stays top-down internally.
     w32_gdi[index].x = info->height > 0 ? 1 : 0;
     if (bits) *bits = w32_gdi[index].pixels;
+    { static int n; if (n++ < 40) {
+        print("win32 trace: CreateDIBSection ");
+        print_uint((unsigned int)info->width);
+        print("x"); print_uint((unsigned int)height);
+        print(" bpp="); print_uint(info->bit_count);
+        print(" index="); print_uint((unsigned int)index);
+        print("\n"); } }
     return bitmap;
 }
 static W32_API int w32_GetDIBits(void* hdc, void* bitmap, w32_u32 start,
@@ -1601,7 +1608,10 @@ static W32_API int w32_InSendMessage(void) {
     return 0; // single thread: never inside a sent message here
 }
 // Deferred window positioning: Begin/Defer collect, End applies
-// through the real SetWindowPos path.
+// through the real SetWindowPos path. The batch holds 128
+// entries: a taskbar-wide relayout defers more than the old
+// 16, and the 17th call returning NULL silently discarded
+// the whole batch (hdwp chain), leaving children at size 0.
 struct W32DeferPos {
     int used;
     int count;
@@ -1610,15 +1620,15 @@ struct W32DeferPos {
         void* after;
         int x, y, w, h;
         w32_u32 flags;
-    } items[16];
+    } items[128];
 };
-static struct W32DeferPos w32_defer_positions[4] __attribute__((used));
+static struct W32DeferPos w32_defer_positions[8] __attribute__((used));
 static W32_API void* w32_BeginDeferWindowPos(int count) {
     if (count < 0) {
         w32_last_error = 87;
         return (void*)0;
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         if (w32_defer_positions[i].used) continue;
         w32_defer_positions[i].used = 1;
         w32_defer_positions[i].count = 0;
@@ -1629,7 +1639,7 @@ static W32_API void* w32_BeginDeferWindowPos(int count) {
 }
 W32_SHELL_HELPER struct W32DeferPos* w32_defer_of(void* handle) {
     unsigned long value = (unsigned long)handle;
-    if (value < 0x4445504Fu || value >= 0x4445504Fu + 4)
+    if (value < 0x4445504Fu || value >= 0x4445504Fu + 8)
         return (struct W32DeferPos*)0;
     struct W32DeferPos* defer = &w32_defer_positions[value - 0x4445504Fu];
     return defer->used ? defer : (struct W32DeferPos*)0;
@@ -1639,7 +1649,7 @@ static W32_API void* w32_DeferWindowPos(void* handle, void* hwnd,
                                         int w, int h, w32_u32 flags) {
     struct W32DeferPos* defer = w32_defer_of(handle);
     if (!defer || !w32_win(w32_index_of(hwnd)) ||
-        defer->count >= 16) {
+        defer->count >= 128) {
         w32_last_error = 87;
         return (void*)0;
     }

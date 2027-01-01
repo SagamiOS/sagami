@@ -1309,7 +1309,13 @@ static int w32_create_window_wide(w32_u32 ex_style,
         win->used = 0;
         return -1;
     }
-    if (!is_child) {
+    if (!win->message_only && !win->is_desktop) {
+        // Windows sends WM_SIZE (and WM_MOVE) after WM_CREATE
+        // for child windows too. Sending it only to top-level
+        // windows meant a child created at its final size --
+        // TrayNotifyWnd, whose WM_SIZE lays out the clock --
+        // never ran its layout handler, leaving the clock and
+        // task list at their creation size of 0.
         int cw, ch;
         w32_client_size(win, &cw, &ch);
         w32_u64 kind_size = win->minimized   ? 1
@@ -1317,6 +1323,11 @@ static int w32_create_window_wide(w32_u32 ex_style,
                                              : 0;
         w32_send(index, WM_SIZE, kind_size,
                  (w32_i64)(((ch << 16) & 0xFFFF0000) | (cw & 0xFFFF)));
+        if (!w32_win(index)) return index; // handler destroyed it
+        w32_send(index, WM_MOVE, 0,
+                 (w32_i64)(((win->y << 16) & 0xFFFF0000) |
+                           (win->x & 0xFFFF)));
+        if (!w32_win(index)) return index;
     }
     if (!is_child && !win->message_only && !win->is_desktop)
         w32_shell_hook_notify(W32_HSHELL_WINDOWCREATED, index);
@@ -1724,41 +1735,25 @@ static W32_API int w32_GetClientRect(void* hwnd, struct W32Rect* rect) {
     }
     return 1;
 }
+static W32_API int w32_SetWindowPos(void* hwnd, void* after, int x,
+                                    int y, int w, int h,
+                                    w32_u32 flags);
 static W32_API int w32_MoveWindow(void* hwnd, int x, int y, int w, int h,
                                   int repaint) {
-    (void)repaint;
+    (void)repaint; // SetWindowPos invalidates either way here
     int index = w32_index_of(hwnd);
     struct W32Window* win = w32_win(index);
     if (!win) return 0;
     { static int n; if (n++ < 40) {
         print("win32 trace: MoveWindow class="); print(win->class_name);
         w32_trace_rect(x, y, w, h); print("\n"); } }
-    int ox = win->x, oy = win->y, ow = win->w, oh = win->h;
-    win->x = x;
-    win->y = y;
-    win->w = w;
-    win->h = h;
-    if (win->parent < 0) {
-        // An explicit rect is a normal-state rect.
-        win->maximized = 0;
-        w32_clamp_top_rect(win);
-        if (!win->minimized) w32_save_restore_rect(win);
-        w32_sync_state_style(win);
-        w32_refit_frame();
-        w32_notify_rect_changed(index, ox, oy, ow, oh);
-        w32_invalidate_all_tops();
-        w32_present_full();
-    } else {
-        // Children receive WM_MOVE/WM_SIZE too (Windows does);
-        // without this a child laid out from WM_SIZE keeps its
-        // initial 0 size forever when the parent uses MoveWindow.
-        w32_notify_rect_changed(index, ox, oy, ow, oh);
-        if (w32_win(index)) {
-            w32_invalidate(w32_top_ancestor(index));
-            w32_present_full();
-        }
-    }
-    return 1;
+    // MoveWindow is SetWindowPos with SWP_NOZORDER|SWP_NOACTIVATE
+    // on Windows, including WM_WINDOWPOSCHANGING/CHANGED. The
+    // hand-rolled version skipped those, so windows that lay
+    // out their children from WM_WINDOWPOSCHANGED (the tray
+    // clock among them) never repositioned on MoveWindow.
+    return w32_SetWindowPos(hwnd, (void*)0, x, y, w, h,
+                            0x0004u | 0x0010u);
 }
 // Insert `index` behind `after` in sibling Z-order (renumbering
 // siblings so there is always room), or at the back if after < 0.
@@ -2496,7 +2491,11 @@ static W32_API int w32_DrawTextA(void* hdc, const char* text, int length,
     struct W32DC* dc = w32_dc_of(hdc);
     if (!dc || !text || !rect) return 0;
     struct W32Canvas c;
-    if (!w32_dc_canvas(dc, &c)) return 0;
+    // DT_CALCRECT is pure measurement: it must work before any
+    // frame/surface exists. The tray clock measures its sample
+    // strings during taskbar creation, before the frame opens;
+    // failing here cached a desired width of 0 forever.
+    if (!(format & 0x400) && !w32_dc_canvas(dc, &c)) return 0;
     if (length < 0) length = w32_strlen(text);
     int fh = w32_dc_font_height(dc);
     int line_h = fh + 2;
@@ -4248,6 +4247,16 @@ static w32_i64 w32_send(int index, w32_u32 message, w32_u64 wparam,
             print(win->class_name);
             w32_trace_rect(win->x, win->y, win->w, win->h);
             print(" visible="); w32_trace_int(win->visible);
+            print("\n");
+        }
+    }
+    if (message == 0x0005) { // WM_SIZE
+        static int size_traces;
+        if (size_traces++ < 160) {
+            print("win32 trace: WM_SIZE class="); print(win->class_name);
+            print(" wparam="); w32_trace_hex32((w32_u32)wparam);
+            print(" lparam="); w32_trace_hex32((w32_u32)lparam);
+            w32_trace_rect(win->x, win->y, win->w, win->h);
             print("\n");
         }
     }
