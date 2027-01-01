@@ -404,9 +404,9 @@ static W32_API int w32_UpdateLayeredWindow(
                     if (a == 0) {
                         p = 0;
                     } else if (a < 255) {
-                        int r = (int)((p >> 16) & 0xFF) * 255 / a;
-                        int g = (int)((p >> 8) & 0xFF) * 255 / a;
-                        int b = (int)(p & 0xFF) * 255 / a;
+                        int r = ((int)((p >> 16) & 0xFF) * 255 + a / 2) / a;
+                        int g = ((int)((p >> 8) & 0xFF) * 255 + a / 2) / a;
+                        int b = ((int)(p & 0xFF) * 255 + a / 2) / a;
                         if (r > 255) r = 255;
                         if (g > 255) g = 255;
                         if (b > 255) b = 255;

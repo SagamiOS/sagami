@@ -710,14 +710,20 @@ static void w32_canvas_put(struct W32Canvas* c, int x, int y, w32_u32 color) {
     // reduces to the usual lerp.
     int inv = 255 - a;
     int da = (int)(*dst >> 24);
-    int out_a = a + da * inv / 255;
+    // Rounded division throughout: plain truncation darkened
+    // every translucent layer a little, which stacked up over
+    // glass, glow and shadow into a visibly dirty frame.
+    int out_a = a + (da * inv + 127) / 255;
     if (out_a <= 0) { *dst = 0; return; }
     int r = ((int)((color >> 16) & 0xFF) * a +
-             (int)((*dst >> 16) & 0xFF) * da * inv / 255) / out_a;
+             ((int)((*dst >> 16) & 0xFF) * da * inv + 127) / 255 +
+             out_a / 2) / out_a;
     int g = ((int)((color >> 8) & 0xFF) * a +
-             (int)((*dst >> 8) & 0xFF) * da * inv / 255) / out_a;
+             ((int)((*dst >> 8) & 0xFF) * da * inv + 127) / 255 +
+             out_a / 2) / out_a;
     int b = ((int)(color & 0xFF) * a +
-             (int)(*dst & 0xFF) * da * inv / 255) / out_a;
+             ((int)(*dst & 0xFF) * da * inv + 127) / 255 +
+             out_a / 2) / out_a;
     *dst = w32_rgba(r, g, b, out_a);
 }
 
@@ -1048,8 +1054,13 @@ static struct W32Canvas w32_frame_canvas(void) {
     // frame canvas (background, GDI DCs, controls) lands there at
     // the same frame coordinates; the surface is blended over the
     // real frame afterwards.
-    c.pixels = w32_surface_pixels ? w32_surface_pixels
-                                   : w32_frame.pixels;
+    // Only while a top-level is actually rendering into its
+    // surface: the buffer stays allocated between frames, and
+    // direct BeginPaint/GetDC drawing outside a composite must
+    // land on the real frame, not in the stale surface.
+    c.pixels = (w32_surface_pixels && w32_surface_window >= 0)
+                   ? w32_surface_pixels
+                   : w32_frame.pixels;
     c.width = (int)w32_frame.width;
     c.height = (int)w32_frame.height;
     c.stride = (int)w32_frame.width;
@@ -1154,11 +1165,11 @@ static w32_u32 w32_caption_button_row(int which, int hover, int pressed,
                                       int enabled, int j, int h) {
     // Stops as {position 0..255, r, g, b}.
     static const int normal_stops[5][4] = {
-        {0, 205, 216, 234}, {90, 193, 211, 231}, {140, 158, 178, 202},
-        {190, 176, 196, 222}, {255, 203, 217, 238}};
+        {0, 198, 214, 235}, {90, 178, 200, 228}, {140, 132, 160, 192},
+        {190, 160, 184, 214}, {255, 196, 214, 236}};
     static const int close_stops[5][4] = {
-        {0, 226, 178, 168}, {90, 211, 152, 138}, {140, 172, 78, 58},
-        {190, 182, 92, 72}, {255, 206, 150, 142}};
+        {0, 232, 164, 150}, {90, 222, 122, 102}, {140, 196, 64, 44},
+        {190, 206, 82, 60}, {255, 224, 138, 122}};
     const int (*stops)[4] = which == 2 ? close_stops : normal_stops;
     int t = h <= 1 ? 0 : j * 255 / (h - 1);
     int seg = 0;
@@ -1211,11 +1222,11 @@ static void w32_draw_caption_button(struct W32Canvas* c, int index,
         }
     }
     // Inner top highlight, just inside the border.
-    w32_fill_rect(c, x + 3, y + 1, w - 6, 1, w32_rgba(255, 255, 255, 110));
+    w32_fill_rect(c, x + 3, y + 1, w - 6, 1, w32_rgba(255, 255, 255, 64));
     // Glyph: white with a dark outline on every side, as in Aero.
     int cx = x + w / 2, cy = y + h / 2;
     w32_u32 glyph = w32_rgba(255, 255, 255, enabled ? 255 : 170);
-    w32_u32 outline = w32_rgba(52, 64, 80, 220);
+    w32_u32 outline = w32_rgba(52, 64, 80, 150);
     static const int offsets[5][2] = {
         {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {0, 0}};
     for (int pass = 0; pass < 5; ++pass) {
@@ -1300,7 +1311,7 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         // the frame interior afterwards.
         int glass_alpha = 255;
         if (w32_surface_window == index)
-            glass_alpha = j < W32_CAPTION ? (active ? 178 : 196) : 205;
+            glass_alpha = j < W32_CAPTION ? (active ? 208 : 220) : 228;
         w32_u32 col = w32_rgba(r, g, b, glass_alpha);
         for (int i = 0; i < fw; ++i) {
             if (!w32_rounded_inside(i, j, fw, fh, 6)) continue;
@@ -1313,7 +1324,7 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
         for (int i = 0; i < fw; ++i) {
             int d = i - j * 2;
             if (d > fw / 3 && d < fw / 3 + 130) {
-                int a = 12 - (d - fw / 3) * 12 / 130;
+                int a = 7 - (d - fw / 3) * 7 / 130;
                 if (a > 0)
                     w32_canvas_put(c, x0 + i, y0 + j,
                                    w32_rgba(255, 255, 255, a));
@@ -1344,12 +1355,12 @@ static void w32_draw_aero_frame(struct W32Canvas* c, int index,
            w32_text_width_scaled(title, title_len, 15) > title_max) {
         --title_len;
     }
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (!dx && !dy) continue;
-            w32_draw_text(c, tx + dx, ty + dy, title, title_len,
-                          w32_rgba(255, 255, 255, 45), 15);
-        }
+    // Four-neighbour glow only: eight stacked offsets blobbed
+    // the title into a dirty halo.
+    static const int glow[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    for (int i = 0; i < 4; ++i)
+        w32_draw_text(c, tx + glow[i][0], ty + glow[i][1], title,
+                      title_len, w32_rgba(255, 255, 255, 52), 15);
     w32_draw_text(c, tx, ty, title, title_len,
                   active ? w32_rgb(0, 0, 0) : w32_rgb(90, 105, 125), 15);
     // Caption buttons (respect WS_MINIMIZEBOX / WS_MAXIMIZEBOX /
@@ -2549,16 +2560,20 @@ static void w32_render_controls_for(int index) {
     struct W32Canvas c = w32_window_canvas(top);
     int ox, oy;
     w32_client_origin_for(top, &ox, &oy);
-    w32_render_children(&c, index, ox, oy);
+    // Children are clipped to the client area, as on Windows, so
+    // a child cannot paint over the Aero caption. The caption
+    // buttons themselves are drawn once, with the frame in
+    // w32_render_background_for; drawing them again here stacked
+    // their translucent highlight and glyph outline twice.
+    int cw, ch;
+    w32_client_size(top, &cw, &ch);
+    struct W32Canvas client = c;
+    if (client.clip_x0 < ox) client.clip_x0 = ox;
+    if (client.clip_y0 < oy) client.clip_y0 = oy;
+    if (client.clip_x1 > ox + cw) client.clip_x1 = ox + cw;
+    if (client.clip_y1 > oy + ch) client.clip_y1 = oy + ch;
+    w32_render_children(&client, index, ox, oy);
     w32_draw_menu_bar(&c, index);
-    if (w32_window_has_caption(top)) {
-        w32_draw_caption_button(&c, index, 0,
-                                (top->style & 0x00020000u) != 0);
-        w32_draw_caption_button(&c, index, 1,
-                                (top->style & 0x00010000u) != 0);
-        w32_draw_caption_button(&c, index, 2,
-                                (top->style & 0x00080000u) != 0);
-    }
     // Application caret (CreateCaret/ShowCaret), in the client
     // coordinates of its window, blinking like the EDIT caret.
     if (w32_caret_window >= 0 && w32_caret_shown > 0 &&

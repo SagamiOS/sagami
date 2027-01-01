@@ -473,14 +473,21 @@ static int w32_compositor_ensure_buffers(void) {
         w32_surface_pixels = (w32_u32*)w32_alloc(bytes, 0);
     if (!w32_surface_blur_tmp)
         w32_surface_blur_tmp = (w32_u32*)w32_alloc(bytes, 0);
-    return w32_surface_pixels && w32_surface_blur_tmp;
+    if (!w32_surface_blur_tmp2)
+        w32_surface_blur_tmp2 = (w32_u32*)w32_alloc(bytes, 0);
+    return w32_surface_pixels && w32_surface_blur_tmp &&
+           w32_surface_blur_tmp2;
 }
 static void w32_compositor_clear_surface(struct W32Window* win) {
     int fw = (int)w32_frame.width, fh = (int)w32_frame.height;
-    int x0 = win->x < 0 ? 0 : win->x;
-    int y0 = win->y < 0 ? 0 : win->y;
-    int x1 = win->x + win->w > fw ? fw : win->x + win->w;
-    int y1 = win->y + win->h > fh ? fh : win->y + win->h;
+    // Clear past the window rect too: drawing that spills a few
+    // pixels outside (glow, shadow approximations, controls at
+    // the edge) must not survive into the next frame or the
+    // next window that reuses this surface after a move/resize.
+    int x0 = win->x - 32 < 0 ? 0 : win->x - 32;
+    int y0 = win->y - 32 < 0 ? 0 : win->y - 32;
+    int x1 = win->x + win->w + 32 > fw ? fw : win->x + win->w + 32;
+    int y1 = win->y + win->h + 32 > fh ? fh : win->y + win->h + 32;
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x)
             w32_surface_pixels[y * fw + x] = 0;
@@ -527,7 +534,11 @@ static void w32_composite(int paint_all) {
                 w32_surface_window = tops[i];
             }
             w32_render_background_for(tops[i]);
-            if (paint_all || win->has_painted) {
+            // Paint never-painted windows too when they are
+            // invalid: ShowWindow presents immediately, and
+            // presenting background-only first showed a blank
+            // white window until the pump caught up.
+            if (paint_all || win->has_painted || win->needs_paint) {
                 win->needs_paint = 0;
                 void* erase_dc = w32_GetDC(w32_hwnd_of(tops[i]));
                 if (erase_dc) {
