@@ -30,6 +30,14 @@ Usage:
     scripts/verify-win32-qemu.py --tests hello gui_gdi_com_test
     scripts/verify-win32-qemu.py --all
     scripts/verify-win32-qemu.py --exe /tmp/explorer.exe --name explorer
+    scripts/verify-win32-qemu.py --tests msstyles_theme_test \
+        --disk /tmp/theme-disk.img \
+        --pre "theme /disk/themes/aero.theme"
+
+--disk attaches a raw FAT32 image as the primary ATA disk
+(/disk in the guest); --pre types a shell command before each
+job (for example selecting a theme). Neither the disk image
+nor anything on it is copied into the repository or the ISO.
 
 Needs: qemu-system-x86_64, grub-mkrescue, xorriso, mtools, clang,
 lld-link and llvm-dlltool (see README Requirements). Screenshots
@@ -113,6 +121,11 @@ PLANS = {
     "text_measure_test": [("wait", 2.0)],
     "shell_hook_test": [("wait", 2.0)],
     "shell_identity_test": [("wait", 3.0)],
+    # MSStyles theme: needs --disk with a real theme and
+    # --pre "theme /disk/themes/aero.theme". The test moves and
+    # resizes itself on a timer; capture before and after.
+    "msstyles_theme_test": [("wait", 1.0), ("shot", "themed"),
+                            ("wait", 3.0), ("shot", "moved")],
     # Aero glass: initial 50% composite, then the timer moves and
     # resizes the glass window and the layered popup.
     # Click the sliver of the Win32 client window left of the
@@ -275,7 +288,7 @@ def run(cmd, **kw):
     return subprocess.run(cmd, cwd=REPO, **kw)
 
 
-def embed_batch(jobs):
+def embed_batch(jobs, program_args=""):
     """Write the temporary data header and patch win32_command.h."""
     entries = []
     total = 0
@@ -321,7 +334,12 @@ def embed_batch(jobs):
     source = open(COMMAND_HEADER).read()
     anchor_include = '#include "win32_sample.h"\n'
     anchor_command = "static void command_win32(const char* args) {\n"
-    anchor_args = "    args = skip_spaces(args);\n"
+    # Unique two-line anchor: command_theme also starts with
+    # skip_spaces, and the verify dispatch must land before
+    # the --help check, not inside it.
+    anchor_args = (
+        "static void command_win32(const char* args) {\n"
+        "    args = skip_spaces(args);\n")
     for anchor in (anchor_include, anchor_command, anchor_args):
         if source.count(anchor) != 1:
             raise RuntimeError(
@@ -369,7 +387,8 @@ def embed_batch(jobs):
         "        print(\" bytes)\\n\");\n"
         "        int code = w32_run_pe(w32_file_buffer, size,\n"
         "                              w32_verify_programs[i].path,\n"
-        "                              \"\");\n"
+        "                              "
+        + json.dumps(program_args) + ");\n"
         "        print(\"win32: verify \");\n"
         "        print(name);\n"
         "        print(\" exited with code \");\n"
@@ -489,7 +508,7 @@ class Boot:
 
     count = 0
 
-    def __init__(self, out_dir, boot_timeout):
+    def __init__(self, out_dir, boot_timeout, disk=None):
         Boot.count += 1
         self.log_path = os.path.join(
             out_dir, "serial-%d.log" % Boot.count)
@@ -497,8 +516,17 @@ class Boot:
         for path in (self.log_path, self.mon_path):
             if os.path.exists(path):
                 os.unlink(path)
+        # Boot from the CD even when a data disk is attached;
+        # otherwise SeaBIOS tries the (bootless) FAT disk first
+        # and the guest never starts.
+        qemu_args = ["qemu-system-x86_64", "-boot", "order=d",
+                     "-cdrom", "build/sagami-os.iso"]
+        if disk:
+            # Primary ATA disk: the guest mounts it at /disk.
+            qemu_args += ["-drive",
+                          "file=%s,format=raw,if=ide,index=0" % disk]
         self.qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-cdrom", "build/sagami-os.iso",
+            qemu_args + [
              "-m", "1G", "-netdev", "user,id=net0",
              "-device", "e1000,netdev=net0",
              "-serial", "file:" + self.log_path,
@@ -526,8 +554,11 @@ class Boot:
             self.qemu.kill()
 
 
-def run_job(boot, name, out_dir, run_timeout):
+def run_job(boot, name, out_dir, run_timeout, pre_commands=()):
     mon = boot.mon
+    for command in pre_commands:
+        mon.type_text(command + "\n")
+        time.sleep(1.5)
     mark = serial_size(boot.log_path)
     mon.type_text("win32 verify %s\n" % name)
     if not wait_serial(boot.log_path, "running verify " + name,
@@ -616,6 +647,14 @@ def main():
     parser.add_argument("--out", default="/tmp/sagami-win32-verify")
     parser.add_argument("--boot-timeout", type=int, default=90)
     parser.add_argument("--run-timeout", type=int, default=30)
+    parser.add_argument("--disk", default=None,
+                        help="raw FAT32 image attached as /disk")
+    parser.add_argument("--args", default="",
+                        help="command-line arguments for the "
+                             "program (for example /separate)")
+    parser.add_argument("--pre", action="append", default=[],
+                        help="shell command typed before each job "
+                             "(repeatable)")
     args = parser.parse_args()
 
     for tool in ("qemu-system-x86_64", "grub-mkrescue", "xorriso"):
@@ -624,13 +663,10 @@ def main():
             print("missing tool: %s (see README Requirements)" % tool)
             return 2
 
-    # Refuse to clobber an already-modified command header.
-    dirty = subprocess.run(
-        ["git", "diff", "--quiet", "--", COMMAND_HEADER],
-        cwd=REPO).returncode != 0
-    if dirty:
-        print("win32_command.h has uncommitted changes; refusing")
-        return 2
+    # The command header may carry uncommitted work (for
+    # example a new shell command under test): the exact
+    # original bytes are captured here and restored after the
+    # run, so only a leftover verify data header is refused.
     if os.path.exists(VERIFY_DATA):
         print("win32_verify_data.h already exists; refusing")
         return 2
@@ -669,12 +705,12 @@ def main():
 
     results = []
     try:
-        embed_batch(jobs)
+        embed_batch(jobs, args.args)
         result = run(["make", "iso"], stdout=subprocess.DEVNULL)
         if result.returncode != 0:
             print("make iso failed")
             return 1
-        boot = Boot(args.out, args.boot_timeout)
+        boot = Boot(args.out, args.boot_timeout, disk=args.disk)
         try:
             if not boot.ok:
                 print("terminal prompt not in serial log")
@@ -682,7 +718,8 @@ def main():
             for name, _exe in jobs:
                 print("=== %s ===" % name, flush=True)
                 results.append(run_job(boot, name, args.out,
-                                       args.run_timeout))
+                                       args.run_timeout,
+                                       pre_commands=args.pre))
                 print("%s: %s (%s)" % (name, results[-1]["status"],
                                        results[-1]["detail"]),
                       flush=True)
@@ -690,7 +727,7 @@ def main():
                                              "START-FAIL"):
                     # The guest may be wedged; reboot for the rest.
                     boot.close()
-                    boot = Boot(args.out, args.boot_timeout)
+                    boot = Boot(args.out, args.boot_timeout, disk=args.disk)
                     if not boot.ok:
                         print("reboot failed")
                         break
