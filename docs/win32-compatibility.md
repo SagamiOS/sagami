@@ -127,14 +127,23 @@ shell. The caption can be dragged to move the window.
   `AC_SRC_ALPHA`, constant alpha, colour key, move/resize)
   and composite it in place of `WM_PAINT`.
   `DwmEnableBlurBehindWindow` blurs the backdrop behind the
-  glass frame (caption band, side/bottom margins, or a given
-  region) with a two-pass box blur, `DwmExtendFrameIntoClientArea`
-  margins widen that glass area, captioned windows cast a soft
-  drop shadow outside their rectangle, and the Aero caption
-  itself is translucent so the blurred backdrop shows through.
-  Ordinary opaque windows keep the direct painting path.
-  The backdrop blur reads a snapshot of the pixels below the
-  window (never the frame it is writing), surfaces blend only
+  whole window (or a given region); captioned windows blur
+  only their Aero frame (caption band and side/bottom
+  margins, widened by `DwmExtendFrameIntoClientArea`). The
+  blur is a premultiplied Gaussian approximation (three
+  separable box passes over a snapshot, sigma about 4 px)
+  with an Aero colourisation (saturation lift plus pale blue
+  milkiness), and the glass frame adds a diagonal specular
+  reflection, top highlight and side sheen over a translucent
+  tint, so the backdrop pattern shows through the glass,
+  blurred. Captioned windows cast a soft drop shadow outside
+  their rectangle. Ordinary opaque windows keep the direct
+  painting path, and opaque client areas stay opaque.
+  Composition is double-buffered: windows composite back to
+  front into a back buffer (each backdrop therefore contains
+  exactly the windows below in Z-order, never the window
+  itself), and the finished frame is copied to the presented
+  frame in one step. Surfaces blend only
   inside their window rectangle with rounded Aero corners, the
   shadow stays outside the window, and alpha blending rounds
   instead of truncating, so layers do not darken or leave

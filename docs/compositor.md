@@ -14,7 +14,7 @@ kernel/SagamiCompositor/
                status codes
   surface/     premultiplied surfaces, formats, surface pool
   blending/    Source Over layer compositing
-  blur/        separable box blur (backdrop blur)
+  blur/        separable box/Gaussian blur (backdrop blur)
   shadow/      blurred-silhouette drop shadows
   backend/     backend availability and selection
   tests/       host unit tests
@@ -124,15 +124,18 @@ the compositor size. Statistics accumulate across dirty rects
 vertical) sliding-window box blur over a clipped region, in
 premultiplied space so transparent pixels bleed no colour.
 Edges replicate the border pixel instead of darkening.
-Radius is clamped to 64; 1..4 iterations repeat the box,
-approximating a Gaussian. Cost is O(width*height) per pass
-regardless of radius. The caller supplies a scratch surface
-at least as large as the region; it must not alias the
-surface being blurred, and it must carry alpha when the
-surface does. This is an approximation of Aero's backdrop
-blur, not a match for any vendor kernel, and its visual
-quality on real window frames is unverified until the
-desktop draws through it.
+Radius is clamped to 64; 1..4 iterations repeat the box.
+`blurGaussianRegion()` is the Aero backdrop blur: separable
+binomial (discrete Gaussian) weights C(2r, r+k), radius
+clamped to 16, same premultiplied/edge rules. The caller
+supplies a scratch surface at least as large as the region;
+it must not alias the surface being blurred, and it must
+carry alpha when the surface does. Neither is a match for
+any vendor kernel. The Win32 runtime implements the same
+model (premultiplied Gaussian-approximation backdrop blur,
+colourisation, specular glass) in `win32_compositor.h` and
+is verified on the QEMU screen; this kernel module is not
+yet wired into the native desktop.
 
 ## Drop shadows
 
@@ -151,8 +154,9 @@ layered-rect shadow remains in use until desktop integration.
 ## Glass panels and title bars
 
 `compositeGlassPanel()` copies the backdrop region into the
-destination, blurs it, then blends a tint and a vertical
-sheen (extra white at the top edge fading to zero) over it —
+destination, Gaussian-blurs it, lifts its saturation
+(`saturation_percent`, default 118), then blends a tint, a
+vertical sheen and a diagonal specular reflection over it —
 the visual core of Aero Glass. Backdrop and destination share
 coordinates, and passing the same surface for both blurs in
 place. `compositeTitleBarGlass()` adds the finishing lines:
