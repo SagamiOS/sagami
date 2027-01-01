@@ -1689,3 +1689,88 @@ imports, COM) and the visible part of Phase 2 (tray strip,
 Start/search/Task View geometry, click delivery) are
 measured; Phases 3 and 4 remain blocked on the desktop
 creation gate, which is the next stopping cause to trace.
+
+## Toolbar, notification icons, drawing surface and D2D pass (2027-01-01)
+
+Generic Win32 runtime work, each piece measured in QEMU:
+
+- ToolbarWindow32 keeps real button state: TB_ADDBUTTONS /
+  INSERTBUTTON (A/W), DELETEBUTTON, GETBUTTON, BUTTONCOUNT,
+  COMMANDTOINDEX, GETITEMRECT, GETMAXSIZE, GETIDEALSIZE,
+  state toggles/queries, SETCMDID, CHANGEBITMAP/GETBITMAP,
+  GETBUTTONTEXT, GET/SETBUTTONINFO, ADDSTRING (A/W, the wide
+  message number corrected), SETBUTTONSIZE/BITMAPSIZE,
+  SETBUTTONWIDTH as min/max bounds, image-list slots
+  (normal/hot/disabled/pressed), padding, extended style,
+  hot item, rows, indent, max text rows, list gap, parent and
+  tooltips handles. Buttons paint with their image-list icon
+  (alpha honoured) and label; a click posts WM_COMMAND with
+  the button id to the parent. Toolbar state is cleared when
+  the window is destroyed.
+- ImageList keeps flags, background colour and masks;
+  ImageList_Draw/DrawEx composite premultiplied alpha instead
+  of forcing pixels opaque, strip bitmaps are cut into cells,
+  and DrawEx/GetIconSize/SetIconSize/SetBkColor/GetBkColor/
+  Replace/SetImageCount/AddIcon/ReplaceIcon/GetIcon are
+  implemented.
+- Shell_NotifyIcon maintains a real registry keyed by
+  (hWnd, uID) or GUID: NIM_ADD (duplicate fails with 183),
+  MODIFY/DELETE (unknown fails with 1168), SETFOCUS and
+  SETVERSION. Registered icons are reflected as buttons in
+  the tray toolbar (the ToolbarWindow32 under TrayNotifyWnd)
+  and paint their actual icon pixels; clicking one delivers
+  the registered callback message to the owner window
+  (version-4 packing included), and Shell_NotifyIconGetRect
+  answers the button's screen rect. It previously always
+  returned FALSE with ERROR_CALL_NOT_IMPLEMENTED.
+- ICompositionDrawingSurfaceInterop is implemented with its
+  own IUnknown vtable: BeginDraw hands back an
+  ID2D1DeviceContext rasterising into the drawing surface,
+  EndDraw/Resize/ResumeDraw/Scroll/SuspendDraw work, unknown
+  interfaces on a drawing surface now fail with
+  E_NOINTERFACE instead of fake S_OK, and CreateDrawingSurface
+  validates its size and slot. The ICompositorInterop IID
+  bytes were wrong (two bytes), so CreateGraphicsDevice was
+  never reached before; fixing that exposed the next stops.
+- Direct2D is a narrow software rasteriser instead of
+  S_OK-and-discard: bitmaps keep pixels (CreateBitmap with
+  initial data, CreateBitmapFromDxgiSurface), solid brushes
+  keep colour/opacity, and a device context implements
+  Clear, FillRectangle, DrawRectangle, DrawBitmap (both
+  forms), BeginDraw/EndDraw, SetTarget/GetTarget,
+  GetSize/GetPixelSize. ID2D1Device1::CreateDeviceContext
+  works. Unimplemented DX slots return E_NOTIMPL and log
+  their kind and slot number. ID2D1DeviceContext5
+  CreateSvgDocument/DrawSvgDocument keep the XML and
+  rasterise rect/circle/ellipse/polygonal-path fills;
+  other SVG features are not rendered. DirectWrite gained a
+  minimal format/layout model (CreateTextFormat,
+  CreateTextLayout, metrics, font size) after Explorer
+  terminated on the unimplemented CreateTextFormat slot.
+- The TaskbarPearl glyph is dark at rest on the light
+  taskbar (white was invisible) and white when hot/pressed.
+
+Measured state in QEMU with the genuine Explorer: it again
+reaches the message-loop wait (NO-EXIT) with the taskbar
+strip painting (Start 48x30, search 320, Task View, ReBar
+504 wide with MSTaskSwWClass, TrayNotify 102x30), now also
+creating its composition graphics device, D2D device and
+SVG documents on the way. Tests: explorer_cc_test (toolbar
+buttons, image-list alpha, Shell_NotifyIcon round-trip) and
+composition_test (drawing surface BeginDraw, D2D clear/fill,
+surface brush on a sprite visual) PASS with exit code 0, as
+do tray_window_test and band_site_test; all 46 test PEs
+build and the kernel builds with no warnings.
+
+Still not reached, stated plainly: the Start glyph transfer
+is not yet visible in the captured frame (Explorer paints
+the pearl into a 16x16 offscreen bitmap; no
+CreateDrawingSurface call is observed in the taskbar path),
+TrayClockWClass and MSTaskListWClass are still sized 0 by
+Explorer itself (the clock never queries HideClock; the
+task list has no pinned or running buttons in this
+environment), no notification icon is registered by
+Explorer itself in the observed run, and the desktop
+(Progman/WorkerW) and file-manager window (CabinetWClass)
+are never created. The start menu remains a separate
+process on Windows 10, outside the current one-PE model.
