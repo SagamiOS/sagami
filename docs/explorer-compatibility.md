@@ -1538,3 +1538,60 @@ Tests (QEMU): `text_measure_test` and `shell_hook_test` are
 new and PASS (exit code 0), as do `tray_window_test` and
 `band_site_test`. The Explorer verify plan now also clicks
 Start and captures the result.
+
+## Composition rasterisation, registry persistence, Aero buttons
+
+Windows.UI.Composition now keeps real visual-tree state instead
+of accepting and discarding calls: Compositor activation,
+ContainerVisual/SpriteVisual creation, colour and surface
+brushes, VisualCollection insert/remove/count,
+DesktopWindowTarget root attachment, and IVisual
+size/offset/visibility read back through the public IDL slot
+order. SpriteVisuals composite over their target window after
+GDI painting, clipped to that window, with per-pixel alpha for
+surface brushes. Unsupported slots return E_NOTIMPL.
+Animations/easing objects are created but not evaluated, and
+DrawingSurface BeginDraw (the D2D interop) is not implemented
+yet; Explorer was not observed using it in the taskbar path.
+Measured Explorer composition use is a hidden black
+SpriteVisual per Start/Task View button (hover background);
+the Start glyph itself is rendered by Explorer into a 16x16
+offscreen bitmap via the TaskbarPearl theme part, and its
+transfer to screen is still being traced, so the glyph, clock
+text, task-list contents and start menu are still not claimed
+as rendered. `TrayClockWClass`/`MSTaskListWClass` remain
+width 0 by Explorer's own layout in this environment.
+
+The registry tree is larger (384 keys, 24 values per key,
+128-char names), records last-write FILETIMEs returned by
+RegQueryInfoKey/RegEnumKeyEx, and persists to the VFS
+(`/tmp/sagami-registry.bin`, this runtime's own versioned
+format, not a Windows hive) on mutation/flush, overlaying the
+seeded defaults on the next program run. /tmp does not survive
+a reboot, so persistence is within a boot; security
+descriptors, WOW64 redirection and hive load/save are not
+implemented. GetTimeFormatEx/GetDateFormatEx now honour the
+picture string and TIME_NOSECONDS instead of always returning
+seconds.
+
+Aero caption buttons were re-measured from the supplied
+Windows 7 references: minimise/maximise 28px, close 45px,
+height 19px, 2px below the top glass edge, 8px from the right
+edge, 1px seams, with correspondingly smaller glyphs; the
+same rects drive hit-testing. This is measured geometry, not
+a claim of pixel-identical glass over arbitrary wallpapers.
+
+Ordinal APIs implemented from measured Explorer calls:
+USER32 #2005 NtUserSetChildWindowNoActivate and dcomp #1046
+NtDCompositionGetFrameStatistics (reporting software
+composition honestly). Unimplemented Explorer imports fell
+from 183 to 181 in the QEMU run; the remainder are named in
+the serial log when called.
+
+Tests (QEMU, exit code 0): new `composition_test`, plus
+`shell_test`, `tray_window_test`, `band_site_test`,
+`text_measure_test`, `shell_hook_test`, `layered_glass_test`,
+`winui_activation_test`, `notepad_api_test`. The genuine
+Explorer run remains NO-EXIT (message-loop wait, expected)
+with the taskbar strip painting and Start click delivered;
+no start menu opens yet.
