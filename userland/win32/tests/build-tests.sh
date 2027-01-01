@@ -25,7 +25,7 @@ menu_basic menu_nested menu_checked menu_disabled menu_keyboard
 menu_context menu_dynamic menu_icon menu_radio menu_unicode
 menu2_message menu2_trackpopup menu2_focus menu2_ownerdraw
 menu2_dynamic menu2_unicode menu2_radio menu2_bitmap
-menu2_accelerator menu2_resource shell_test explorer_api_test gui_gdi_com_test notepad_api_test explorer_cc_test winui_activation_test shell_view_test explorer_stop_test coop_thread_test seh_test dxgi_d3d11_test tray_window_test band_site_test layered_glass_test"
+menu2_accelerator menu2_resource shell_test explorer_api_test gui_gdi_com_test notepad_api_test explorer_cc_test winui_activation_test shell_view_test explorer_stop_test coop_thread_test seh_test dxgi_d3d11_test tray_window_test band_site_test text_measure_test shell_hook_test layered_glass_test"
 for name in $tests; do
     # -fno-builtin: no CRT is linked, so clang must not turn the
     # hand-written copy loops into memcpy/memset calls.

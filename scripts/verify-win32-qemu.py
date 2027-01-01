@@ -108,6 +108,8 @@ PLANS = {
     "dxgi_d3d11_test": [("wait", 3.0)],
     "tray_window_test": [("wait", 2.0)],
     "band_site_test": [("wait", 2.0)],
+    "text_measure_test": [("wait", 2.0)],
+    "shell_hook_test": [("wait", 2.0)],
     # Aero glass: initial 50% composite, then the timer moves and
     # resizes the glass window and the layered popup.
     # Click the sliver of the Win32 client window left of the
