@@ -134,9 +134,14 @@ shell. The caption can be dragged to move the window.
   only their Aero frame (caption band and side/bottom
   margins, widened by `DwmExtendFrameIntoClientArea`). The
   blur is a premultiplied Gaussian approximation (three
-  separable box passes over a snapshot, sigma about 4 px)
-  with an Aero colourisation (saturation lift plus pale blue
-  milkiness), and the glass frame adds a diagonal specular
+  separable box passes, sigma about 4 px) with an Aero
+  colourisation (saturation lift plus a whisper of pale blue;
+  a heavier tint stacked with the caption fill into a milky
+  white overlay and was removed). All frame strips of one
+  window blur from a single pristine backdrop snapshot, so a
+  strip never re-blurs its neighbour's already colourised
+  output along their shared edge. The glass frame adds a
+  diagonal specular
   reflection, top highlight and side sheen over a translucent
   tint, so the backdrop pattern shows through the glass,
   blurred. Captioned windows cast a soft drop shadow outside
@@ -174,6 +179,14 @@ shell. The caption can be dragged to move the window.
   is presented. The kernel-side foundation for the same
   model (premultiplied surfaces, Source Over, blur, shadow,
   backend selection) is described in `docs/compositor.md`.
+  Dynamic composition is verified on the QEMU screen by
+  `layered_glass_test`, which walks one phase per timer tick:
+  backdrop-only move and recolour, glass-only move/resize,
+  minimise (with layered alpha change and a per-pixel-alpha
+  popup move), then restore with both glass windows
+  overlapping again. The blurred backdrop follows each step
+  because every composite re-acquires it from the windows
+  below in Z-order; nothing is cached between frames.
 
 Unimplemented imports do not stop the program from loading: they
 get a stub that returns 0, the count is printed at load time, and
